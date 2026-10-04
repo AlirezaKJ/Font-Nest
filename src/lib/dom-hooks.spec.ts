@@ -52,4 +52,18 @@ describe('selectors that join one file to another', () => {
 		expect(route).toContain("event.key === '/'");
 		expect(route).toMatch(/event\.key === '\/'[\s\S]{0,200}focusSearch\(\)/);
 	});
+
+	// The other half of the same failure: the attribute the markup renders is the thing that gets
+	// renamed, and nothing queries it afterwards to notice. A dot in a data attribute name is not
+	// something anyone writes on purpose here; it is what a property path looks like when a rename
+	// lands in markup.
+	it('renders no data attribute whose name looks like a property path', () => {
+		const offenders: string[] = [];
+		for (const { file, text } of sources()) {
+			for (const match of text.matchAll(/(?:^|\s)(data-[a-z0-9.-]*\.[a-z0-9.-]+)/gm)) {
+				offenders.push(`${path.relative(repoRoot, file)}: ${match[1]}`);
+			}
+		}
+		expect(offenders, offenders.join(', ')).toEqual([]);
+	});
 });

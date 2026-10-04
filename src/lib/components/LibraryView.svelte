@@ -268,7 +268,7 @@
 				<span class="sr-only">Search</span>
 				<Icon name="search" size={15} />
 				<input
-					data-font-library.search
+					data-font-search
 					type="search"
 					placeholder="Families, styles, origins"
 					value={library.search}
@@ -402,13 +402,13 @@
 			<div class="catalogue-state">
 				<div class="state-icon"><Icon name="search" size={20} /></div>
 				<h2>No families match</h2>
-				<p>Try a shorter library.search, or remove one of the active filters.</p>
+				<p>Try a shorter search, or remove one of the active filters.</p>
 				<button
 					type="button"
 					onclick={() => {
 						library.setSearch('');
 						library.clearFilters();
-					}}>Clear library.search and filters</button
+					}}>Clear search and filters</button
 				>
 			</div>
 		{:else}
