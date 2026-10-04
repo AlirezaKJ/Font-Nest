@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/svelte';
+import { fireEvent, render, screen, within } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import type { ComponentProps } from 'svelte';
 import { describe, expect, it, vi } from 'vitest';
@@ -226,5 +226,86 @@ describe('the controls the library is driven by', () => {
 		screen.getByRole('button', { name: /more$/ }).click();
 
 		expect(settings.displayLimit).toBe(240);
+	});
+});
+
+describe('moving through the rows from the keyboard', () => {
+	// The row to focus is found with document.querySelectorAll('.specimen-toggle'), the same shape
+	// of string contract that broke the / shortcut twice. Nothing but pressing the keys checks it.
+	function rows(): HTMLButtonElement[] {
+		return [...document.querySelectorAll<HTMLButtonElement>('.specimen-toggle')];
+	}
+
+	it('walks down and back up with the arrow keys', async () => {
+		mount();
+		const [first, second] = rows();
+		first.focus();
+
+		await fireEvent.keyDown(first, { key: 'ArrowDown' });
+		expect(document.activeElement).toBe(second);
+
+		await fireEvent.keyDown(second, { key: 'ArrowUp' });
+		expect(document.activeElement).toBe(first);
+	});
+
+	it('jumps to the last row and back to the first', async () => {
+		mount();
+		const all = rows();
+		all[0].focus();
+
+		await fireEvent.keyDown(all[0], { key: 'End' });
+		expect(document.activeElement).toBe(all[all.length - 1]);
+
+		await fireEvent.keyDown(all[all.length - 1], { key: 'Home' });
+		expect(document.activeElement).toBe(all[0]);
+	});
+
+	// Arrowing past either end should stay put rather than wrap or lose focus entirely.
+	it('stops at the ends instead of wrapping', async () => {
+		mount();
+		const all = rows();
+		all[0].focus();
+		await fireEvent.keyDown(all[0], { key: 'ArrowUp' });
+		expect(document.activeElement).toBe(all[0]);
+
+		const last = all[all.length - 1];
+		last.focus();
+		await fireEvent.keyDown(last, { key: 'ArrowDown' });
+		expect(document.activeElement).toBe(last);
+	});
+});
+
+describe('the specimen sliders and the menus', () => {
+	it('sends both slider positions to the settings', async () => {
+		const { settings } = mount();
+
+		await fireEvent.input(screen.getByLabelText('Size'), { target: { value: '140' } });
+		expect(settings.specimenSize).toBe(140);
+
+		await fireEvent.input(screen.getByLabelText('Weight'), { target: { value: '700' } });
+		expect(settings.specimenWeight).toBe(700);
+	});
+
+	// These two menus are native popovers, which jsdom does not open, and opening them is the child
+	// component's business anyway. What the rename touched is what happens when an option is
+	// chosen, so the options are reached where they already are in the DOM.
+	it('reorders the list from the sort menu', async () => {
+		const { settings } = mount();
+		expect(settings.sortOrder).toBe('name-asc');
+
+		await fireEvent.click(screen.getByRole('option', { name: /Most styles/, hidden: true }));
+
+		expect(settings.sortOrder).toBe('styles');
+	});
+
+	it('sets a filter from the popover', async () => {
+		const { settings } = mount();
+
+		const origin = screen.getByRole('group', { name: 'Origin', hidden: true });
+		await fireEvent.click(
+			within(origin).getByRole('menuitemradio', { name: /^Installed/, hidden: true })
+		);
+
+		expect(settings.filters.origin).toBe('userInstalled');
 	});
 });

@@ -32,15 +32,18 @@ describe('the keys that reach the search box', () => {
 		await waitFor(() => expect(document.activeElement).toBe(searchBox()));
 	});
 
-	// Otherwise the shortcut would eat the character of anyone typing a slash into a field.
+	// Otherwise the shortcut would eat the slash of anyone typing one into a field. Asserting focus
+	// is not enough here: the box the shortcut focuses is the box being typed into, so the guard
+	// could be gone and focus would look unchanged. What tells them apart is preventDefault, which
+	// is what would stop the character being typed; fireEvent reports it by returning false.
 	it('leaves / alone while something is being typed into', async () => {
 		await app();
 		const box = searchBox();
 		box.focus();
 
-		await fireEvent.keyDown(box, { key: '/' });
+		const delivered = await fireEvent.keyDown(box, { key: '/' });
 
-		// Still focused, and nothing moved focus away or swallowed the key.
+		expect(delivered).toBe(true);
 		expect(document.activeElement).toBe(box);
 	});
 
