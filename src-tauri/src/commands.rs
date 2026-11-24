@@ -555,9 +555,12 @@ pub fn save_preferences(
         .path()
         .app_data_dir()
         .map_err(|_| CommandError::preferences_unavailable())?;
-    preferences::save(&app_data_dir, &preferences).map_err(|error| {
-        log::warn!("FontNest could not write its settings: {error}");
-        CommandError::preferences_unavailable()
+    preferences::save(&app_data_dir, &preferences).map_err(|error| match error {
+        preferences::SaveError::NewerVersion => CommandError::preferences_from_newer_version(),
+        preferences::SaveError::Io(error) => {
+            log::warn!("FontNest could not write its settings: {error}");
+            CommandError::preferences_unavailable()
+        }
     })
 }
 

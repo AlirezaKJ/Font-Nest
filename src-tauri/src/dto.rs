@@ -602,6 +602,13 @@ impl CommandError {
         }
     }
 
+    pub const fn preferences_from_newer_version() -> Self {
+        Self {
+            code: "preferences_from_newer_version",
+            message: "Your settings were saved by a newer version of FontNest, so this version won't change them. Changes you make now last until you quit.",
+        }
+    }
+
     pub const fn update_check_failed() -> Self {
         Self {
             code: "update_check_failed",

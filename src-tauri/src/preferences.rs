@@ -20,6 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use ts_rs::TS;
 
+use crate::versioned_document;
+
 /// Sits beside the ledger and the window rectangle in the application data directory.
 const PREFERENCES_FILE_NAME: &str = "preferences.json";
 
@@ -90,7 +92,8 @@ impl Preferences {
 pub enum PreferencesRecovery {
     /// The document could not be parsed. It is kept, under another name, and defaults are used.
     Unreadable,
-    /// The document was written by a newer build. It is left exactly as found.
+    /// The document was written by a newer build. It is left exactly as found, and this build
+    /// does not write over it, so changes made in this session last until it quits.
     NewerVersion,
 }
 
@@ -118,12 +121,22 @@ pub fn preferences_path(app_data_dir: &Path) -> PathBuf {
     app_data_dir.join(PREFERENCES_FILE_NAME)
 }
 
+/// Why the settings could not be written.
+#[derive(Debug, thiserror::Error)]
+pub enum SaveError {
+    /// The document on disk belongs to a newer build, and this one does not write over it.
+    #[error("the settings were written by a newer FontNest, so this build leaves them alone")]
+    NewerVersion,
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
 /// Reads the settings, repairing rather than refusing.
 ///
 /// A missing document is the first launch and is not a failure. A document that cannot be parsed
 /// is moved aside instead of deleted, so somebody can still look at what was in it, and defaults
-/// take over. A document from a newer build is left exactly where it is: overwriting it would
-/// destroy settings that build still expects to find.
+/// take over. A document from a newer build is left exactly where it is, and [`save`] will not
+/// write over it either: that would destroy settings the newer build still expects to find.
 #[must_use]
 pub fn load(app_data_dir: &Path) -> LoadedPreferences {
     let path = preferences_path(app_data_dir);
@@ -134,14 +147,23 @@ pub fn load(app_data_dir: &Path) -> LoadedPreferences {
         };
     };
 
-    match serde_json::from_str::<StoredPreferences>(&contents) {
-        Ok(stored) if stored.version == SCHEMA_VERSION => LoadedPreferences {
-            preferences: stored.preferences.bounded(),
-            recovery: None,
-        },
-        Ok(_) => LoadedPreferences {
+    // Asked before the document is parsed, because a newer build may have changed the shape into
+    // one this build cannot read, and an unreadable document is moved aside.
+    if versioned_document::declared_version(&contents)
+        .is_some_and(|version| version > SCHEMA_VERSION)
+    {
+        return LoadedPreferences {
             preferences: Preferences::default(),
             recovery: Some(PreferencesRecovery::NewerVersion),
+        };
+    }
+
+    match serde_json::from_str::<StoredPreferences>(&contents) {
+        // This build's version or an older one. Every field carries a default, so an older shape
+        // still reads, and the next save writes it forward at the current version.
+        Ok(stored) => LoadedPreferences {
+            preferences: stored.preferences.bounded(),
+            recovery: None,
         },
         Err(error) => {
             log::warn!("FontNest could not read its settings ({error}); starting from defaults.");
@@ -162,9 +184,16 @@ pub fn load(app_data_dir: &Path) -> LoadedPreferences {
 ///
 /// # Errors
 ///
-/// Returns the underlying error when the directory cannot be created or the document cannot be
-/// written or renamed into place.
-pub fn save(app_data_dir: &Path, preferences: &Preferences) -> io::Result<()> {
+/// Returns [`SaveError::NewerVersion`] without touching anything when the document on disk was
+/// written by a newer build, and the underlying I/O error when the directory cannot be created or
+/// the document cannot be written or renamed into place.
+pub fn save(app_data_dir: &Path, preferences: &Preferences) -> Result<(), SaveError> {
+    let path = preferences_path(app_data_dir);
+    // Checked here rather than trusted to the interface, so no caller can write over it.
+    if versioned_document::written_by_newer_build(&path, SCHEMA_VERSION) {
+        return Err(SaveError::NewerVersion);
+    }
+
     fs::create_dir_all(app_data_dir)?;
     let document = serde_json::to_string_pretty(&StoredPreferences {
         version: SCHEMA_VERSION,
@@ -172,17 +201,17 @@ pub fn save(app_data_dir: &Path, preferences: &Preferences) -> io::Result<()> {
     })
     .map_err(io::Error::other)?;
 
-    let path = preferences_path(app_data_dir);
     let temporary = path.with_extension("json.tmp");
     fs::write(&temporary, document)?;
-    fs::rename(&temporary, &path)
+    fs::rename(&temporary, &path)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         DensityPreference, MAX_PINNED_FAMILIES, MAX_PREVIEW_TEXT, Preferences, PreferencesRecovery,
-        SCHEMA_VERSION, ThemePreference, load, preferences_path, save,
+        SCHEMA_VERSION, SaveError, ThemePreference, load, preferences_path, save,
     };
     use serde_json::{Map, Value, json};
     use std::fs;
@@ -297,6 +326,76 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&path).expect("the document is still there"),
             document
+        );
+    }
+
+    // Loading left a newer build's settings alone, but the interface saves within moments of
+    // starting, and that save used to write this build's defaults over them.
+    #[test]
+    fn a_save_never_writes_over_a_document_from_a_newer_build() {
+        let directory = tempdir().expect("a temporary directory");
+        let path = preferences_path(directory.path());
+        let document = format!(r#"{{"version":{},"theme":"dark"}}"#, SCHEMA_VERSION + 1);
+        fs::write(&path, &document).expect("the fixture writes");
+
+        let refusal = save(directory.path(), &settings()).expect_err("the newer document stays");
+
+        assert!(matches!(refusal, SaveError::NewerVersion));
+        assert_eq!(
+            fs::read_to_string(&path).expect("the document is still there"),
+            document,
+            "byte for byte"
+        );
+        assert!(
+            !path.with_extension("json.tmp").exists(),
+            "and nothing was half written beside it"
+        );
+    }
+
+    // A newer build can change the shape, not just the number. This build must still recognize
+    // whose document it is instead of calling it unreadable and moving it aside.
+    #[test]
+    fn a_newer_document_in_a_shape_this_build_cannot_read_is_still_left_alone() {
+        let directory = tempdir().expect("a temporary directory");
+        let path = preferences_path(directory.path());
+        let document = format!(
+            r#"{{"version":{},"theme":"sepia","density":{{"rows":3}}}}"#,
+            SCHEMA_VERSION + 1
+        );
+        fs::write(&path, &document).expect("the fixture writes");
+
+        let loaded = load(directory.path());
+
+        assert_eq!(loaded.preferences, Preferences::default());
+        assert_eq!(loaded.recovery, Some(PreferencesRecovery::NewerVersion));
+        assert_eq!(
+            fs::read_to_string(&path).expect("the document is still where it was"),
+            document
+        );
+        assert!(!path.with_extension("json.unreadable").exists());
+    }
+
+    // An older stamp is not a newer one. Every field has a default, so it loads, and the next save
+    // writes it forward.
+    #[test]
+    fn a_document_stamped_with_an_older_version_still_loads() {
+        let directory = tempdir().expect("a temporary directory");
+        fs::write(
+            preferences_path(directory.path()),
+            r#"{"version":0,"theme":"dark"}"#,
+        )
+        .expect("the fixture writes");
+
+        let loaded = load(directory.path());
+
+        assert_eq!(loaded.preferences.theme, ThemePreference::Dark);
+        assert_eq!(loaded.recovery, None);
+        save(directory.path(), &loaded.preferences).expect("the settings write");
+        assert!(
+            fs::read_to_string(preferences_path(directory.path()))
+                .expect("the document")
+                .contains(&format!(r#""version": {SCHEMA_VERSION}"#)),
+            "at the current version"
         );
     }
 

@@ -16,6 +16,7 @@ mod managed_storage;
 mod managed_uninstall;
 mod preferences;
 mod release_notes;
+mod versioned_document;
 mod window_state;
 
 /// Answers one request to the internal preview protocol.

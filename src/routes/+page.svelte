@@ -170,6 +170,9 @@
 	let preferencesTimer: ReturnType<typeof setTimeout> | null = null;
 	// One toast is enough when the store itself is failing.
 	let preferencesWriteFailed = false;
+	// A newer FontNest saved the settings on disk. They are its to keep, so this session does not
+	// write, and the person was told once, when they loaded.
+	let preferencesOwnedByNewerBuild = false;
 	// Where the last session left off, held until a catalogue exists to check it against, then
 	// applied once. A family can be uninstalled between launches, so nothing is taken on trust.
 	let pendingSession = $state<Partial<Session> | null>(null);
@@ -304,7 +307,13 @@
 
 		// Settings that could not be read are not a silent event: the defaults on screen are not
 		// what the person left, and they deserve to know why.
-		if (loaded.recovery !== null) {
+		if (loaded.recovery === 'newerVersion') {
+			preferencesOwnedByNewerBuild = true;
+			showToast(
+				"Your settings were saved by a newer version of FontNest, so this version won't change them. Changes you make now last until you quit.",
+				'error'
+			);
+		} else if (loaded.recovery !== null) {
 			showToast('FontNest could not read your saved settings, so it started fresh.', 'error');
 		}
 	}
@@ -314,6 +323,8 @@
 			clearTimeout(preferencesTimer);
 			preferencesTimer = null;
 		}
+		// The desktop side refuses this write anyway; not asking keeps a second toast away.
+		if (preferencesOwnedByNewerBuild) return;
 		void preferencesStore
 			.save({
 				theme,

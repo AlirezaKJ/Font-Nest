@@ -17,6 +17,8 @@ use tauri::{
     WindowEvent,
 };
 
+use crate::versioned_document;
+
 /// Sits beside the managed-installation ledger in the application data directory.
 const STATE_FILE_NAME: &str = "window-state.json";
 
@@ -174,11 +176,19 @@ pub fn load(app_data_dir: &Path) -> Option<WindowState> {
 /// Writes the rectangle through a temporary file, so a crash mid-write cannot leave a half
 /// document that the next launch has to puzzle over.
 ///
+/// A document a newer build wrote is left alone and this returns without writing: that build
+/// still expects to find its rectangle, and losing this one only means the window opens where the
+/// configuration says.
+///
 /// # Errors
 ///
 /// Returns the underlying error when the directory cannot be created or the file cannot be
 /// written or renamed into place.
 pub fn save(app_data_dir: &Path, window: WindowState) -> io::Result<()> {
+    if versioned_document::written_by_newer_build(&state_path(app_data_dir), SCHEMA_VERSION) {
+        log::info!("A newer FontNest saved the window position, so this one leaves it alone.");
+        return Ok(());
+    }
     fs::create_dir_all(app_data_dir)?;
     let document = serde_json::to_string_pretty(&StoredState {
         version: SCHEMA_VERSION,
@@ -543,6 +553,25 @@ mod tests {
         fs::write(state_path(directory.path()), &document).expect("the fixture writes");
 
         assert_eq!(load(directory.path()), None);
+        assert_eq!(
+            fs::read_to_string(state_path(directory.path())).expect("the file is still there"),
+            document
+        );
+    }
+
+    // The window closes after every session, so a save that ignored the version would replace a
+    // newer build's rectangle the first time this one quit.
+    #[test]
+    fn closing_the_window_does_not_write_over_a_newer_builds_rectangle() {
+        let directory = tempdir().expect("a temporary directory");
+        let document = format!(
+            r#"{{"version":{},"x":10,"y":10,"width":1180,"height":760,"maximized":false}}"#,
+            SCHEMA_VERSION + 1
+        );
+        fs::write(state_path(directory.path()), &document).expect("the fixture writes");
+
+        save(directory.path(), state(40, 40, 900, 600)).expect("leaving it alone is not a failure");
+
         assert_eq!(
             fs::read_to_string(state_path(directory.path())).expect("the file is still there"),
             document

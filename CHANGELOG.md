@@ -47,8 +47,10 @@ a bundled copy when you are offline.
   cleared. FontNest keeps them in its own file beside the font ledger, written the same careful
   way: an interrupted write cannot leave half a file, a file it cannot read is set aside rather
   than deleted and the app tells you it started fresh, and settings written by a newer version are
-  left alone instead of overwritten. Your existing settings move across the first time you open
-  this version, so there is nothing to redo.
+  left alone instead of overwritten. If you open an older FontNest after a newer one, it says so,
+  and anything you change lasts until you quit rather than being saved over the newer settings.
+  The saved window position is treated the same way. Your existing settings move across the first
+  time you open this version, so there is nothing to redo.
 
 - FontNest now carries the two typefaces its interface is designed in, so the app looks the same
   on every machine instead of falling back to whatever Windows happens to have installed. Geist
