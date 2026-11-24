@@ -457,6 +457,18 @@ pub fn registers_the_same_file(registered: &str, path: &Path) -> bool {
     std::fs::canonicalize(registered).is_ok_and(|resolved| resolved == path)
 }
 
+/// Whether a registry value already names `path`, whether or not the file is there yet.
+///
+/// Putting a font back asks this before the file has moved, when there is nothing to resolve, so
+/// the spelling is compared as well as the resolved file. Anything else the value names belongs to
+/// another font, and registering over it would take that font out of service.
+#[must_use]
+pub fn registration_names(registered: &str, path: &Path) -> bool {
+    names_the_same_path(registered, &path.to_string_lossy())
+        || std::fs::canonicalize(path)
+            .is_ok_and(|resolved| registers_the_same_file(registered, &resolved))
+}
+
 /// Windows sets one attribute for every kind of reparse point, which is stricter than asking
 /// whether the file is a symbolic link: junctions, mount points, and the tags other software
 /// invents all answer here.

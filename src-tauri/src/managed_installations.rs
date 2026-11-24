@@ -202,10 +202,17 @@ pub struct QuarantinedFont {
 
 /// What an interrupted operation was in the middle of doing. Update and repair join these when
 /// those operations land.
+///
+/// The kind is stored as text, so adding one needs no migration. A build that meets a kind it does
+/// not know leaves that operation alone rather than undoing it by guesswork.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OperationKind {
     Install,
     Uninstall,
+    /// Putting a font that was set aside back into service.
+    Restore,
+    /// Deleting a font that was set aside, for good.
+    Discard,
 }
 
 impl OperationKind {
@@ -213,6 +220,8 @@ impl OperationKind {
         match self {
             Self::Install => "install",
             Self::Uninstall => "uninstall",
+            Self::Restore => "restore",
+            Self::Discard => "discard",
         }
     }
 
@@ -220,6 +229,8 @@ impl OperationKind {
         match value {
             "install" => Some(Self::Install),
             "uninstall" => Some(Self::Uninstall),
+            "restore" => Some(Self::Restore),
+            "discard" => Some(Self::Discard),
             _ => None,
         }
     }
@@ -231,14 +242,16 @@ impl OperationKind {
 ///
 /// An installation reads this as where a font is about to be put; an uninstall reads it as where a
 /// font is about to be taken from, and where it is being kept in case that turns out to be wrong.
+/// A restore reads it as where a set-aside font is going back to, and a discard as the set-aside
+/// file it is about to delete.
 #[derive(Debug, Clone)]
 pub struct OperationStep {
     pub artifact_id: String,
     pub display_name: String,
     pub installed_path: String,
     pub registry_value_name: String,
-    /// Where an uninstall is setting the font aside. Empty for an installation, which has nothing
-    /// to set aside.
+    /// Where an uninstall is setting the font aside, or where a restore or a discard finds it.
+    /// Empty for an installation, which has nothing to set aside.
     pub quarantine_path: String,
 }
 
@@ -438,27 +451,59 @@ impl ManagedInstallationRepository {
             .find(|font| font.id == id))
     }
 
-    /// Forgets a font that was set aside, after its file has been deleted.
+    /// Forgets a font that was set aside, after its file has been deleted, and closes the discard's
+    /// journal entry in the same transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns the `SQLite` error when the ledger cannot be written. The journal entry stays open,
+    /// so the next launch sees the file is gone and forgets the record then.
+    pub fn commit_discard(
+        &self,
+        operation_id: &str,
+        quarantined_id: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let mut connection = self.open()?;
+        let transaction = connection.transaction()?;
+        transaction.execute(
+            "DELETE FROM quarantined_fonts WHERE id = ?1",
+            params![quarantined_id],
+        )?;
+        transaction.execute(
+            "DELETE FROM managed_operations WHERE id = ?1",
+            params![operation_id],
+        )?;
+        transaction.commit()
+    }
+
+    /// Forgets whichever set-aside font was kept at this path. Recovery uses it to finish a discard
+    /// that deleted the file and died before it could say so.
     ///
     /// # Errors
     ///
     /// Returns the `SQLite` error when the ledger cannot be written.
-    pub fn forget_quarantined(&self, id: &str) -> Result<(), rusqlite::Error> {
+    pub fn forget_quarantined_at(&self, quarantine_path: &str) -> Result<(), rusqlite::Error> {
         self.open()?
-            .execute("DELETE FROM quarantined_fonts WHERE id = ?1", params![id])
+            .execute(
+                "DELETE FROM quarantined_fonts WHERE quarantine_path = ?1",
+                params![quarantine_path],
+            )
             .map(|_| ())
     }
 
-    /// Puts a quarantined font back into the ledger as an installation, in one transaction.
+    /// Puts a quarantined font back into the ledger as an installation and closes the restore's
+    /// journal entry, all in one transaction.
     ///
     /// The row moves rather than being copied: a font cannot be both set aside and installed, and
     /// a restore that recorded one without clearing the other would offer it back forever.
     ///
     /// # Errors
     ///
-    /// Returns the `SQLite` error when the ledger cannot be written.
+    /// Returns the `SQLite` error when the ledger cannot be written. The journal entry stays open,
+    /// so the next launch sets the font aside again, which is what the ledger still says.
     pub fn commit_restore(
         &self,
+        operation_id: &str,
         record: &ManagedInstallationRecord,
     ) -> Result<(), rusqlite::Error> {
         let mut connection = self.open()?;
@@ -467,6 +512,10 @@ impl ManagedInstallationRepository {
         transaction.execute(
             "DELETE FROM quarantined_fonts WHERE id = ?1",
             params![record.id],
+        )?;
+        transaction.execute(
+            "DELETE FROM managed_operations WHERE id = ?1",
+            params![operation_id],
         )?;
         transaction.commit()
     }
@@ -1411,8 +1460,18 @@ mod tests {
             )
             .expect("the removal");
 
+        let restore = "restore:gf:inter:1";
         repository
-            .commit_restore(&sample_record())
+            .begin_operation(
+                restore,
+                OperationKind::Restore,
+                "google-fonts",
+                std::slice::from_ref(&sample_step()),
+            )
+            .expect("the journal entry");
+
+        repository
+            .commit_restore(restore, &sample_record())
             .expect("the restore");
 
         assert_eq!(
@@ -1427,6 +1486,111 @@ mod tests {
                 .is_empty(),
             "and is not still waiting to be put back"
         );
+        assert!(
+            repository
+                .interrupted_operations()
+                .expect("the journal")
+                .is_empty(),
+            "and the restore closed its journal entry in the same moment"
+        );
+    }
+
+    #[test]
+    fn a_discard_forgets_the_font_and_closes_its_journal_entry_together() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let repository = ready_repository(directory.path());
+        repository
+            .commit_uninstall(OPERATION, &[], std::slice::from_ref(&sample_quarantined()))
+            .expect("the removal");
+        let discard = "discard:gf:inter:1";
+        repository
+            .begin_operation(
+                discard,
+                OperationKind::Discard,
+                "google-fonts",
+                std::slice::from_ref(&sample_step()),
+            )
+            .expect("the journal entry");
+
+        repository
+            .commit_discard(discard, &sample_quarantined().id)
+            .expect("the discard");
+
+        assert!(
+            repository
+                .quarantined_fonts()
+                .expect("the quarantine")
+                .is_empty()
+        );
+        assert!(
+            repository
+                .interrupted_operations()
+                .expect("the journal")
+                .is_empty()
+        );
+    }
+
+    // Recovery only has the journal's record of where the file was kept, so that is what it
+    // forgets by.
+    #[test]
+    fn a_set_aside_font_can_be_forgotten_by_where_it_was_kept() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let repository = ready_repository(directory.path());
+        repository
+            .commit_uninstall(OPERATION, &[], std::slice::from_ref(&sample_quarantined()))
+            .expect("the removal");
+
+        repository
+            .forget_quarantined_at("somewhere else entirely")
+            .expect("the ledger");
+        assert_eq!(
+            repository
+                .quarantined_fonts()
+                .expect("the quarantine")
+                .len(),
+            1
+        );
+
+        repository
+            .forget_quarantined_at(&sample_quarantined().quarantine_path)
+            .expect("the ledger");
+        assert!(
+            repository
+                .quarantined_fonts()
+                .expect("the quarantine")
+                .is_empty()
+        );
+    }
+
+    // A journal entry has to come back as the kind it was written as, or recovery undoes a
+    // restore as if it were something else.
+    #[test]
+    fn restores_and_discards_come_back_from_the_journal_as_themselves() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let repository = ready_repository(directory.path());
+        for (id, kind) in [
+            ("restore:1", OperationKind::Restore),
+            ("discard:1", OperationKind::Discard),
+        ] {
+            repository
+                .begin_operation(
+                    id,
+                    kind,
+                    "google-fonts",
+                    std::slice::from_ref(&sample_step()),
+                )
+                .expect("the journal entry");
+        }
+
+        let kinds = repository
+            .interrupted_operations()
+            .expect("the journal")
+            .into_iter()
+            .map(|operation| operation.kind)
+            .collect::<Vec<_>>();
+
+        assert!(kinds.contains(&OperationKind::Restore));
+        assert!(kinds.contains(&OperationKind::Discard));
     }
 
     #[test]

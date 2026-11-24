@@ -707,6 +707,7 @@ pub async fn restore_managed_font(
         managed_uninstall::restore_quarantined_font(
             &repository,
             &font,
+            &app_data_dir,
             &managed_ownership::SystemEnvironment,
         )
         .map_err(|refusal| {
@@ -714,7 +715,12 @@ pub async fn restore_managed_font(
                 "FontNest will not put {name} back: {refusal}",
                 name = font.display_name
             );
-            CommandError::font_restore_failed()
+            match refusal {
+                managed_uninstall::RestoreRefusal::RegistryConflict => {
+                    CommandError::font_restore_conflict()
+                }
+                _ => CommandError::font_restore_failed(),
+            }
         })
     })
     .await

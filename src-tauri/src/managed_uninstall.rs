@@ -28,13 +28,13 @@ use crate::managed_installations::{
 };
 use crate::managed_ownership::{
     ManagedEnvironment, OwnershipRefusal, ProvenOwnership, UninstallClaim, authorize_uninstall,
-    content_hash, still_the_proven_file,
+    content_hash, registers_the_same_file, registration_names, still_the_proven_file,
 };
 
 /// Where uninstalled fonts are kept, inside the application data directory.
 ///
-/// They stay there. Reclaiming the space is a decision for the user to make once restoring is
-/// something the interface offers, not something an uninstall quietly does on their behalf.
+/// They stay there until the person puts one back or discards it. Reclaiming the space is their
+/// decision, not something an uninstall quietly does on their behalf.
 pub const QUARANTINE_DIRECTORY: &str = "quarantine";
 
 /// A font this run took out of service and set aside.
@@ -129,7 +129,7 @@ pub fn uninstall_family(
         return Ok(outcome);
     }
 
-    let operation_id = new_operation_id(family_id);
+    let operation_id = new_operation_id("uninstall", family_id);
     let quarantine = app_data_dir
         .join(QUARANTINE_DIRECTORY)
         .join(directory_name(&operation_id));
@@ -209,6 +209,8 @@ pub enum RestoreRefusal {
     ContentMismatch,
     #[error("the font is installed again, so there is nothing to put back")]
     AlreadyInstalled,
+    #[error("another font is registered under the name this one would go back under")]
+    RegistryConflict,
     #[error("the font could not be put back where it was")]
     Platform,
     #[error("the managed installation ledger is unavailable")]
@@ -222,15 +224,22 @@ pub enum RestoreRefusal {
 /// aside. Otherwise a restore would register whatever happens to be sitting at that path under a
 /// name `FontNest` chose, which is exactly the thing the uninstall proof exists to prevent in the
 /// other direction. Where the file goes is checked too, by the same containment rule a recovery
-/// uses: a managed name, directly inside the per-user font directory.
+/// uses: a managed name, directly inside the per-user font directory. And the name it goes back
+/// under has to be free: a registration that now names another file belongs to that font.
+///
+/// Every check that can refuse runs before the journal entry opens, so a refusal leaves nothing
+/// for the next launch to clean up. After that the restore is journalled like any other managed
+/// operation: a run that dies halfway is set back aside at the next launch, which is what the
+/// ledger still says until the restore commits.
 ///
 /// # Errors
 ///
 /// Returns the [`RestoreRefusal`] naming the check that stopped. A refusal leaves the quarantined
-/// file exactly where it is.
+/// file exactly where it is, and a failure after the file moved puts it back there.
 pub fn restore_quarantined_font(
     repository: &ManagedInstallationRepository,
     font: &QuarantinedFont,
+    app_data_dir: &Path,
     environment: &impl ManagedEnvironment,
 ) -> Result<(), RestoreRefusal> {
     let quarantined = Path::new(&font.quarantine_path);
@@ -238,10 +247,65 @@ pub fn restore_quarantined_font(
     if !content_hash(&bytes).eq_ignore_ascii_case(&font.source_hash) {
         return Err(RestoreRefusal::ContentMismatch);
     }
-    if Path::new(&font.installed_path).exists() {
+    let installed_path = PathBuf::from(&font.installed_path);
+    if installed_path.exists() {
         return Err(RestoreRefusal::AlreadyInstalled);
     }
+    if !is_managed_destination(environment, &installed_path) {
+        return Err(RestoreRefusal::Platform);
+    }
+    if environment
+        .registered_font_path(&font.registry_value_name)
+        .is_some_and(|registered| !registration_names(&registered, &installed_path))
+    {
+        return Err(RestoreRefusal::RegistryConflict);
+    }
 
+    let operation_id = new_operation_id("restore", &font.family_id);
+    let step = OperationStep {
+        artifact_id: font.artifact_id.clone(),
+        display_name: font.display_name.clone(),
+        installed_path: font.installed_path.clone(),
+        registry_value_name: font.registry_value_name.clone(),
+        quarantine_path: font.quarantine_path.clone(),
+    };
+    repository
+        .begin_operation(
+            &operation_id,
+            OperationKind::Restore,
+            &font.provider,
+            std::slice::from_ref(&step),
+        )
+        .map_err(|_| RestoreRefusal::Ledger)?;
+
+    let outcome = put_back(environment, font).and_then(|installed_path| {
+        repository
+            .commit_restore(&operation_id, &restored_record(font, &installed_path))
+            .map_err(|_| RestoreRefusal::Ledger)
+    });
+    if outcome.is_err() {
+        // Settled now rather than left to the next launch, so the font is not sitting registered
+        // in the font folder while the ledger still lists it as set aside. If this cannot finish,
+        // the journal entry stays open and recovery finishes it.
+        match undo_restore(environment, app_data_dir, &step) {
+            Ok(()) => {
+                if let Err(error) = repository.discard_operation(&operation_id) {
+                    log::warn!("A restore that was set back aside could not close: {error}");
+                }
+            }
+            Err(error) => {
+                log::error!("A restore that failed could not be set back aside yet: {error}");
+            }
+        }
+    }
+    outcome
+}
+
+/// Moves a checked font back into the font folder and registers it, reporting where it went.
+fn put_back(
+    environment: &impl ManagedEnvironment,
+    font: &QuarantinedFont,
+) -> Result<PathBuf, RestoreRefusal> {
     let installed_path =
         return_quarantined_file(environment, &font.installed_path, &font.quarantine_path)
             .map_err(|_| RestoreRefusal::Platform)?;
@@ -250,27 +314,102 @@ pub fn restore_quarantined_font(
     }
     environment
         .register_font(&font.registry_value_name, &installed_path)
-        .map_err(|_| RestoreRefusal::Platform)?;
+        .map_err(|error| match error {
+            FontPlatformError::RegistryConflict => RestoreRefusal::RegistryConflict,
+            _ => RestoreRefusal::Platform,
+        })?;
+    Ok(installed_path)
+}
 
-    repository
-        .commit_restore(&ManagedInstallationRecord {
-            id: font.id.clone(),
-            provider: font.provider.clone(),
-            family_id: font.family_id.clone(),
-            artifact_id: font.artifact_id.clone(),
-            family_name: font.family_name.clone(),
-            display_name: font.display_name.clone(),
-            // A restored font was not placed by a provider run, and saying otherwise would invent
-            // provenance it does not have.
-            source_commit: String::new(),
-            source_hash: font.source_hash.clone(),
-            installed_path: installed_path.to_string_lossy().into_owned(),
-            registry_value_name: font.registry_value_name.clone(),
-            license: font.license.clone(),
-            license_path: font.license_path.clone(),
-            operation_id: String::new(),
-        })
-        .map_err(|_| RestoreRefusal::Ledger)
+/// The installation a restored font becomes again.
+fn restored_record(font: &QuarantinedFont, installed_path: &Path) -> ManagedInstallationRecord {
+    ManagedInstallationRecord {
+        id: font.id.clone(),
+        provider: font.provider.clone(),
+        family_id: font.family_id.clone(),
+        artifact_id: font.artifact_id.clone(),
+        family_name: font.family_name.clone(),
+        display_name: font.display_name.clone(),
+        // A restored font was not placed by a provider run, and saying otherwise would invent
+        // provenance it does not have.
+        source_commit: String::new(),
+        source_hash: font.source_hash.clone(),
+        installed_path: installed_path.to_string_lossy().into_owned(),
+        registry_value_name: font.registry_value_name.clone(),
+        license: font.license.clone(),
+        license_path: font.license_path.clone(),
+        operation_id: String::new(),
+    }
+}
+
+/// Takes a restore back: out of service, and into the quarantine it came from.
+///
+/// Recovery runs this for a restore that never committed. The ledger still lists that font as set
+/// aside, so setting it back aside is what agrees with the ledger. It is safe to repeat, because
+/// recovery cannot know how far the run got: the registration goes only while it names this file,
+/// and the file moves only when it is there, under a managed name in the per-user font directory,
+/// and the place it goes back to is empty and inside the quarantine.
+///
+/// # Errors
+///
+/// Returns [`FontPlatformError::TargetConflict`] when the file or the journal's quarantine path
+/// fails those checks, and the platform error when the font cannot be unregistered or moved.
+pub fn undo_restore(
+    environment: &impl ManagedEnvironment,
+    app_data_dir: &Path,
+    step: &OperationStep,
+) -> Result<(), FontPlatformError> {
+    let installed_path = PathBuf::from(&step.installed_path);
+    let metadata = match std::fs::symlink_metadata(&installed_path) {
+        Ok(metadata) => metadata,
+        // The run never got as far as moving the file back, so nothing was registered either.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(FontPlatformError::Io(error)),
+    };
+    // A link or a folder at a managed path is not a file `FontNest` put there.
+    if !metadata.is_file() || !is_managed_destination(environment, &installed_path) {
+        return Err(FontPlatformError::TargetConflict);
+    }
+
+    let resolved = std::fs::canonicalize(&installed_path)?;
+    if environment
+        .registered_font_path(&step.registry_value_name)
+        .is_some_and(|registered| registers_the_same_file(&registered, &resolved))
+    {
+        environment.unregister_font(&step.registry_value_name, &resolved)?;
+    }
+    set_back_aside(
+        &installed_path,
+        Path::new(&step.quarantine_path),
+        app_data_dir,
+    )
+}
+
+/// Moves a font from the font folder back to the place in quarantine it was put back from.
+///
+/// The journal is a file somebody can edit, so where it says the font goes is checked rather than
+/// taken: an empty place inside the quarantine folder, and nowhere else.
+fn set_back_aside(
+    installed_path: &Path,
+    quarantine_path: &Path,
+    app_data_dir: &Path,
+) -> Result<(), FontPlatformError> {
+    let root = std::fs::canonicalize(app_data_dir.join(QUARANTINE_DIRECTORY))
+        .map_err(|_| FontPlatformError::TargetConflict)?;
+    let inside = quarantine_path.file_name().is_some()
+        && quarantine_path
+            .parent()
+            .and_then(|parent| std::fs::canonicalize(parent).ok())
+            .is_some_and(|parent| parent.starts_with(&root));
+    if !inside || std::fs::symlink_metadata(quarantine_path).is_ok() {
+        return Err(FontPlatformError::TargetConflict);
+    }
+
+    std::fs::rename(installed_path, quarantine_path).or_else(|_| {
+        std::fs::copy(installed_path, quarantine_path)
+            .and_then(|_| std::fs::remove_file(installed_path))
+    })?;
+    Ok(())
 }
 
 /// Why a font that was set aside could not be discarded.
@@ -290,8 +429,12 @@ pub enum DiscardRefusal {
 /// is a move and a record, and this is the step that turns that into a deletion, so the path is
 /// checked rather than taken: it has to be inside the quarantine folder as the filesystem
 /// resolves it, and it must not be a link, because following one would delete something somewhere
-/// else entirely. The row goes only after the file does, so a failed delete leaves a font still
-/// listed rather than a record of a file nobody can find.
+/// else entirely.
+///
+/// The delete is journalled first and the row goes only after the file does, in the same
+/// transaction that closes the journal entry. A failed delete leaves a font still listed, and a
+/// run that deletes the file and dies before the ledger catches up is settled at the next launch,
+/// so nothing is left offering back a file nobody can find.
 ///
 /// # Errors
 ///
@@ -317,7 +460,31 @@ pub fn discard_quarantined_font(
     }
 
     let freed = metadata.len();
-    std::fs::remove_file(&resolved).map_err(|_| DiscardRefusal::Undeletable)?;
+
+    let operation_id = new_operation_id("discard", &font.family_id);
+    let step = OperationStep {
+        artifact_id: font.artifact_id.clone(),
+        display_name: font.display_name.clone(),
+        installed_path: font.installed_path.clone(),
+        registry_value_name: font.registry_value_name.clone(),
+        quarantine_path: font.quarantine_path.clone(),
+    };
+    repository
+        .begin_operation(
+            &operation_id,
+            OperationKind::Discard,
+            &font.provider,
+            std::slice::from_ref(&step),
+        )
+        .map_err(|_| DiscardRefusal::Ledger)?;
+
+    if std::fs::remove_file(&resolved).is_err() {
+        // Nothing changed, so there is nothing for the next launch to settle.
+        if let Err(error) = repository.discard_operation(&operation_id) {
+            log::warn!("A discard that deleted nothing could not close: {error}");
+        }
+        return Err(DiscardRefusal::Undeletable);
+    }
     // The per-operation folder has nothing left in it once its font is gone. Removing it only
     // when it is empty means a folder still holding something is never touched.
     if let Some(parent) = resolved.parent()
@@ -327,9 +494,37 @@ pub fn discard_quarantined_font(
     }
 
     repository
-        .forget_quarantined(&font.id)
+        .commit_discard(&operation_id, &font.id)
         .map_err(|_| DiscardRefusal::Ledger)?;
     Ok(freed)
+}
+
+/// Settles a discard a previous run started and never finished.
+///
+/// A delete is the one step nothing can take back, so this goes whichever way the file says. Still
+/// there means the delete never happened: the font stays set aside and listed, which is what the
+/// ledger already says. Gone means the record is forgotten, so nothing offers back a file nobody
+/// can find.
+///
+/// # Errors
+///
+/// Returns [`UninstallError::Quarantine`] when whether the file is there cannot be told, and
+/// [`UninstallError::Ledger`] when the record cannot be forgotten. Either way the journal entry
+/// stays open and the next launch asks again.
+pub fn finish_interrupted_discard(
+    repository: &ManagedInstallationRepository,
+    step: &OperationStep,
+) -> Result<(), UninstallError> {
+    if step.quarantine_path.is_empty() {
+        return Ok(());
+    }
+    match std::fs::symlink_metadata(&step.quarantine_path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => repository
+            .forget_quarantined_at(&step.quarantine_path)
+            .map_err(|_| UninstallError::Ledger),
+        Err(_) => Err(UninstallError::Quarantine),
+    }
 }
 
 /// When a removal happened, for an interface that lists what can still be put back.
@@ -490,15 +685,16 @@ fn directory_name(operation_id: &str) -> String {
         .collect()
 }
 
-/// An identifier no other operation can be holding: the family, the moment, and this process.
-fn new_operation_id(family_id: &str) -> String {
+/// An identifier no other operation can be holding: what it does, the family, the moment, and
+/// this process.
+fn new_operation_id(kind: &str, family_id: &str) -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    format!("uninstall:{family_id}:{now}:{}", std::process::id())
+    format!("{kind}:{family_id}:{now}:{}", std::process::id())
 }
 
 #[cfg(test)]
@@ -509,8 +705,8 @@ mod tests {
 
     use super::{
         DiscardRefusal, QUARANTINE_DIRECTORY, RestoreRefusal, UninstallOutcome,
-        discard_quarantined_font, restore_quarantined_font, restore_uninstalled_font,
-        uninstall_family,
+        discard_quarantined_font, finish_interrupted_discard, restore_quarantined_font,
+        restore_uninstalled_font, undo_restore, uninstall_family,
     };
     use crate::font_platform::{FontPlatformError, managed_file_name, validate_font};
     use crate::managed_installations::{
@@ -535,6 +731,8 @@ mod tests {
         registry: RefCell<HashMap<String, String>>,
         unregistered: RefCell<Vec<String>>,
         registered: RefCell<Vec<String>>,
+        /// Makes the operating system refuse to register a font, for the failure paths.
+        registration_fails: bool,
     }
 
     impl ManagedEnvironment for FakeEnvironment {
@@ -570,6 +768,9 @@ mod tests {
             registry_value_name: &str,
             path: &Path,
         ) -> Result<(), FontPlatformError> {
+            if self.registration_fails {
+                return Err(FontPlatformError::RegistrationFailed);
+            }
             self.registry.borrow_mut().insert(
                 registry_value_name.to_owned(),
                 path.to_string_lossy().into_owned(),
@@ -660,6 +861,7 @@ mod tests {
                 registry: RefCell::new(registry),
                 unregistered: RefCell::new(Vec::new()),
                 registered: RefCell::new(Vec::new()),
+                registration_fails: false,
             },
             repository,
             app_data_dir,
@@ -981,8 +1183,13 @@ mod tests {
             .next()
             .expect("the removal recorded what it set aside");
 
-        restore_quarantined_font(&installed.repository, &set_aside, &installed.environment)
-            .expect("a font FontNest set aside is one it can put back");
+        restore_quarantined_font(
+            &installed.repository,
+            &set_aside,
+            &installed.app_data_dir,
+            &installed.environment,
+        )
+        .expect("a font FontNest set aside is one it can put back");
 
         assert!(installed.path.exists(), "the file is back where it was");
         assert_eq!(
@@ -1042,9 +1249,13 @@ mod tests {
         )
         .expect("the swap");
 
-        let refusal =
-            restore_quarantined_font(&installed.repository, &set_aside, &installed.environment)
-                .expect_err("bytes that are not the ones set aside are not put back");
+        let refusal = restore_quarantined_font(
+            &installed.repository,
+            &set_aside,
+            &installed.app_data_dir,
+            &installed.environment,
+        )
+        .expect_err("bytes that are not the ones set aside are not put back");
 
         assert_eq!(refusal, RestoreRefusal::ContentMismatch);
         assert!(
@@ -1083,9 +1294,13 @@ mod tests {
             .expect("one set aside");
         std::fs::write(&installed.path, &installed.bytes).expect("the font is back by other means");
 
-        let refusal =
-            restore_quarantined_font(&installed.repository, &set_aside, &installed.environment)
-                .expect_err("there is nothing to put back");
+        let refusal = restore_quarantined_font(
+            &installed.repository,
+            &set_aside,
+            &installed.app_data_dir,
+            &installed.environment,
+        )
+        .expect_err("there is nothing to put back");
 
         assert_eq!(refusal, RestoreRefusal::AlreadyInstalled);
     }
@@ -1206,6 +1421,330 @@ mod tests {
                 .len(),
             1,
             "and the record stays"
+        );
+    }
+
+    /// A font already set aside, built from plain bytes. Putting a font back and discarding one
+    /// never parse it, so unlike the tests above these run on any machine.
+    struct SetAside {
+        environment: FakeEnvironment,
+        repository: ManagedInstallationRepository,
+        app_data_dir: PathBuf,
+        font: QuarantinedFont,
+        bytes: Vec<u8>,
+    }
+
+    fn set_aside(root: &Path) -> SetAside {
+        let bytes = b"the bytes FontNest set aside".to_vec();
+        let hash = content_hash(&bytes);
+        let name = managed_file_name("Test-Regular.ttf", &hash).expect("a managed file name");
+
+        let font_directory = root.join("Fonts");
+        std::fs::create_dir_all(&font_directory).expect("the user font directory");
+        let app_data_dir = root.join("FontNest");
+        let quarantine = app_data_dir
+            .join(QUARANTINE_DIRECTORY)
+            .join("uninstall-fixture");
+        std::fs::create_dir_all(&quarantine).expect("the quarantine");
+        let quarantine_path = quarantine.join(&name);
+        std::fs::write(&quarantine_path, &bytes).expect("the set-aside file");
+
+        let repository = ManagedInstallationRepository::in_app_data_dir(&app_data_dir);
+        repository.initialize().expect("the migrations");
+        let font = QuarantinedFont {
+            id: format!("{PROVIDER}:{ARTIFACT}"),
+            provider: PROVIDER.to_owned(),
+            family_id: FAMILY.to_owned(),
+            artifact_id: ARTIFACT.to_owned(),
+            family_name: "Test".to_owned(),
+            display_name: "Test Regular".to_owned(),
+            source_hash: hash,
+            installed_path: font_directory.join(&name).to_string_lossy().into_owned(),
+            registry_value_name: "Test Regular (TrueType)".to_owned(),
+            quarantine_path: quarantine_path.to_string_lossy().into_owned(),
+            license: "OFL-1.1".to_owned(),
+            license_path: String::new(),
+            removed_at: 1_790_000_000,
+        };
+        repository
+            .commit_uninstall("uninstall:fixture", &[], std::slice::from_ref(&font))
+            .expect("the record of what was set aside");
+
+        SetAside {
+            environment: FakeEnvironment {
+                font_directory,
+                artifacts: HashMap::new(),
+                registry: RefCell::new(HashMap::new()),
+                unregistered: RefCell::new(Vec::new()),
+                registered: RefCell::new(Vec::new()),
+                registration_fails: false,
+            },
+            repository,
+            app_data_dir,
+            font,
+            bytes,
+        }
+    }
+
+    fn open_operations(repository: &ManagedInstallationRepository) -> usize {
+        repository
+            .interrupted_operations()
+            .expect("the journal")
+            .len()
+    }
+
+    fn the_step(font: &QuarantinedFont) -> OperationStep {
+        OperationStep {
+            artifact_id: font.artifact_id.clone(),
+            display_name: font.display_name.clone(),
+            installed_path: font.installed_path.clone(),
+            registry_value_name: font.registry_value_name.clone(),
+            quarantine_path: font.quarantine_path.clone(),
+        }
+    }
+
+    #[test]
+    fn putting_a_font_back_closes_the_journal_entry_it_opened() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let fixture = set_aside(temp.path());
+
+        restore_quarantined_font(
+            &fixture.repository,
+            &fixture.font,
+            &fixture.app_data_dir,
+            &fixture.environment,
+        )
+        .expect("a font FontNest set aside is one it can put back");
+
+        assert_eq!(
+            std::fs::read(&fixture.font.installed_path).expect("the file is back"),
+            fixture.bytes
+        );
+        assert_eq!(
+            fixture.environment.registered.borrow().as_slice(),
+            std::slice::from_ref(&fixture.font.registry_value_name)
+        );
+        assert_eq!(
+            fixture
+                .repository
+                .all_installations()
+                .expect("the ledger")
+                .len(),
+            1
+        );
+        assert!(
+            fixture
+                .repository
+                .quarantined_fonts()
+                .expect("the quarantine")
+                .is_empty()
+        );
+        assert_eq!(open_operations(&fixture.repository), 0);
+    }
+
+    // The registration a font goes back under can have been taken since it was set aside. Writing
+    // over it would quietly take the other font out of service.
+    #[test]
+    fn a_registration_another_font_now_holds_is_not_taken_over() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let fixture = set_aside(temp.path());
+        let other = temp.path().join("Fonts").join("Someone-Else.ttf");
+        fixture.environment.registry.borrow_mut().insert(
+            fixture.font.registry_value_name.clone(),
+            other.to_string_lossy().into_owned(),
+        );
+
+        let refusal = restore_quarantined_font(
+            &fixture.repository,
+            &fixture.font,
+            &fixture.app_data_dir,
+            &fixture.environment,
+        )
+        .expect_err("the name belongs to another font");
+
+        assert_eq!(refusal, RestoreRefusal::RegistryConflict);
+        assert_eq!(
+            fixture
+                .environment
+                .registry
+                .borrow()
+                .get(&fixture.font.registry_value_name),
+            Some(&other.to_string_lossy().into_owned()),
+            "the other font keeps its registration"
+        );
+        assert!(fixture.environment.registered.borrow().is_empty());
+        assert!(
+            Path::new(&fixture.font.quarantine_path).exists(),
+            "still set aside"
+        );
+        assert!(!Path::new(&fixture.font.installed_path).exists());
+        assert_eq!(
+            open_operations(&fixture.repository),
+            0,
+            "a refusal leaves nothing for the next launch"
+        );
+    }
+
+    // A stale registration of the font's own path is not another font's, and must not strand it.
+    #[test]
+    fn a_registration_left_pointing_at_the_fonts_own_path_does_not_block_it() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let fixture = set_aside(temp.path());
+        fixture.environment.registry.borrow_mut().insert(
+            fixture.font.registry_value_name.clone(),
+            fixture.font.installed_path.clone(),
+        );
+
+        restore_quarantined_font(
+            &fixture.repository,
+            &fixture.font,
+            &fixture.app_data_dir,
+            &fixture.environment,
+        )
+        .expect("the name already belongs to this font");
+
+        assert!(Path::new(&fixture.font.installed_path).exists());
+    }
+
+    #[test]
+    fn a_restore_that_fails_after_moving_the_file_sets_it_back_aside() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let mut fixture = set_aside(temp.path());
+        fixture.environment.registration_fails = true;
+
+        let refusal = restore_quarantined_font(
+            &fixture.repository,
+            &fixture.font,
+            &fixture.app_data_dir,
+            &fixture.environment,
+        )
+        .expect_err("the operating system refused the font");
+
+        assert_eq!(refusal, RestoreRefusal::Platform);
+        assert_eq!(
+            std::fs::read(&fixture.font.quarantine_path).expect("back in quarantine"),
+            fixture.bytes
+        );
+        assert!(!Path::new(&fixture.font.installed_path).exists());
+        assert_eq!(
+            fixture
+                .repository
+                .quarantined_fonts()
+                .expect("the quarantine")
+                .len(),
+            1,
+            "and still offered back"
+        );
+        assert_eq!(open_operations(&fixture.repository), 0);
+    }
+
+    // What the next launch does with a restore that died after the file moved and the font was
+    // registered, but before the ledger caught up.
+    #[test]
+    fn an_interrupted_restore_is_set_back_aside_and_can_be_settled_twice() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let fixture = set_aside(temp.path());
+        let step = the_step(&fixture.font);
+        std::fs::rename(&fixture.font.quarantine_path, &fixture.font.installed_path)
+            .expect("the file had moved back");
+        fixture.environment.registry.borrow_mut().insert(
+            fixture.font.registry_value_name.clone(),
+            std::fs::canonicalize(&fixture.font.installed_path)
+                .expect("the restored file")
+                .to_string_lossy()
+                .into_owned(),
+        );
+
+        undo_restore(&fixture.environment, &fixture.app_data_dir, &step)
+            .expect("an unfinished restore can be taken back");
+        undo_restore(&fixture.environment, &fixture.app_data_dir, &step)
+            .expect("and taking it back again changes nothing");
+
+        assert_eq!(
+            std::fs::read(&fixture.font.quarantine_path).expect("back in quarantine"),
+            fixture.bytes
+        );
+        assert!(!Path::new(&fixture.font.installed_path).exists());
+        assert!(
+            fixture.environment.registry.borrow().is_empty(),
+            "and unregistered"
+        );
+    }
+
+    // The journal is a file somebody can edit. Where it says a font goes back to has to be inside
+    // the quarantine, or undoing a restore becomes a way to move a font anywhere.
+    #[test]
+    fn undoing_a_restore_never_moves_a_font_outside_the_quarantine() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let fixture = set_aside(temp.path());
+        std::fs::rename(&fixture.font.quarantine_path, &fixture.font.installed_path)
+            .expect("the file had moved back");
+        let elsewhere = fixture.app_data_dir.join("not-the-quarantine.ttf");
+
+        let error = undo_restore(
+            &fixture.environment,
+            &fixture.app_data_dir,
+            &OperationStep {
+                quarantine_path: elsewhere.to_string_lossy().into_owned(),
+                ..the_step(&fixture.font)
+            },
+        )
+        .expect_err("only the quarantine is somewhere to set a font aside");
+
+        assert!(matches!(error, FontPlatformError::TargetConflict));
+        assert!(Path::new(&fixture.font.installed_path).exists());
+        assert!(!elsewhere.exists());
+    }
+
+    #[test]
+    fn discarding_closes_the_journal_entry_it_opened() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let fixture = set_aside(temp.path());
+
+        let freed =
+            discard_quarantined_font(&fixture.repository, &fixture.font, &fixture.app_data_dir)
+                .expect("a file FontNest set aside is one it may delete");
+
+        assert_eq!(freed, fixture.bytes.len() as u64);
+        assert!(!Path::new(&fixture.font.quarantine_path).exists());
+        assert!(
+            fixture
+                .repository
+                .quarantined_fonts()
+                .expect("the quarantine")
+                .is_empty()
+        );
+        assert_eq!(open_operations(&fixture.repository), 0);
+    }
+
+    // A discard that deleted the file and died before the ledger caught up used to leave a record
+    // nothing could act on: put back said missing, discard said outside the quarantine.
+    #[test]
+    fn an_interrupted_discard_is_settled_by_whether_the_file_is_still_there() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let fixture = set_aside(temp.path());
+        let step = the_step(&fixture.font);
+
+        finish_interrupted_discard(&fixture.repository, &step).expect("the file is still there");
+        assert_eq!(
+            fixture
+                .repository
+                .quarantined_fonts()
+                .expect("the quarantine")
+                .len(),
+            1,
+            "so the font stays set aside and listed"
+        );
+
+        std::fs::remove_file(&fixture.font.quarantine_path).expect("the delete had happened");
+        finish_interrupted_discard(&fixture.repository, &step).expect("the file is gone");
+        assert!(
+            fixture
+                .repository
+                .quarantined_fonts()
+                .expect("the quarantine")
+                .is_empty(),
+            "so the record goes too"
         );
     }
 }

@@ -62,7 +62,7 @@ impl ManagedStorage {
         // Undo it before the first command can act on a computer nobody has accounted for.
         Self {
             recovery: None,
-            report: recover_interrupted_operations(&repository),
+            report: recover_interrupted_operations(&repository, app_data_dir),
             _writer_lock: Some(writer_lock),
         }
     }

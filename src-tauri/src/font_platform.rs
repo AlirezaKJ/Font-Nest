@@ -632,10 +632,15 @@ pub fn unregister_user_font(
 
 /// Puts a font back into service after an uninstall was undone.
 ///
+/// A value that already names a different file is left exactly as it is and reported as a
+/// conflict, the same way installing and unregistering treat it: it belongs to another font, and
+/// writing over it would take that font out of service.
+///
 /// # Errors
 ///
-/// Returns [`FontPlatformError::RegistrationFailed`] when the operating system refuses the font,
-/// and the I/O error when the registry cannot be written.
+/// Returns [`FontPlatformError::RegistryConflict`] when the value names another file,
+/// [`FontPlatformError::RegistrationFailed`] when the operating system refuses the font, and the
+/// I/O error when the registry cannot be read or written.
 #[cfg(windows)]
 pub fn register_user_font(registry_value_name: &str, path: &Path) -> Result<(), FontPlatformError> {
     use winreg::RegKey;
@@ -644,6 +649,15 @@ pub fn register_user_font(registry_value_name: &str, path: &Path) -> Result<(), 
     let (fonts_key, _) = RegKey::predef(HKEY_CURRENT_USER)
         .create_subkey(USER_FONTS_REGISTRY_KEY)
         .map_err(FontPlatformError::Io)?;
+    match fonts_key.get_value::<String, _>(registry_value_name) {
+        Ok(existing) if !crate::managed_ownership::registration_names(&existing, path) => {
+            return Err(FontPlatformError::RegistryConflict);
+        }
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(FontPlatformError::Io(error));
+        }
+        _ => {}
+    }
     fonts_key
         .set_value(registry_value_name, &path.to_string_lossy().into_owned())
         .map_err(FontPlatformError::Io)?;

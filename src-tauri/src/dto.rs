@@ -581,6 +581,13 @@ impl CommandError {
         }
     }
 
+    pub const fn font_restore_conflict() -> Self {
+        Self {
+            code: "font_restore_conflict",
+            message: "Another font is already installed under that name, so FontNest left this one set aside. Remove the other font, then try again.",
+        }
+    }
+
     pub const fn font_restore_failed() -> Self {
         Self {
             code: "font_restore_failed",

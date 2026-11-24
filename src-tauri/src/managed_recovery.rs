@@ -10,16 +10,23 @@
 //! what its registry value will be called before it touches either, and the ledger rows and the
 //! removal of that intent record commit together. So at startup the rule is simple: an intent
 //! record that outlived its process describes work `FontNest` cannot prove it finished, and the
-//! only safe direction is backwards. Recovery undoes it and leaves the computer as it was.
+//! only safe direction is backwards. Recovery undoes it and leaves the computer as the ledger
+//! still describes it.
+//!
+//! Removing, restoring and discarding go through the same journal. The one exception to going
+//! backwards is a discard that already deleted its file: nothing can bring that back, so recovery
+//! finishes it instead and forgets the record.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::font_platform::{FontPlatformError, PlatformInstallation, rollback_user_font};
 use crate::managed_installations::{
     InterruptedOperation, ManagedInstallationRepository, OperationKind, OperationStep,
 };
 use crate::managed_ownership::SystemEnvironment;
-use crate::managed_uninstall::restore_uninstalled_font;
+use crate::managed_uninstall::{
+    UninstallError, finish_interrupted_discard, restore_uninstalled_font, undo_restore,
+};
 
 /// How many launches may try to undo the same operation before `FontNest` stops retrying it. An
 /// operation that fails this often is not going to succeed on the next launch either, and retrying
@@ -37,6 +44,15 @@ pub struct RecoveryReport {
     pub quarantined: u32,
 }
 
+/// Why one step of an interrupted operation could not be settled.
+#[derive(Debug, thiserror::Error)]
+enum UndoError {
+    #[error(transparent)]
+    Platform(#[from] FontPlatformError),
+    #[error(transparent)]
+    Ledger(#[from] UninstallError),
+}
+
 /// Undoes every operation the journal still holds open.
 ///
 /// Never fails: a ledger that cannot be read leaves the computer exactly as it was, which is the
@@ -44,22 +60,31 @@ pub struct RecoveryReport {
 /// commands that would mutate managed fonts already refuse when the ledger is untrustworthy.
 pub fn recover_interrupted_operations(
     repository: &ManagedInstallationRepository,
+    app_data_dir: &Path,
 ) -> RecoveryReport {
-    recover_with(repository, |kind, step| match kind {
-        OperationKind::Install => rollback_user_font(&PlatformInstallation {
-            installed_path: PathBuf::from(&step.installed_path),
-            registry_value_name: step.registry_value_name.clone(),
-            display_name: step.display_name.clone(),
-        }),
-        // An uninstall that never committed still has the font recorded as installed, so putting
-        // it back is what agrees with the ledger.
-        OperationKind::Uninstall => restore_uninstalled_font(&SystemEnvironment, step),
+    recover_with(repository, |kind, step| -> Result<(), UndoError> {
+        match kind {
+            OperationKind::Install => rollback_user_font(&PlatformInstallation {
+                installed_path: PathBuf::from(&step.installed_path),
+                registry_value_name: step.registry_value_name.clone(),
+                display_name: step.display_name.clone(),
+            })?,
+            // An uninstall that never committed still has the font recorded as installed, so
+            // putting it back is what agrees with the ledger.
+            OperationKind::Uninstall => restore_uninstalled_font(&SystemEnvironment, step)?,
+            // A restore that never committed still has the font recorded as set aside, so setting
+            // it back aside is what agrees with the ledger.
+            OperationKind::Restore => undo_restore(&SystemEnvironment, app_data_dir, step)?,
+            OperationKind::Discard => finish_interrupted_discard(repository, step)?,
+        }
+        Ok(())
     })
 }
 
-fn recover_with<U>(repository: &ManagedInstallationRepository, undo: U) -> RecoveryReport
+fn recover_with<U, E>(repository: &ManagedInstallationRepository, undo: U) -> RecoveryReport
 where
-    U: Fn(OperationKind, &OperationStep) -> Result<(), FontPlatformError>,
+    U: Fn(OperationKind, &OperationStep) -> Result<(), E>,
+    E: std::fmt::Display,
 {
     let operations = match repository.interrupted_operations() {
         Ok(operations) => operations,
@@ -96,19 +121,24 @@ where
 
 /// Returns whether the whole operation was undone. A partly undone operation stays in the journal:
 /// the next launch retries the steps that are left rather than forgetting them.
-fn undo_operation<U>(
+fn undo_operation<U, E>(
     repository: &ManagedInstallationRepository,
     operation: &InterruptedOperation,
     undo: &U,
 ) -> bool
 where
-    U: Fn(OperationKind, &OperationStep) -> Result<(), FontPlatformError>,
+    U: Fn(OperationKind, &OperationStep) -> Result<(), E>,
+    E: std::fmt::Display,
 {
     for step in &operation.steps {
-        // Only an installation has to ask. An uninstall that did not commit left the row in place
+        // Only the operations whose undo takes a font out of the font folder have to ask: an
+        // installation and a restore. An uninstall that did not commit left the row in place
         // deliberately, and that row is the reason to put the font back rather than a reason to
-        // leave it alone.
-        if operation.kind == OperationKind::Install {
+        // leave it alone. A discard only ever touches the quarantine.
+        if matches!(
+            operation.kind,
+            OperationKind::Install | OperationKind::Restore
+        ) {
             match repository.is_recorded_installation(&step.installed_path) {
                 // The ledger already proves this font was installed and accounted for, so the
                 // intent record is stale rather than describing something to take away. Leaving
@@ -224,7 +254,7 @@ mod tests {
         let repository = interrupted(temp.path());
         let undone = RefCell::new(Vec::new());
 
-        let report = recover_with(&repository, |_, step| {
+        let report = recover_with(&repository, |_, step| -> Result<(), FontPlatformError> {
             undone.borrow_mut().push(step.installed_path.clone());
             Ok(())
         });
@@ -246,6 +276,59 @@ mod tests {
         );
     }
 
+    // Undoing a restore takes a font out of the font folder, so it asks the same question an
+    // installation does before it does that.
+    #[test]
+    fn an_unfinished_restore_never_takes_away_a_font_the_ledger_owns() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let repository = ManagedInstallationRepository::in_app_data_dir(temp.path());
+        repository.initialize().expect("the migrations");
+        repository
+            .begin_operation(
+                "restore:gf:inter:1",
+                OperationKind::Restore,
+                "google-fonts",
+                &[step()],
+            )
+            .expect("the journal write");
+        repository
+            .commit_operation("google-fonts:earlier", &[record()])
+            .expect("the ledger write");
+
+        let report = recover_with(&repository, |_, _| -> Result<(), FontPlatformError> {
+            panic!("an installed font must not be set aside")
+        });
+
+        assert_eq!(report.recovered, 1);
+    }
+
+    // Each kind reaches the undo that belongs to it.
+    #[test]
+    fn restores_and_discards_are_handed_to_recovery_as_themselves() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let repository = ManagedInstallationRepository::in_app_data_dir(temp.path());
+        repository.initialize().expect("the migrations");
+        for (id, kind) in [
+            ("restore:gf:inter:1", OperationKind::Restore),
+            ("discard:gf:inter:2", OperationKind::Discard),
+        ] {
+            repository
+                .begin_operation(id, kind, "google-fonts", &[step()])
+                .expect("the journal write");
+        }
+        let seen = RefCell::new(Vec::new());
+
+        let report = recover_with(&repository, |kind, _| -> Result<(), FontPlatformError> {
+            seen.borrow_mut().push(kind);
+            Ok(())
+        });
+
+        assert_eq!(report.recovered, 2);
+        let seen = seen.into_inner();
+        assert!(seen.contains(&OperationKind::Restore));
+        assert!(seen.contains(&OperationKind::Discard));
+    }
+
     #[test]
     fn a_committed_installation_is_never_deleted_by_a_stale_journal_entry() {
         let temp = tempfile::tempdir().expect("a temporary directory");
@@ -256,7 +339,7 @@ mod tests {
             .commit_operation("google-fonts:earlier", &[record()])
             .expect("the ledger write");
 
-        let report = recover_with(&repository, |_, _| {
+        let report = recover_with(&repository, |_, _| -> Result<(), FontPlatformError> {
             panic!("an installed font must not be rolled back")
         });
 
@@ -320,7 +403,9 @@ mod tests {
         let repository = ManagedInstallationRepository::in_app_data_dir(temp.path());
         repository.initialize().expect("the first migration");
 
-        let report = recover_with(&repository, |_, _| panic!("there is nothing to undo"));
+        let report = recover_with(&repository, |_, _| -> Result<(), FontPlatformError> {
+            panic!("there is nothing to undo")
+        });
 
         assert_eq!(report, RecoveryReport::default());
     }
