@@ -1,0 +1,436 @@
+# How FontNest works
+
+This is the current state of the system: where state lives, how data moves between Rust and the
+web view, where the trust boundaries are, and which module owns what. It is not a roadmap
+(`docs/Todos.md`) or a history (commit messages). The hard rules are the **Invariants** list in
+`CLAUDE.md`; this file explains them.
+
+Keep it current. If you change something fundamental, update this file and the Invariants list in
+the same change (see `CLAUDE.md`). If you find it disagreeing with the code, fix whichever is
+wrong.
+
+Last checked against the code: 2026-11-24 (v0.1.5).
+
+## The shape
+
+Two halves with one boundary between them:
+
+- **Rust (`src-tauri/src/`)** owns everything trusted: the filesystem, the SQLite ledger, font
+  parsing, Windows font registration, the network, and the rules about what may be installed or
+  removed.
+- **The web view (`src/`)** is a SvelteKit SPA that presents and asks. It has no filesystem or
+  network access of its own. It talks to Rust only through Tauri commands, and it gets font bytes
+  only through the `fontnest-preview` protocol.
+
+### IPC
+
+- Commands are implemented in `commands.rs` and registered in `lib.rs` (`generate_handler!`).
+  Every one has a typed wrapper in `src/lib/tauri/commands.ts`. Components call the wrapper, never
+  `invoke` directly.
+- DTOs are Rust types with `#[ts(export)]` in `dto.rs`, `local_import.rs` and `preferences.rs`.
+  `pnpm typegen` writes them to `src/lib/bindings/`, which is generated and never hand-edited.
+  `CommandError` is not exported; the frontend sees its serialized shape.
+- Blocking work (scans, parsing, file IO, SQLite) runs in `tauri::async_runtime::spawn_blocking`
+  so the command thread stays free.
+- Streaming uses `tauri::ipc::Channel`: parser JSON export (`FontParserJsonEvent`) and update
+  download progress (`AppUpdateEvent`).
+- App commands need no capability entry (`build.rs` declares no allowlist). Plugin permissions
+  live in `src-tauri/capabilities/default.json` and are kept to the window controls, event
+  listen/unlisten, and the open dialog. There is no shell permission.
+
+### Adding a command
+
+1. Implement it in `commands.rs`. Start with `ensure_trusted_window(&window)?`, then validate
+   every argument (`validate_face_id`, `validate_export_id`, `google_fonts::is_safe_id`, and so
+   on). If it mutates managed fonts, call `ManagedStorage::ensure_writable()` next.
+2. Register it in `lib.rs`.
+3. Add the typed wrapper in `src/lib/tauri/commands.ts`.
+4. If it introduces a DTO, export it with ts-rs and run `pnpm typegen`.
+
+## Trust boundary
+
+### What the web view is allowed to do
+
+The CSP in `tauri.conf.json` (checked by `src/lib/tauri-config.spec.ts`):
+
+- `connect-src` is IPC only. The web view cannot fetch anything from the network. The remote
+  changelog is fetched by Rust (`fetch_remote_changelog`) for that reason.
+- `font-src` is `'self'` (the bundled interface fonts in `static/fonts/`) plus the preview
+  protocol. `data:` is deliberately absent so a font sent as text cannot render.
+- `object-src`, `frame-src` are `'none'`; `freezePrototype` is on.
+
+### Which windows are trusted
+
+`ensure_trusted_window` checks the calling window's URL with `is_trusted_app_origin`: it must be
+`tauri://localhost` or `http(s)://tauri.localhost`, or, in debug builds only, the exact origin of
+the configured dev server. The dev URL is read from the running config because `pnpm desktop`
+picks a free port at launch. Release builds never trust a dev origin.
+
+### What crosses the boundary
+
+The web view names things by opaque ID, never by path:
+
+| ID                         | Shape / source                                   | Resolved by                  |
+| -------------------------- | ------------------------------------------------ | ---------------------------- |
+| `face:<32 hex>`            | `font_identity.rs`                               | the in-memory catalogue only |
+| `family:<32 hex>`          | `font_identity.rs`                               | the in-memory catalogue only |
+| Google family/artifact IDs | must pass `is_safe_id` and exist in the manifest | the bundled manifest         |
+| Managed record IDs         | ledger row IDs                                   | a lookup in the ledger       |
+| Export IDs                 | alphanumeric or `-`, at most 64 chars            | never touch the filesystem   |
+
+Paths cross in exactly these places:
+
+- **In**, from a file dialog the person used: `validate_font_file` (preview a picked file),
+  `preflight_font_import` and `import_font_files`. Rust treats them as a question, not an
+  authority: it re-reads the file, caps the size, and re-parses. Import re-reviews every file at
+  import time, so a file that changed after review is refused.
+- **Out**: `font_face_file_path`, used only by the Copy file path action. Catalogue summaries carry
+  a sanitized file name, not a path. `reveal_font_face_file` resolves the path inside Rust and
+  never returns it. Import review results echo back the `sourcePath` the person chose.
+
+## Font bytes to the screen
+
+Every route ends in the same place: validated bytes in `local_fonts::PreviewStore`, a handle, and
+a URL on the `fontnest-preview` protocol (`http://fontnest-preview.localhost/<handle>` on Windows,
+`fontnest-preview://localhost/<handle>` elsewhere).
+
+| Source            | Command                       | Before registration                                                                                                                       |
+| ----------------- | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| Installed face    | `preview_font_face(faceId)`   | path resolved from the catalogue, 64 MiB cap, a face in a collection rebuilt as a standalone SFNT, then `validate_and_register`           |
+| Picked local file | `validate_font_file(path)`    | must be a file, 64 MiB cap, then `validate_and_register`                                                                                  |
+| Google preview    | `prepare_google_font_preview` | artifact must be in the manifest; bytes from cache or download must match its size and Git blob hash; then `font_platform::validate_font` |
+
+- `validate_and_register` rejects a whole collection if any face fails: every face must parse,
+  have glyphs, and carry family and PostScript names.
+- `serve_preview_bytes` (`lib.rs`) answers 404 to any handle that is not 40 hex chars or is
+  unknown, sends `Cache-Control: no-store`, and grants CORS only to a trusted origin.
+- The store holds at most 24 entries / 192 MiB and evicts the oldest. Google previews are keyed by
+  their Git blob digest, so asking twice reuses the same entry.
+- Each registration gets a synthetic family name (`FontNestPreview-<hex>` for local and installed,
+  `FontNestRemote<hex>` for Google). Face-exact surfaces (glyphs, character grid, metrics) render
+  under that name so the OS can never pick a duplicate installed family or fall back to a system
+  font. The type tester and weight rows use the installed family name on purpose, because they
+  compare cuts across a family.
+- On the frontend, `src/lib/fonts/local-fonts.ts` reference-counts `FontFace` objects and removes
+  them when the last holder lets go. `session-fonts.ts` registers newly installed Google fonts
+  under their real family name for the current session, so Library shows them without a restart.
+
+## Installed-font catalogue
+
+- `catalogue.rs` scans with fontdb `load_system_fonts()` in `spawn_blocking` and groups faces into
+  families. The result replaces `CatalogueState` (a `Mutex<Option<FontCatalogueStore>>`) in memory.
+  The catalogue is rebuilt on every scan and not persisted yet.
+- `font_identity.rs` decides when two fonts are the same font. A face is its file identity (volume
+  serial plus file index on Windows, device plus inode elsewhere) plus its face index plus its
+  PostScript name, so a rename keeps the ID and a byte-identical copy elsewhere does not share it.
+  A family is its name normalized for case and whitespace. IDs are the first 128 bits of a
+  versioned SHA-256, so they leak neither paths nor names. The scan records them in the ledger's
+  `font_identities` table, except in read-only mode.
+- `font_origin.rs` classifies origin from the path plus a list of families Windows ships. There is
+  no "managed" origin: whether FontNest installed something comes from the ledger.
+- `font_variations.rs` detects variable faces cheaply from the `fvar` table entry.
+- `font_inspection.rs` produces metrics, glyph outlines, and the parser JSON export. The export is
+  bounded: over 4 MiB it is rebuilt without per-glyph and per-codepoint arrays rather than cut, and
+  at most 8 exports run at once, each cancellable.
+
+## Managed fonts: install, remove, restore
+
+### Scope
+
+Windows only, current user only. Files go to `%LOCALAPPDATA%\Microsoft\Windows\Fonts` as
+`FontNest-<12 hex>-<stem>.<ttf|otf>` and are registered under
+`HKCU\Software\Microsoft\Windows NT\CurrentVersion\Fonts`. On other platforms the
+`font_platform.rs` functions return `UnsupportedPlatform`, so install and removal fail there.
+
+### The ledger
+
+- `<app data>/fontnest.sqlite3`, owned by `managed_installations.rs`. WAL, `synchronous = FULL`,
+  foreign keys on.
+- Tables: `managed_installations` (what FontNest owns), `managed_operations` and
+  `managed_operation_steps` (the journal), `quarantined_fonts`, `font_identities`.
+- Migrations are the numbered `MIGRATIONS` list stamped into `PRAGMA user_version`, forward only,
+  each in its own transaction. `SCHEMA_VERSION` must equal the migration count (a test checks).
+  A ledger from a newer build is `SchemaTooNew` and left untouched.
+- The ledger is a claim, not a proof. Anyone can edit the file, so nothing that removes a font
+  trusts a path stored in it (see Removal).
+
+### Writer lock and read-only mode
+
+At startup `ManagedStorage::initialize` (`managed_storage.rs`) takes `<app data>/fontnest.lock`
+(an exclusive handle on Windows; a placeholder that excludes nothing elsewhere) and migrates the
+ledger. If the folder, the lock, or the migration fails, the whole session is read-only:
+`LedgerUnavailable`, `SchemaTooNew`, or `Locked`. Install, uninstall, remove, restore, discard and
+import then refuse via `ensure_writable()`. `managed_storage_status` tells the interface why, so it
+can explain instead of offering actions that will be refused.
+
+### The journal
+
+A managed operation resolves every target path and registry value up front, writes that plan with
+`begin_operation` before touching anything, and finishes with a commit that changes the ledger and
+closes the journal entry in one transaction (`commit_operation`, `commit_uninstall`,
+`commit_restore`, `commit_discard`). FontNest only claims a font it can prove it placed.
+
+The kinds are `install`, `uninstall`, `restore` and `discard`. The kind is stored as text, so a new
+one needs no migration, and a build that meets a kind it does not know leaves that entry alone.
+Every check that can refuse runs before the entry opens, so a refusal leaves nothing for recovery.
+
+### Install (Google Fonts)
+
+`google_fonts::install_fonts`:
+
+1. Check the request against the bundled manifest (at most 32 files, 128 MiB). Skip what the
+   ledger already has.
+2. Fetch the licence, then each font from cache or download (see Network), verified.
+3. Plan the target file names and registry values, and journal the plan.
+4. For each font (`font_platform::install_planned_user_font`): refuse if the target exists, write a
+   temp file, fsync, rename into place, refuse if the registry value already names another file,
+   set it, `AddFontResourceExW`, broadcast `WM_FONTCHANGE`.
+5. Commit. On failure, roll back in reverse order. The journal stays open if the rollback was not
+   clean, so startup recovery finishes it.
+
+The licence is kept at `<app data>/licenses/google-fonts/`.
+
+### Import (local files)
+
+`local_import.rs`, provider `"local"`:
+
+- `review` (preflight) gives each file one verdict decided from its bytes: `installable`,
+  `alreadyInstalled`, `repeatedSelection`, `previewOnly`, `unreadable`, `tooLarge`,
+  `systemOwned`, `missing`.
+- Folder walks skip symlinks, go at most 4 deep, and stop at 500 candidates. System font folders
+  are refused. Collections (`.ttc`/`.otc`) are preview only. Files over 64 MiB are refused.
+  Duplicates are detected by content hash.
+- `import` reviews every file again, then installs each one independently; each file's outcome is
+  reported.
+
+### Removal
+
+`managed_uninstall::uninstall_family`:
+
+1. Every artifact goes through `managed_ownership::authorize_uninstall`, which only reads. For a
+   Google font it derives the expected file name and hash from the bundled manifest; for a local
+   import (no manifest) it takes only the file name from the ledger, and only if it is a managed
+   `FontNest-<12 hex>-` name, whose hex prefix the bytes' hash must then match. The folder always
+   comes from the platform, never the ledger. It refuses reparse points and files with extra hard
+   links, requires canonical containment directly in the user font folder, checks the content
+   hash, recomputes the registry name from the bytes, requires any existing registry value to point
+   at this file, and requires the file to classify as user-installed. Anything unproven is reported
+   and left alone.
+2. Journal the plan, including where each file will be set aside.
+3. Unregister. `unregister_user_font` deletes a registry value only when it still resolves to the
+   exact proven file.
+4. Move the file to `<app data>/quarantine/<operation>/`. The file identity is checked before and
+   after the move; a cross-volume move falls back to copy, verify, remove.
+5. In one transaction: delete the ledger rows, add `quarantined_fonts` rows, close the journal.
+
+**Restore** (`restore_quarantined_font`) checks the hash against the stored one, requires the
+original path to be empty and a managed name in the font folder, and refuses with
+`RegistryConflict` if the registry value now names another file. Then it journals, moves the file
+back, re-registers, and moves the row back while closing the journal (`commit_restore`). If
+anything fails after the file moved, `undo_restore` sets it back aside on the spot.
+`font_platform::register_user_font` refuses a value that names another file as well, so recovery
+cannot overwrite one either.
+
+**Discard** (`discard_quarantined_font`) is the only permanent delete: the file must not be a
+symlink and must sit inside the quarantine folder. It journals, deletes the file, then forgets the
+row while closing the journal (`commit_discard`).
+
+### Startup recovery
+
+`managed_recovery::recover_interrupted_operations` runs once the lock is held and the ledger is
+trusted, before any command can act. It settles every open journal entry so the computer matches
+what the ledger still says:
+
+- **install**: rolled back (`rollback_user_font`).
+- **uninstall**: the font is put back (`restore_uninstalled_font`).
+- **restore**: the font is unregistered if the value still names it, and moved back into the
+  quarantine path the journal names, which must be empty and inside `quarantine/`
+  (`undo_restore`).
+- **discard**: a delete cannot be undone, so this goes whichever way the file says. If the file is
+  still there, nothing happened and the font stays listed; if it is gone, the row is forgotten
+  (`finish_interrupted_discard`).
+
+Install and restore steps are skipped when the ledger already records an installation at that
+path, so a stale entry can never take away an owned font. Every undo is idempotent. An operation
+that fails 3 launches in a row is marked quarantined and not retried; the count is reported through
+`managed_storage_status`.
+
+## Online catalogue and network
+
+- The Google Fonts catalogue is a pinned snapshot, `src-tauri/resources/google-fonts.json`,
+  compiled in with `include_str!` and validated at load (schema 1, `.ttf` only, at most 64 MiB per
+  artifact, unique IDs, URLs under the pinned commit). `shipped_manifest_tests` run against the
+  real file.
+- `pnpm fonts:refresh` regenerates it from the GitHub tree API and the Google Webfonts API, keeping
+  only OFL, Apache and UFL families. The API key comes from `.env.local` (gitignored) and is used
+  only by that script. `pnpm fonts:fixture` builds a six-family fixture.
+- Network calls, all from Rust:
+    - Fonts and licences: `https://raw.githubusercontent.com/google/fonts/<sourceCommit>/...` only.
+      HTTPS, no redirects, 30 s timeout, streamed size cap, then exact size and Git blob SHA-1
+      against the manifest before anything parses the bytes.
+    - Remote changelog: a fixed GitHub raw URL. HTTPS, at most 3 redirects, 10 s, 512 KiB.
+    - Updater: the GitHub release `latest.json`, verified with the minisign public key in
+      `tauri.conf.json`.
+- Downloaded artifacts are cached at `<app cache>/google-fonts/<git blob sha>.ttf`. A cached file
+  is re-verified on every read and deleted if it no longer matches.
+
+## Where state lives
+
+| State                                                                                              | Owner       | Where                                                                               |
+| -------------------------------------------------------------------------------------------------- | ----------- | ----------------------------------------------------------------------------------- |
+| Managed installs, journal, quarantine records, font IDs                                            | Rust        | `<app data>/fontnest.sqlite3`                                                       |
+| Writer lock                                                                                        | Rust        | `<app data>/fontnest.lock`                                                          |
+| Set-aside font files                                                                               | Rust        | `<app data>/quarantine/<operation>/`                                                |
+| Preserved licences                                                                                 | Rust        | `<app data>/licenses/google-fonts/`                                                 |
+| Downloaded Google artifacts                                                                        | Rust        | `<app cache>/google-fonts/`                                                         |
+| Settings (theme, density, focus outlines, specimen text, sidebar, pinned families) and the session | Rust file   | `<app data>/preferences.json` (`preferences.rs`)                                    |
+| Window size, position, maximized                                                                   | Rust file   | `<app data>/window-state.json` (`window_state.rs`)                                  |
+| Installed-font catalogue                                                                           | Rust memory | `CatalogueState`, rebuilt every scan                                                |
+| Preview bytes                                                                                      | Rust memory | `PreviewStore`                                                                      |
+| Library search, filters, sort, specimen, display limit                                             | Frontend    | `LibrarySettings` (`src/lib/library/settings.svelte.ts`), saved through the session |
+| Discover filters and sort                                                                          | Frontend    | local to `DiscoverView`, not saved                                                  |
+| Current view, selection, toasts, import review, inventory                                          | Frontend    | `src/routes/+page.svelte`                                                           |
+| Context menu                                                                                       | Frontend    | `src/lib/context-menu/store.svelte.ts`                                              |
+| Update state, release notes                                                                        | Frontend    | `svelte/store` writables in `app-updater.ts` and `release-notes/loader.ts`          |
+| Last-seen release version                                                                          | Web view    | `localStorage` `fontnest.releaseNotes.lastSeenVersion.v1` (see Known gaps)          |
+
+`<app data>` is Tauri's app data directory for `com.fontnest.desktop`; `<app cache>` is its cache
+directory.
+
+### The settings files
+
+- `preferences.json` is `{ version: 1, ... }`, written through a temp file and a rename. Every
+  field has a serde default, and Rust bounds what it hands back (2,000-character specimen, 500
+  pins). An unparseable file is moved to `preferences.json.unreadable` and defaults take over. An
+  older version loads normally and the next save writes it forward.
+- A document from a newer build belongs to that build. `versioned_document` reads only its
+  `version` stamp, before the rest is parsed, so a shape this build cannot read is still
+  recognized and never moved aside. `preferences::load` then reports `NewerVersion` with defaults,
+  and `preferences::save` refuses with `SaveError::NewerVersion` without touching the file. The
+  interface explains once and stops asking to save for that session.
+- `session` inside it is passed through by Rust uninterpreted. `src/lib/session.ts` checks each
+  field on its own, so one bad value is dropped rather than losing the session. It is applied once,
+  after the first scan, and `reconcileSession` drops selections the catalogue no longer has. The
+  What's New view is never restored.
+- Saving: discrete actions save at once; specimen typing and session changes go through a 400 ms
+  debounce that flushes when the page hides.
+- `window-state.json` is restored before the window is shown, clamped to the current monitors and
+  the window's minimum size; a rectangle that would land off every monitor keeps its size and is
+  centred. A newer build's file is ignored on load and skipped on save.
+- `localStorage` key `fontnest.preferences.v1` is the store in browser-only dev mode. On desktop,
+  `src/lib/preferences/store.ts` adopts it once (only if the native file is untouched) and then
+  clears it.
+
+## Frontend shell
+
+- SPA: adapter-static with an `index.html` fallback, `ssr = false`, runes forced. This is
+  configured in `vite.config.ts`; there is no `svelte.config.js`.
+- No router. `AppView` (`library | discover | duplicates | preview | settings | whatsNew`) is
+  declared in `AppNavigation.svelte`, and `+page.svelte` picks the view with an `{#if}` chain.
+  Each view is a component in `src/lib/components/`.
+- `+page.svelte` still owns: the scan and catalogue mode, selection, pinned previews, theme and
+  density, toasts, import review, managed inventory (loaded when Settings opens), context-menu
+  builders, the `/` and Escape keys, revealing the window, the update check, and all persistence.
+- The window launches hidden (`visible: false`). The frontend reveals it after the first themed
+  frame; Rust shows it after 5 s anyway so the app can never run with no window. The theme is
+  applied before first paint.
+- Release notes: `CHANGELOG.md` is bundled as raw text and parsed by `release-notes/changelog.ts`.
+  The remote copy is used only if it has at least as many entries as the bundled one.
+- Updater: checks 8 s after start on desktop. `install_app_update` checks again and refuses if the
+  version differs from the one the person was shown.
+
+### Browser-only dev mode
+
+`pnpm dev` runs the UI without Tauri. Detection is `'__TAURI_INTERNALS__' in window`, written
+inline wherever it is needed. In that mode the library is `src/lib/catalogue/browser-catalogue.ts`
+(ten sample families with real-format IDs and one faked conflict), Discover uses sample families,
+settings use `localStorage`, the changelog is fetched directly, the updater reports unsupported,
+and metrics, outlines and window controls are disabled. `pnpm desktop` runs the real app.
+
+## Module map
+
+### Rust (`src-tauri/src/`)
+
+- `lib.rs`: app wiring, managed state, the `fontnest-preview` handler, command registry, startup.
+- `commands.rs`: the IPC surface, window trust check, argument validation, error mapping.
+- `dto.rs`: IPC types and `CommandError`.
+- `local_fonts.rs`: the preview trust boundary (validation, `PreviewStore`, face extraction, URLs).
+- `catalogue.rs`: fontdb scan, family grouping, face ID to source lookup.
+- `font_identity.rs`: stable opaque IDs.
+- `font_origin.rs`: origin classification (`systemDefault`, `machineInstalled`, `userInstalled`,
+  `unknown`).
+- `font_variations.rs`: variable-font detection.
+- `font_inspection.rs`: metrics, outlines, bounded parser export.
+- `font_platform.rs`: Windows file, registry and GDI steps; stubs elsewhere.
+- `google_fonts.rs`: manifest, paging, verified download and cache, preview, install, uninstall.
+- `local_import.rs`: import review and local install.
+- `managed_storage.rs`: writer lock, migration, the writable gate, triggering recovery.
+- `managed_installations.rs`: the SQLite ledger, migrations, journal, quarantine rows, font IDs.
+- `managed_ownership.rs`: the read-only ownership proof.
+- `managed_uninstall.rs`: uninstall, restore, discard, putting fonts back during recovery.
+- `managed_recovery.rs`: undoing open journal entries at startup.
+- `preferences.rs`: `preferences.json`.
+- `window_state.rs`: `window-state.json` and restoring the window.
+- `release_notes.rs`: fetching the remote changelog.
+- `versioned_document.rs`: the `version` stamp on `preferences.json` and `window-state.json`, and
+  whether a newer build wrote one.
+
+### Frontend (`src/`)
+
+- `routes/+page.svelte`: the shell and persistence. `routes/fonts.css`, `layout.css`: interface
+  typefaces and global styles.
+- `lib/components/`: views (`LibraryView`, `DiscoverView`, `FontPreviewView`, `ConflictsView`,
+  `SettingsView`, `PatchNotesView`), navigation, title bar, modals, controls.
+- `lib/tauri/commands.ts`: one typed wrapper per command.
+- `lib/bindings/`: generated from Rust.
+- `lib/library/`: library settings, filtering and sorting, specimen helpers.
+- `lib/preferences/`: loading, saving, and the one-time `localStorage` migration.
+- `lib/session.ts`: parsing and reconciling the stored session.
+- `lib/fonts/`: `FontFace` lifetimes, import flow, managed-font helpers, weights, origins, parser
+  export assembly.
+- `lib/discover/`: preview queue, weight choice, recovery notice.
+- `lib/release-notes/`: changelog parsing, loading, unseen-release tracking.
+- `lib/app-updater.ts`: the update state machine.
+- `lib/context-menu/`: menu store, action, entries, placement, clipboard.
+- `lib/catalogue/`: the browser-only sample library.
+- `lib/a11y/`: contrast checks.
+
+## Tests and guard specs
+
+- Vitest has two projects (`vite.config.ts`): `server` (node) for `*.spec.ts`, and `client`
+  (jsdom) for `*.svelte.spec.ts`. Component tests and tests of runes modules must use the
+  `.svelte.spec.ts` suffix or they run in the wrong environment. `requireAssertions` is on.
+- Guard specs that encode decisions. If one fails, the change is usually what is wrong:
+    - `tauri-config.spec.ts`: CSP `font-src` has the preview protocol and no `data:`; updater key,
+      endpoint and install mode; `dragDropEnabled: false`; `minWidth` reaches every CSS breakpoint.
+    - `typography.spec.ts`: every `@font-face` file exists; Geist is variable in both postures;
+      Instrument Serif is Regular only.
+    - `line-endings.spec.ts`: `.gitattributes`, Prettier, `.editorconfig` and VS Code all say LF, and
+      no tracked file has CRLF.
+    - `versions.spec.ts`: versions agree across `package.json`, Cargo, Tauri, `CHANGELOG.md`, the
+      release workflow and the manifest.
+    - `dev-server.spec.ts`: Vite and Tauri get the same port, and a taken port is skipped.
+    - `dom-hooks.spec.ts`: every queried `data-*` attribute is rendered somewhere; `/` focuses search.
+    - `window-state.spec.ts`: the minimum size matches `tauri.conf.json`; the window is restored
+      before it is shown.
+- Rust: `pnpm rust:test`. CI runs on `windows-latest` (`.github/workflows/rust.yml`). Some tests
+  need `C:\Windows\Fonts\arial.ttf` and skip elsewhere. `managed_uninstall` tests tamper with the
+  SQLite file directly to prove a doctored ledger cannot remove an arbitrary file.
+
+## Known gaps
+
+Places where the code does not yet meet the rules above. Delete a line when you close it.
+
+- The last-seen release version is still in `localStorage` on desktop, so clearing web view data
+  makes the What's New prompt behave like a first run.
+- Six commands skip `ensure_trusted_window`: `scan_installed_fonts`, `list_google_fonts`,
+  `get_google_font_details`, `load_preferences`, `save_preferences`, `managed_storage_status`.
+- Startup recovery moves files between the font folder and the quarantine (putting back an
+  interrupted removal, setting aside an interrupted restore) without re-checking their hash. It
+  does check the managed name, containment, and that the ledger does not own the destination.
+- Nothing serializes managed operations inside one process; the writer lock only excludes other
+  processes, and outside Windows it excludes nothing.
+- The install temp file is not journalled, so a crash mid-write can leave `.<name>.<pid>.tmp` in
+  the user font folder.
+- Startup logs (including entering read-only mode) are lost in release builds: the logger is only
+  registered in debug builds, and after `ManagedStorage::initialize`.
