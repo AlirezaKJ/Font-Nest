@@ -10,3 +10,6 @@ bun.lockb
 
 # Generated from Rust by ts-rs
 /src/lib/bindings/
+
+# Vendored Claude Code skills, kept byte-for-byte as upstream wrote them
+/.claude/skills/

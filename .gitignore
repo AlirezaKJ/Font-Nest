@@ -1,5 +1,8 @@
 node_modules
-.claude
+
+# Claude Code: local settings and worktrees stay private; project skills are shared.
+.claude/*
+!.claude/skills/
 
 # Output
 .output
