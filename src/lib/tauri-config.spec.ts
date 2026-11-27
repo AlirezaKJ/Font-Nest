@@ -67,6 +67,22 @@ describe('Tauri window configuration', () => {
 		expect(fontSrc).not.toContain('data:');
 	});
 
+	// Customization is data or sandboxed code that runs in Rust. Theme images arrive by handle on
+	// their own protocol, and nothing a mod or a theme supplies may run in the web view, so frames,
+	// plugins and outside scripts stay shut.
+	it('serves theme images by handle and keeps customization out of the web view', () => {
+		const configPath = new URL('../../src-tauri/tauri.conf.json', import.meta.url);
+		const config = JSON.parse(readFileSync(configPath, 'utf8')) as TauriConfig;
+		const csp = config.app?.security?.csp ?? '';
+		const imgSrc = /img-src ([^;]*)/.exec(csp)?.[1]?.trim().split(/\s+/);
+
+		expect(imgSrc).toContain('http://fontnest-theme.localhost');
+		expect(csp).toMatch(/frame-src 'none'/);
+		expect(csp).toMatch(/object-src 'none'/);
+		expect(csp).not.toMatch(/script-src/);
+		expect(/default-src ([^;]*)/.exec(csp)?.[1]?.trim()).toBe("'self'");
+	});
+
 	// A compact breakpoint the window can never reach is dead CSS that nobody can
 	// review. Keep the floor at or below the narrowest one we author.
 	it('lets the window shrink to the narrowest authored breakpoint', () => {

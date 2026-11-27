@@ -9,7 +9,7 @@ Keep it current. If you change something fundamental, update this file and the I
 the same change (see `CLAUDE.md`). If you find it disagreeing with the code, fix whichever is
 wrong.
 
-Last checked against the code: 2026-11-24 (v0.1.5).
+Last checked against the code: 2026-11-27 (v0.1.5, with customization).
 
 ## The shape
 
@@ -34,6 +34,8 @@ Two halves with one boundary between them:
   so the command thread stays free.
 - Streaming uses `tauri::ipc::Channel`: parser JSON export (`FontParserJsonEvent`) and update
   download progress (`AppUpdateEvent`).
+- One app event goes from Rust to the web view: `customization-changed`, after the customization
+  folder or a mod changed on disk. It carries nothing; the web view asks for a new snapshot.
 - App commands need no capability entry (`build.rs` declares no allowlist). Plugin permissions
   live in `src-tauri/capabilities/default.json` and are kept to the window controls, event
   listen/unlisten, and the open dialog. There is no shell permission.
@@ -57,6 +59,9 @@ The CSP in `tauri.conf.json` (checked by `src/lib/tauri-config.spec.ts`):
   changelog is fetched by Rust (`fetch_remote_changelog`) for that reason.
 - `font-src` is `'self'` (the bundled interface fonts in `static/fonts/`) plus the preview
   protocol. `data:` is deliberately absent so a font sent as text cannot render.
+- `img-src` adds `http://fontnest-theme.localhost`, the theme image protocol, and nothing else for
+  customization. There is no `script-src`, so nothing from the customization folder can run in the
+  web view.
 - `object-src`, `frame-src` are `'none'`; `freezePrototype` is on.
 
 ### Which windows are trusted
@@ -104,7 +109,9 @@ a URL on the `fontnest-preview` protocol (`http://fontnest-preview.localhost/<ha
   have glyphs, and carry family and PostScript names.
 - `serve_preview_bytes` (`lib.rs`) answers 404 to any handle that is not 40 hex chars or is
   unknown, sends `Cache-Control: no-store`, and grants CORS only to a trusted origin.
-- The store holds at most 24 entries / 192 MiB and evicts the oldest. Google previews are keyed by
+- The store holds at most 24 entries / 192 MiB and evicts the oldest. Fonts a theme draws the
+  interface in are registered with `validate_and_register_pinned`; eviction skips them until
+  `unpin_except` lets them go when the theme changes. Google previews are keyed by
   their Git blob digest, so asking twice reuses the same entry.
 - Each registration gets a synthetic family name (`FontNestPreview-<hex>` for local and installed,
   `FontNestRemote<hex>` for Google). Face-exact surfaces (glyphs, character grid, metrics) render
@@ -285,6 +292,13 @@ that fails 3 launches in a row is marked quarantined and not retried; the count 
 | Downloaded Google artifacts                                                                        | Rust        | `<app cache>/google-fonts/`                                                         |
 | Settings (theme, density, focus outlines, specimen text, sidebar, pinned families) and the session | Rust file   | `<app data>/preferences.json` (`preferences.rs`)                                    |
 | Window size, position, maximized                                                                   | Rust file   | `<app data>/window-state.json` (`window_state.rs`)                                  |
+| Themes, layouts, keys, specimen templates, mods (the person's files)                               | Person      | `<app data>/customize/` (read by `customize.rs`, never trusted)                     |
+| Active theme and layout, which mods are enabled with which capabilities                            | Rust file   | `<app data>/customization-state.json` (`customize.rs`)                              |
+| Each mod's storage                                                                                 | Rust file   | `<app data>/mod-data/<mod>.json` (`mod_host.rs`), 256 KiB each                      |
+| Resolved theme, layouts, keys, templates, problems                                                 | Rust memory | `Customizer` (`customize.rs`)                                                       |
+| Theme images                                                                                       | Rust memory | `ThemeImageStore` (`customize_assets.rs`)                                           |
+| Mod runtimes and their state                                                                       | Rust thread | `fontnest-mods` thread (`mod_host.rs`), one QuickJS runtime per enabled mod         |
+| Customization snapshot, command palette                                                            | Frontend    | `Customization` (`src/lib/customize/store.svelte.ts`), `+page.svelte`               |
 | Installed-font catalogue                                                                           | Rust memory | `CatalogueState`, rebuilt every scan                                                |
 | Preview bytes                                                                                      | Rust memory | `PreviewStore`                                                                      |
 | Library search, filters, sort, specimen, display limit                                             | Frontend    | `LibrarySettings` (`src/lib/library/settings.svelte.ts`), saved through the session |
@@ -321,6 +335,48 @@ directory.
   `src/lib/preferences/store.ts` adopts it once (only if the native file is untouched) and then
   clears it.
 
+## Customization
+
+The design and its reasoning are in `docs/CUSTOMIZATION.md`; the guide people read is
+`src-tauri/resources/customize/README.md`, written into the folder on every start along with
+`fontnest.d.ts` and `examples/`.
+
+- **Startup.** `start_customization` (`lib.rs`) builds the `Customizer` before the window shows,
+  starts the mod host, reads every mod and starts a `notify` watcher on `<app data>/customize/`.
+  The frontend loads the snapshot with the preferences, so a custom theme is on the first frame.
+- **Reload.** The watcher waits until the folder has been quiet for 200 ms, then
+  `refresh_customization` (`commands.rs`) re-reads every document, reloads every mod and emits
+  `customization-changed`. FontNest's own writes are ignored: `.error` and `.tmp` files, the
+  guide, `examples/` and `keys.json.reset-*`.
+- **Documents.** Every read goes through `customize::read_bounded`: no links or reparse points,
+  256 KiB per document. Themes, layouts, keys and templates parse with unknown keys refused; a
+  failing document keeps its last good version, and the reason is written to `<file>.error`. IDs
+  are `builtin:<name>` or `user:<file stem>`.
+- **Themes.** `customize_theme::resolve` turns a document into a stylesheet. It reads the shipped
+  tokens from `layout.css` at runtime, so the two cannot drift. It paints three regions through CSS
+  variables (`--paint-ground` on the body, `--paint-navigation` on the rail, `--paint-view` on
+  `<main>`, plus `--blur-*`), and refuses any theme whose text fails WCAG 2.2 AA anywhere (see the
+  Invariants). The title bar is not a region: it keeps its fixed colors and window controls.
+  Images are decoded under limits (16 MiB, 8192 px, 512 MiB to decode), measured at 32 px for the
+  contrast check, and served by SHA-256 handle on `fontnest-theme`; the original bytes are served,
+  not a re-encoding.
+- **Layouts.** `customize_layout::resolve` builds the tree `LayoutNodeView.svelte` renders: rows,
+  columns and stacks of the navigation, the view and mod panels, sized with flex and painted with
+  CSS Rust generated. The shipped Standard and Focus layouts dock enabled mods
+  (`with_docked_mods`); a person's own layout places them.
+- **Keys and commands.** `customize_keys::CommandId` is the one list of commands. The frontend maps
+  each to a handler in `+page.svelte` (`commandHandlers`); keys, the command palette
+  (`CommandPalette.svelte`) and mod requests all go through it. `chordFromEvent`
+  (`src/lib/customize/keys.ts`) normalizes a key press the same way Rust normalizes `keys.json`.
+- **Mods.** `ModHost` is a handle to the `fontnest-mods` thread. Commands send it jobs over a
+  bounded channel and wait for the answer in `spawn_blocking`. Each enabled mod gets a QuickJS
+  runtime capped at 32 MiB of memory and 1 MiB of stack, with an interrupt handler for its time
+  budget. The module loader knows only `fontnest` (`resources/customize/fontnest-prelude.js`) and
+  the mod's own `.js` files, read and size-checked first (1 MiB in all). A render returns JSON;
+  `mod_view::check` parses it against a closed list of nodes, turns colors into CSS, records which
+  actions each control may send, and adds contrast warnings. Scans hand the mod host a catalogue
+  of `ModFamily` summaries: no file names, no paths.
+
 ## Frontend shell
 
 - SPA: adapter-static with an `index.html` fallback, `ssr = false`, runes forced. This is
@@ -328,9 +384,13 @@ directory.
 - No router. `AppView` (`library | discover | duplicates | preview | settings | whatsNew`) is
   declared in `AppNavigation.svelte`, and `+page.svelte` picks the view with an `{#if}` chain.
   Each view is a component in `src/lib/components/`.
+- The window below the title bar is the active layout. `+page.svelte` hands `LayoutNodeView` three
+  snippets (the navigation, the view inside `<main id="main-content">`, and a mod panel by name),
+  so the shell keeps its state wherever the layout puts the regions.
 - `+page.svelte` still owns: the scan and catalogue mode, selection, pinned previews, theme and
   density, toasts, import review, managed inventory (loaded when Settings opens), context-menu
-  builders, the `/` and Escape keys, revealing the window, the update check, and all persistence.
+  builders, the command table every key binding runs through, the command palette, what mods ask
+  for, revealing the window, the update check, and all persistence.
 - The window launches hidden (`visible: false`). The frontend reveals it after the first themed
   frame; Rust shows it after 5 s anyway so the app can never run with no window. The theme is
   applied before first paint.
@@ -371,6 +431,16 @@ and metrics, outlines and window controls are disabled. `pnpm desktop` runs the 
 - `managed_recovery.rs`: undoing open journal entries at startup.
 - `preferences.rs`: `preferences.json`.
 - `window_state.rs`: `window-state.json` and restoring the window.
+- `customize.rs`: the customization folder, untrusted reads, the `Customizer`, `.error` files,
+  `customization-state.json`, the watcher, the guide and examples.
+- `customize_color.rs`: colors, compositing and WCAG contrast.
+- `customize_theme.rs`: theme documents, the shipped tokens, the stylesheet and the contrast gate.
+- `customize_assets.rs`: theme images (decode, measure, `ThemeImageStore`) and theme fonts.
+- `customize_layout.rs`: layout documents and the shipped layouts.
+- `customize_keys.rs`: `keys.json`, `KeyChord` and the `CommandId` registry.
+- `customize_specimen.rs`: specimen templates and the shipped ones.
+- `mod_host.rs`: mod manifests, the mod thread, QuickJS runtimes, capabilities, mod storage.
+- `mod_view.rs`: checking the panel a mod renders.
 - `release_notes.rs`: fetching the remote changelog.
 - `versioned_document.rs`: the `version` stamp on `preferences.json` and `window-state.json`, and
   whether a newer build wrote one.
@@ -394,6 +464,10 @@ and metrics, outlines and window controls are disabled. `pnpm desktop` runs the 
 - `lib/context-menu/`: menu store, action, entries, placement, clipboard.
 - `lib/catalogue/`: the browser-only sample library.
 - `lib/a11y/`: contrast checks.
+- `lib/customize/`: the customization snapshot, applying a theme, key chords, command titles, the
+  browser-build fallback.
+- `lib/components/customize/`: the layout renderer, mod panels, the command palette, specimen
+  templates, and the Settings rows for customization.
 
 ## Tests and guard specs
 
@@ -401,7 +475,8 @@ and metrics, outlines and window controls are disabled. `pnpm desktop` runs the 
   (jsdom) for `*.svelte.spec.ts`. Component tests and tests of runes modules must use the
   `.svelte.spec.ts` suffix or they run in the wrong environment. `requireAssertions` is on.
 - Guard specs that encode decisions. If one fails, the change is usually what is wrong:
-    - `tauri-config.spec.ts`: CSP `font-src` has the preview protocol and no `data:`; updater key,
+    - `tauri-config.spec.ts`: CSP `font-src` has the preview protocol and no `data:`; `img-src` has the theme protocol, with no
+      `script-src` and `frame-src`/`object-src` set to `'none'`; updater key,
       endpoint and install mode; `dragDropEnabled: false`; `minWidth` reaches every CSS breakpoint.
     - `typography.spec.ts`: every `@font-face` file exists; Geist is variable in both postures;
       Instrument Serif is Regular only.
@@ -410,7 +485,8 @@ and metrics, outlines and window controls are disabled. `pnpm desktop` runs the 
     - `versions.spec.ts`: versions agree across `package.json`, Cargo, Tauri, `CHANGELOG.md`, the
       release workflow and the manifest.
     - `dev-server.spec.ts`: Vite and Tauri get the same port, and a taken port is skipped.
-    - `dom-hooks.spec.ts`: every queried `data-*` attribute is rendered somewhere; `/` focuses search.
+    - `dom-hooks.spec.ts`: every queried `data-*` attribute is rendered somewhere; `/` is still the
+      default binding for focusing search, and the command it runs still focuses search.
     - `window-state.spec.ts`: the minimum size matches `tauri.conf.json`; the window is restored
       before it is shown.
 - Rust: `pnpm rust:test`. CI runs on `windows-latest` (`.github/workflows/rust.yml`). Some tests

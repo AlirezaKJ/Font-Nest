@@ -1,17 +1,27 @@
 <script lang="ts">
 	import { getCurrentWindow } from '@tauri-apps/api/window';
-	import { onMount, tick } from 'svelte';
+	import { onMount, tick, untrack } from 'svelte';
 
+	import type { CommandId } from '$lib/bindings/CommandId';
+	import type { CustomizeOutcome } from '$lib/bindings/CustomizeOutcome';
 	import type { FontCatalogue } from '$lib/bindings/FontCatalogue';
 	import type { FontFamilySummary } from '$lib/bindings/FontFamilySummary';
 	import type { ImportOutcome } from '$lib/bindings/ImportOutcome';
 	import type { ImportPlan } from '$lib/bindings/ImportPlan';
+	import type { LayoutNode } from '$lib/bindings/LayoutNode';
+	import type { ModContext } from '$lib/bindings/ModContext';
+	import type { ModIntent } from '$lib/bindings/ModIntent';
 	import type { ValidatedLocalFont } from '$lib/bindings/ValidatedLocalFont';
 	import { checkForUpdates } from '$lib/app-updater';
 	import { getConflictDestination } from '$lib/conflict-navigation';
 	import AppNavigation, { type AppView } from '$lib/components/AppNavigation.svelte';
 	import AppTitleBar from '$lib/components/AppTitleBar.svelte';
 	import ConflictsView from '$lib/components/ConflictsView.svelte';
+	import CommandPalette, {
+		type PaletteItem
+	} from '$lib/components/customize/CommandPalette.svelte';
+	import LayoutNodeView from '$lib/components/customize/LayoutNodeView.svelte';
+	import ModPanel from '$lib/components/customize/ModPanel.svelte';
 	import ContextMenu from '$lib/components/ContextMenu.svelte';
 	import FontImportReview from '$lib/components/FontImportReview.svelte';
 	import LocalFontPreview from '$lib/components/LocalFontPreview.svelte';
@@ -25,6 +35,14 @@
 		type ThemePreference
 	} from '$lib/components/SettingsView.svelte';
 	import { createBrowserCatalogue } from '$lib/catalogue/browser-catalogue';
+	import { COMMANDS } from '$lib/customize/command-titles';
+	import {
+		belongsToTextField,
+		chordFromEvent,
+		chordLabel,
+		commandForChord
+	} from '$lib/customize/keys';
+	import { Customization } from '$lib/customize/store.svelte';
 	import { writeClipboardText } from '$lib/context-menu/clipboard';
 	import { faceContextMenu, familyContextMenu } from '$lib/context-menu/entries';
 	import { importReviewed, reviewChosenFonts } from '$lib/fonts/import';
@@ -49,7 +67,12 @@
 		removeManagedFont,
 		restoreManagedFont
 	} from '$lib/tauri/commands';
-	import { fontFaceFilePath, revealFontFaceFile, scanInstalledFonts } from '$lib/tauri/commands';
+	import {
+		dispatchModEvent,
+		fontFaceFilePath,
+		revealFontFaceFile,
+		scanInstalledFonts
+	} from '$lib/tauri/commands';
 
 	const DEFAULT_PREVIEW = 'What is life but a fevered dream';
 	const UPDATE_CHECK_DELAY_MS = 8_000;
@@ -63,6 +86,21 @@
 
 	let view = $state<AppView>('library');
 	let unseenRelease = $state(false);
+
+	// What Rust made of the customization folder: the theme, the layout, the key bindings, the
+	// specimen templates and the mods. Rust decides; the shell applies.
+	const customization = new Customization();
+	let paletteOpen = $state(false);
+	// Bumped whenever something a mod panel reads changes outside the panel itself.
+	let modRevision = $state(0);
+	const VIEWS: AppView[] = [
+		'library',
+		'discover',
+		'duplicates',
+		'preview',
+		'settings',
+		'whatsNew'
+	];
 
 	function navigate(nextView: AppView) {
 		if (nextView === 'whatsNew') unseenRelease = false;
@@ -219,25 +257,24 @@
 		applyFocusOutlines();
 		// The window is hidden until this resolves, so reading the settings over IPC costs a
 		// few milliseconds of hidden window rather than a flash of the wrong theme.
-		void loadStoredPreferences().finally(revealWindow);
+		void Promise.all([loadStoredPreferences(), customization.load()]).finally(revealWindow);
+		void customization.listen(() => {
+			modRevision += 1;
+		});
 
 		const colorScheme = window.matchMedia('(prefers-color-scheme: dark)');
 		const handleColorScheme = () => {
 			if (theme === 'system') applyTheme();
 		};
+		// Every key goes through the bindings Rust resolved from the defaults and keys.json.
 		const handleKeydown = (event: KeyboardEvent) => {
-			const target = event.target as HTMLElement | null;
-			const isEditing =
-				target?.matches('input, textarea, select, [contenteditable="true"]') ?? false;
-
-			if (event.key === '/' && !isEditing) {
-				event.preventDefault();
-				view = 'library';
-				focusSearch();
-			} else if (event.key === 'Escape' && library.search) {
-				library.setSearch('');
-				focusSearch();
-			}
+			if (paletteOpen || event.defaultPrevented) return;
+			const chord = chordFromEvent(event);
+			if (!chord || belongsToTextField(chord, event.target)) return;
+			const command = commandForChord(customization.snapshot.keys.bindings, chord);
+			if (!command || !commandApplies(command)) return;
+			event.preventDefault();
+			runCommand(command);
 		};
 
 		colorScheme.addEventListener('change', handleColorScheme);
@@ -272,6 +309,7 @@
 			window.removeEventListener('pagehide', flushPreferences);
 			document.removeEventListener('visibilitychange', handleVisibilityChange);
 			flushPreferences();
+			customization.dispose();
 			if (toastTimer) clearTimeout(toastTimer);
 			if (updateCheckTimer) clearTimeout(updateCheckTimer);
 		};
@@ -387,12 +425,14 @@
 	}
 
 	function applyTheme() {
-		const resolved =
+		const preferred =
 			theme === 'system'
 				? window.matchMedia('(prefers-color-scheme: dark)').matches
 					? 'dark'
 					: 'light'
 				: theme;
+		// A theme made for one appearance keeps the window in it.
+		const resolved = customization.forcedAppearance ?? preferred;
 		document.documentElement.dataset.theme = resolved;
 		document.documentElement.style.colorScheme = resolved;
 		resolvedTheme = resolved;
@@ -425,6 +465,192 @@
 		const resolved = document.documentElement.dataset.theme;
 		setTheme(resolved === 'dark' ? 'light' : 'dark');
 	}
+
+	// A dark-only or light-only theme can arrive at any time, from Settings or from a save in the
+	// customization folder.
+	$effect(() => {
+		void customization.forcedAppearance;
+		untrack(applyTheme);
+	});
+
+	// Mod panels read the catalogue; a new scan is a reason to draw them again.
+	$effect(() => {
+		void catalogue;
+		untrack(() => {
+			modRevision += 1;
+		});
+	});
+
+	function commandApplies(command: CommandId): boolean {
+		if (command === 'library.clearSearch') return library.search.length > 0;
+		return true;
+	}
+
+	function reportRefusal(outcome: CustomizeOutcome | null) {
+		if (outcome?.refused.length) showToast(outcome.refused[0], 'error');
+	}
+
+	// One table for keys, the command palette and mods. Rust has already decided which of these a
+	// mod may ask for; a font-changing command only ever opens the review the person would open.
+	const commandHandlers: Record<CommandId, () => void> = {
+		'palette.open': () => (paletteOpen = true),
+		'library.focusSearch': () => {
+			view = 'library';
+			focusSearch();
+		},
+		'library.clearSearch': () => {
+			library.setSearch('');
+			focusSearch();
+		},
+		'view.library': () => navigate('library'),
+		'view.discover': () => navigate('discover'),
+		'view.duplicates': () => navigate('duplicates'),
+		'view.preview': () => {
+			if (selectedFamily) openFamilyPreview(selectedFamily.id);
+			else showToast('Select a family in the library to preview it.', 'error');
+		},
+		'view.settings': () => navigate('settings'),
+		'view.whatsNew': () => navigate('whatsNew'),
+		'catalogue.rescan': () => void refreshCatalogue(),
+		'fonts.import': () => void openImportPicker(),
+		'fonts.previewFile': () => void openPreviewFilePicker(),
+		'selection.togglePinned': () => {
+			if (selectedFamily) toggleSelectedFamilyPinned();
+			else showToast('Select a family in the library to pin it.', 'error');
+		},
+		'sidebar.toggle': () => toggleSidebar(),
+		'appearance.toggle': () => {
+			if (customization.forcedAppearance) {
+				showToast(
+					`${customization.snapshot.activeTheme.name} only comes in ${customization.forcedAppearance}.`,
+					'error'
+				);
+			} else {
+				toggleTheme();
+			}
+		},
+		'theme.next': () => void customization.cycle('theme', 1).then(reportRefusal),
+		'theme.previous': () => void customization.cycle('theme', -1).then(reportRefusal),
+		'layout.next': () => void customization.cycle('layout', 1).then(reportRefusal),
+		'layout.previous': () => void customization.cycle('layout', -1).then(reportRefusal),
+		'customize.openFolder': () =>
+			void customization
+				.openFolder()
+				.catch(() => showToast('The customization folder could not be opened.', 'error')),
+		'customize.reset': () =>
+			void customization
+				.reset()
+				.then(() =>
+					showToast(
+						'The shipped theme, layout and keys are back. keys.json was set aside.',
+						'success'
+					)
+				),
+		'mods.reload': () => void customization.reload()
+	};
+
+	function runCommand(command: CommandId) {
+		commandHandlers[command]();
+	}
+
+	let familyNames = $derived(
+		new Map((catalogue?.families ?? []).map((family) => [family.id, family.name]))
+	);
+	let modsByName = $derived(new Map(customization.snapshot.mods.map((mod) => [mod.name, mod])));
+	let modContext = $derived<ModContext>({
+		appearance: resolvedTheme,
+		view,
+		selectedFamilyId: selectedFamily?.id ?? null
+	});
+	let panelRevision = $derived(
+		`${modRevision}:${customization.snapshot.revision}:${customization.snapshot.activeTheme.id}`
+	);
+
+	function familyName(id: string): string | null {
+		return familyNames.get(id) ?? null;
+	}
+
+	function layoutLabel(node: LayoutNode): string {
+		if (node.type === 'mod') return modsByName.get(node.mod)?.title ?? node.mod;
+		if (node.type === 'navigation') return 'Navigation';
+		if (node.type === 'view') return 'View';
+		return 'Panels';
+	}
+
+	function handleModIntent(intent: ModIntent) {
+		switch (intent.type) {
+			case 'select':
+				if (familyNames.has(intent.familyId)) selectFamily(intent.familyId);
+				break;
+			case 'navigate':
+				if (VIEWS.includes(intent.view as AppView)) navigate(intent.view as AppView);
+				break;
+			case 'preview':
+				openFamilyPreview(intent.familyId);
+				break;
+			case 'request':
+				runCommand(intent.command);
+				break;
+		}
+	}
+
+	function runModPaletteAction(name: string, action: string) {
+		void dispatchModEvent(
+			name,
+			{ kind: 'palette', nodeId: '', action, value: null },
+			modContext
+		)
+			.then((result) => {
+				if (result.problem) showToast(result.problem, 'error');
+				for (const intent of result.intents) handleModIntent(intent);
+				modRevision += 1;
+			})
+			.catch(() => showToast('That mod could not be reached.', 'error'));
+	}
+
+	let paletteItems = $derived.by((): PaletteItem[] => {
+		const { snapshot } = customization;
+		const bindings = snapshot.keys.bindings;
+		const commands = (Object.keys(COMMANDS) as CommandId[])
+			.filter((command) => command !== 'palette.open' && command !== 'library.clearSearch')
+			.map((command) => ({
+				id: `command:${command}`,
+				title: COMMANDS[command].title,
+				source: COMMANDS[command].group,
+				hint: chordLabel(bindings, command),
+				run: () => runCommand(command)
+			}));
+		const themes = snapshot.themes
+			.filter((theme) => theme.id !== snapshot.activeTheme.id)
+			.map((theme) => ({
+				id: `theme:${theme.id}`,
+				title: `Use ${theme.name}`,
+				source: 'Theme',
+				icon: 'sparkle' as const,
+				run: () => void customization.setTheme(theme.id).then(reportRefusal)
+			}));
+		const layouts = snapshot.layouts
+			.filter((layout) => layout.id !== snapshot.activeLayout.id)
+			.map((layout) => ({
+				id: `layout:${layout.id}`,
+				title: `Use the ${layout.name} layout`,
+				source: 'Layout',
+				icon: 'sidebar' as const,
+				run: () => void customization.setLayout(layout.id).then(reportRefusal)
+			}));
+		const mods = snapshot.mods
+			.filter((mod) => mod.enabled && mod.running)
+			.flatMap((mod) =>
+				mod.palette.map((entry) => ({
+					id: `mod:${mod.name}:${entry.action}`,
+					title: entry.title,
+					source: mod.title,
+					icon: 'sparkle' as const,
+					run: () => runModPaletteAction(mod.name, entry.action)
+				}))
+			);
+		return [...commands, ...themes, ...layouts, ...mods];
+	});
 
 	function setDensity(value: DensityPreference) {
 		density = value;
@@ -790,6 +1016,16 @@
 	class:sidebar-collapsed={sidebarCollapsed}
 	class="app-shell"
 >
+	<LayoutNodeView
+		node={customization.snapshot.activeLayout.root}
+		navigation={navigationRegion}
+		view={viewRegion}
+		panel={modRegion}
+		labelFor={layoutLabel}
+	/>
+</div>
+
+{#snippet navigationRegion()}
 	<AppNavigation
 		{view}
 		familyCount={catalogue?.familyCount ?? 0}
@@ -807,7 +1043,9 @@
 		onRefresh={() => void refreshCatalogue()}
 		onCopy={copyValue}
 	/>
+{/snippet}
 
+{#snippet viewRegion()}
 	<main id="main-content">
 		{#if view === 'library'}
 			<LibraryView
@@ -860,6 +1098,7 @@
 				onCopy={copyValue}
 				onRevealFile={(faceId) => void revealFaceFile(faceId)}
 				onCopyFilePath={(faceId) => void copyFaceFilePath(faceId)}
+				specimenTemplates={customization.snapshot.specimens}
 			/>
 		{:else if view === 'whatsNew'}
 			<PatchNotesView />
@@ -879,10 +1118,26 @@
 				onRemove={removeManagedFontById}
 				onRestore={restoreManagedFontById}
 				onDiscard={discardManagedFontById}
+				{customization}
+				bindings={customization.snapshot.keys.bindings}
+				onToast={showToast}
 			/>
 		{/if}
 	</main>
-</div>
+{/snippet}
+
+{#snippet modRegion(name: string)}
+	<ModPanel
+		{name}
+		summary={modsByName.get(name)}
+		context={modContext}
+		revision={panelRevision}
+		{previewText}
+		{familyName}
+		onIntent={handleModIntent}
+		onOpenSettings={() => navigate('settings')}
+	/>
+{/snippet}
 
 <ContextMenu
 	{resolvedTheme}
@@ -910,6 +1165,15 @@
 	<LocalFontPreview font={localPreview} {previewText} onClose={closeLocalPreview} />
 {/if}
 
+{#if paletteOpen}
+	<CommandPalette
+		items={paletteItems}
+		families={catalogue?.families ?? []}
+		onOpenFamily={openFamilyPreview}
+		onClose={() => (paletteOpen = false)}
+	/>
+{/if}
+
 {#if importPlan}
 	<FontImportReview
 		plan={importPlan}
@@ -925,24 +1189,36 @@
 		--titlebar-height: 48px;
 		--app-content-height: calc(100dvh - var(--titlebar-height));
 
-		display: grid;
+		--layout-navigation-width: 208px;
+
+		display: flex;
 		height: var(--app-content-height);
-		grid-template-columns: 208px minmax(0, 1fr);
 		min-height: 0;
 		overflow: hidden;
 		color: var(--color-text);
-		background: var(--color-bg);
-		transition: grid-template-columns var(--motion-standard);
+		/* The ground shows through; it is painted on the body so it spans the whole window. */
+		background: transparent;
+	}
+
+	.app-shell > :global(.layout-box) {
+		flex: 1 1 auto;
+	}
+
+	.app-shell :global(.layout-navigation) {
+		transition: flex-basis var(--motion-standard);
 	}
 
 	.app-shell.sidebar-collapsed {
-		grid-template-columns: 56px minmax(0, 1fr);
+		--layout-navigation-width: 56px;
 	}
 
 	main {
 		min-width: 0;
 		min-height: 0;
 		overflow: auto;
+		background: var(--paint-view);
+		-webkit-backdrop-filter: var(--blur-view);
+		backdrop-filter: var(--blur-view);
 	}
 
 	.toast {
@@ -1002,7 +1278,13 @@
 	@media (max-width: 819px) {
 		.app-shell,
 		.app-shell.sidebar-collapsed {
-			grid-template-columns: 56px minmax(0, 1fr);
+			--layout-navigation-width: 56px;
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.app-shell :global(.layout-navigation) {
+			transition: none;
 		}
 	}
 

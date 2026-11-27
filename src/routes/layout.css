@@ -76,6 +76,15 @@
 	--shadow-floating: 0 8px 24px rgba(41, 42, 39, 0.14);
 	--shadow-sticky: 0 14px 34px rgba(41, 42, 39, 0.13);
 
+	/* What each region of the window is painted with. Themes from the customization folder set
+	   these (see src-tauri/src/customize_theme.rs); the defaults are the shipped look. */
+	--paint-ground: var(--color-bg);
+	--paint-navigation: var(--color-panel);
+	--paint-view: var(--color-bg);
+	--blur-ground: none;
+	--blur-navigation: none;
+	--blur-view: none;
+
 	--z-dropdown: 20;
 	--z-sticky: 30;
 	--z-titlebar: 35;
@@ -219,7 +228,7 @@ body {
 body {
 	min-height: 100vh;
 	color: var(--color-text);
-	background: var(--color-bg);
+	background: var(--paint-ground);
 	font-size: var(--text-body);
 }
 

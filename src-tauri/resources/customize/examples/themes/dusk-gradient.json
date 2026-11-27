@@ -1,0 +1,34 @@
+{
+	"version": 1,
+	"name": "Dusk gradient",
+	"description": "A warm dark theme with a painted ground, a blurred translucent rail and rounder panels. Copy it into themes/ to use it.",
+	"appearance": "dark",
+	"dark": {
+		"colors": {
+			"bg": "#16120f",
+			"surface": "#1c1713f0",
+			"panel": "#1a1511e8",
+			"raised": "#241e19",
+			"control": "#241e19",
+			"text": "#f4ede4",
+			"muted": "#c2b6a8",
+			"subtle": "#a3978a",
+			"border": "#3a3029",
+			"accent": "#e8b46a",
+			"accentHover": "#f0c483",
+			"accentInk": "#1c1610",
+			"selected": "#3a2f26",
+			"hover": "#2a221c",
+			"focus": "#e8b46a"
+		},
+		"paint": {
+			"ground": { "gradient": { "angle": 160, "stops": ["#2a1d16", "#120e0c"] } },
+			"navigation": { "color": "#1a1511cc", "blur": 20 },
+			"view": { "color": "#16120fb3", "blur": 12 }
+		},
+		"shadow": {
+			"floating": [{ "y": 12, "blur": 32, "color": "#00000080" }]
+		}
+	},
+	"radius": { "lg": 14, "xl": 18 }
+}

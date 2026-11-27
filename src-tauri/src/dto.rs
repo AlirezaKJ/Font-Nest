@@ -22,7 +22,7 @@ pub enum AppUpdateEvent {
 
 /// Where a font came from, ordered from the fonts the operating system owns to the ones
 /// somebody added. Ordering matters: it decides how a family lists mixed origins.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../src/lib/bindings/")]
 pub enum FontOrigin {
@@ -560,6 +560,20 @@ pub struct CommandError {
 }
 
 impl CommandError {
+    pub const fn customization_unavailable() -> Self {
+        Self {
+            code: "customization_unavailable",
+            message: "FontNest could not read its customization folder. The shipped look and layout are still in use.",
+        }
+    }
+
+    pub const fn invalid_customization_request() -> Self {
+        Self {
+            code: "invalid_customization_request",
+            message: "That theme, layout or mod name is not one FontNest recognizes.",
+        }
+    }
+
     pub const fn catalogue_unavailable() -> Self {
         Self {
             code: "catalogue_unavailable",

@@ -1,0 +1,9 @@
+{
+	"version": 1,
+	"name": "Family notes",
+	"description": "Keep a short note on any family. Select a family in the library to write one.",
+	"author": "FontNest",
+	"place": "right",
+	"capabilities": ["selection.read", "storage", "navigate"],
+	"palette": [{ "title": "Clear every family note", "action": "clear" }]
+}

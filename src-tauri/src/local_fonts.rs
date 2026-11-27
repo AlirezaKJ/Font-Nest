@@ -52,6 +52,8 @@ struct PreviewEntry {
     /// every pick is its own registration, because the same path may hold new bytes.
     key: Option<String>,
     bytes: Arc<Vec<u8>>,
+    /// A font the interface itself is drawn in (a theme's), which eviction must never take.
+    pinned: bool,
 }
 
 #[derive(Default)]
@@ -71,7 +73,7 @@ pub struct PreviewStore {
 
 impl PreviewStore {
     fn insert(&self, bytes: Vec<u8>) -> String {
-        self.register(None, bytes)
+        self.register(None, bytes, false)
     }
 
     /// Registers bytes that can be requested again under the same `key`, reusing the
@@ -82,10 +84,24 @@ impl PreviewStore {
     /// family the user already looked at costs nothing. Reuse also refreshes the entry, so
     /// a font still being looked at is not the one evicted next.
     pub fn insert_keyed(&self, key: &str, bytes: Vec<u8>) -> String {
-        self.register(Some(key), bytes)
+        self.register(Some(key), bytes, false)
     }
 
-    fn register(&self, key: Option<&str>, bytes: Vec<u8>) -> String {
+    /// Lets go of every pinned entry whose key is not in `keep`. They stay registered and age out
+    /// like any other preview, so a font still on screen does not vanish mid-frame.
+    pub fn unpin_except(&self, keep: &[String]) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for entry in &mut inner.entries {
+            if entry.pinned && !entry.key.as_ref().is_some_and(|key| keep.contains(key)) {
+                entry.pinned = false;
+            }
+        }
+    }
+
+    fn register(&self, key: Option<&str>, bytes: Vec<u8>, pinned: bool) -> String {
         let size = bytes.len();
         let mut inner = self
             .inner
@@ -97,8 +113,9 @@ impl PreviewStore {
                 .entries
                 .iter()
                 .position(|entry| entry.key.as_deref() == Some(key));
-            if let Some(entry) = held.and_then(|index| inner.entries.remove(index)) {
+            if let Some(mut entry) = held.and_then(|index| inner.entries.remove(index)) {
                 let handle = entry.handle.clone();
+                entry.pinned |= pinned;
                 inner.entries.push_back(entry);
                 return handle;
             }
@@ -109,12 +126,18 @@ impl PreviewStore {
             handle: handle.clone(),
             key: key.map(ToOwned::to_owned),
             bytes: Arc::new(bytes),
+            pinned,
         });
         inner.total_bytes = inner.total_bytes.saturating_add(size);
+        // Pinned entries are skipped, so the cap can be exceeded by at most the few fonts a
+        // theme draws the interface in.
         while inner.entries.len() > MAX_PREVIEW_ENTRIES
             || (inner.total_bytes > MAX_PREVIEW_TOTAL_BYTES && inner.entries.len() > 1)
         {
-            let Some(evicted) = inner.entries.pop_front() else {
+            let Some(oldest) = inner.entries.iter().position(|entry| !entry.pinned) else {
+                break;
+            };
+            let Some(evicted) = inner.entries.remove(oldest) else {
                 break;
             };
             inner.total_bytes = inner.total_bytes.saturating_sub(evicted.bytes.len());
@@ -148,6 +171,27 @@ pub fn validate_and_register(
     bytes: Vec<u8>,
     file_name: &str,
 ) -> Result<ValidatedLocalFont, LocalFontError> {
+    validate_and_store(store, bytes, file_name, None)
+}
+
+/// Validates and registers a font the interface is drawn in. The same checks apply as for any
+/// preview; the entry is keyed by content and pinned until [`PreviewStore::unpin_except`] lets
+/// it go.
+pub fn validate_and_register_pinned(
+    store: &PreviewStore,
+    key: &str,
+    bytes: Vec<u8>,
+    file_name: &str,
+) -> Result<ValidatedLocalFont, LocalFontError> {
+    validate_and_store(store, bytes, file_name, Some(key))
+}
+
+fn validate_and_store(
+    store: &PreviewStore,
+    bytes: Vec<u8>,
+    file_name: &str,
+    pinned_key: Option<&str>,
+) -> Result<ValidatedLocalFont, LocalFontError> {
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_LOCAL_FONT_BYTES {
         return Err(LocalFontError::TooLarge);
     }
@@ -173,7 +217,10 @@ pub fn validate_and_register(
     }
 
     let format = sfnt_format(&bytes, is_collection).to_owned();
-    let handle = store.insert(bytes);
+    let handle = match pinned_key {
+        Some(key) => store.register(Some(key), bytes, true),
+        None => store.insert(bytes),
+    };
     let preview_family = format!("FontNestPreview-{}", &handle[..16]);
     let preview_url = preview_url(&handle);
 

@@ -52,6 +52,24 @@ code does not meet them yet.
 15. Guard specs (`tauri-config`, `typography`, `line-endings`, `versions`, `dev-server`,
     `dom-hooks`, `window-state`) encode decisions. When one fails, fix the change, not the spec,
     unless the decision itself is changing.
+16. Customization is data, or code sandboxed in Rust. Nothing from the customization folder runs in
+    the web view or reaches IPC, and a theme reaches CSS only as a stylesheet Rust wrote from typed
+    values. The CSP keeps `default-src 'self'`, no `script-src`, and `frame-src` and `object-src`
+    `'none'`; the only source customization adds is `http://fontnest-theme.localhost` in `img-src`.
+17. Theme images and fonts reach the web view only by opaque handle, after Rust has decoded or
+    validated them. Theme fonts use the `fontnest-preview` protocol like every font (invariant 2)
+    and are pinned so preview eviction never takes the interface font.
+18. A mod gets only the capabilities its `mod.json` declares and the person approved; approvals live
+    in `customization-state.json`, never in the folder. A mod sees opaque IDs, never paths or
+    bytes. Intents come only from its `on` handler, events must match what its last render
+    declared, and requests are limited to `CommandId::requestable_by_mods`, where a font-changing
+    command only opens its review.
+19. No theme, layout, key or mod can hide or restyle the fixed surfaces: origin and protection
+    labels, the install review, the remove, restore and discard confirmations, the read-only notice,
+    the title bar and its window controls, the reset chord (`ctrl+alt+shift+escape`) and the way to
+    Settings. Every theme passes the WCAG 2.2 AA check in `customize_theme.rs` before it applies.
+20. Every customization document carries `"version"` and refuses unknown keys. A document that
+    fails never takes effect: the last good version stays and the reason goes in `<file>.error`.
 
 ## Where things are written down
 
@@ -61,7 +79,35 @@ code does not meet them yet.
 - `docs/DESIGN.md`: the Quiet Ledger visual design system.
 - `docs/Todos.md`: the roadmap, and the history of why each item shipped the way it did.
 - `docs/RELEASING.md`: cutting a release.
+- `docs/CUSTOMIZATION.md`: the design and reasoning behind themes, layouts, keys, specimen
+  templates and mods, and what is not built yet. Read it before changing any of those.
+- `src-tauri/resources/customize/README.md`: the guide for people (and their agents) writing
+  themes, layouts and mods. FontNest writes it into the customization folder on every start, so
+  keep it in step with what the code accepts.
 - Commit messages: the reasoning behind a single change.
+
+## Writing Rust: use the rust-skills skill
+
+The repository vendors the `rust-skills` skill in `.claude/skills/rust-skills/`. Before you write,
+review or refactor Rust in `src-tauri/`, load it with the Skill tool (`rust-skills`), then open
+only the rule files in its `rules/` folder that fit the change. Its "Rule Application by Task"
+table maps a task to rule prefixes: `err-` for error handling, `serde-` for DTOs and settings
+files, `async-` for commands and `spawn_blocking`, `type-` and `api-` for new types. Skip it for a
+one-line fix.
+
+Where a rule disagrees with this codebase, the codebase wins:
+
+- The Invariants above beat every rule.
+- Errors use `thiserror` and map to `CommandError`, which is what the web view sees. Don't bring in
+  `anyhow` (`err-anyhow-app`).
+- Logging goes through `log` and `tauri-plugin-log`. Don't switch to `tracing`
+  (`obs-tracing-over-log`) as part of another change.
+- `src-tauri/Cargo.toml` declares `rust-version = "1.85"`. Leave out anything a rule suggests that
+  needs a newer compiler, such as let chains in `pat-if-let-chains` (1.88), unless the change
+  raises `rust-version` on purpose and says why.
+- Keep `src-tauri/src/` flat, one file per module, as it is now (`proj-flat-small`).
+- The skill's release profile, new crates (`smallvec`, `ahash`, `mimalloc` and so on) and lint
+  configuration are proposals. Raise them with the user; don't apply them as a side effect.
 
 ## Always keep the architecture notes current
 
@@ -143,7 +189,9 @@ when cutting a release, not during normal work.
 ## Before finishing a change
 
 - `pnpm check` (svelte-check, 0 errors) and `pnpm lint` must pass.
-- Rust changes: `pnpm rust:fmt`, `pnpm rust:clippy` (deny warnings), `pnpm rust:test`.
+- Rust changes: `pnpm rust:fmt`, `pnpm rust:clippy` (deny warnings), `pnpm rust:test`, and a
+  read of the diff against the rust-skills rules you loaded. Its `anti-` list makes a quick
+  review pass.
 - If you added/changed a Rust DTO with `#[ts(export)]`, run `pnpm typegen` to refresh bindings.
 - Confirm the `CHANGELOG.md [Unreleased]` entry exists for any user-facing change.
 - If you changed something fundamental, confirm the Invariants list and `docs/ARCHITECTURE.md`

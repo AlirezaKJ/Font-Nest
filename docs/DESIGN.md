@@ -303,6 +303,11 @@ Components are compact, familiar, and quietly tactile. Every interactive control
 
 ## Do's and Don'ts
 
+These rules govern the shipped Quiet Ledger look. Themes people write in the customization folder
+may go further, with gradients, images, glass and their own fonts (see `docs/CUSTOMIZATION.md`).
+Every theme still has to pass the contrast floor, and none can restyle the safety surfaces or the
+title bar.
+
 ### Do:
 
 - **Do** let inspected fonts provide the expressive typography while the application frame remains composed and restrained.

@@ -483,7 +483,9 @@
 		align-self: start;
 		overflow: visible;
 		border-right: 1px solid var(--color-border);
-		background: var(--color-panel);
+		background: var(--paint-navigation);
+		-webkit-backdrop-filter: var(--blur-navigation);
+		backdrop-filter: var(--blur-navigation);
 	}
 
 	.navigation-content {

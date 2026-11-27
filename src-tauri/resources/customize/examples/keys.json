@@ -1,0 +1,9 @@
+{
+	"version": 1,
+	"bindings": {
+		"ctrl+p": "palette.open",
+		"ctrl+shift+f": "library.focusSearch",
+		"ctrl+d": "view.discover",
+		"ctrl+b": null
+	}
+}

@@ -1,0 +1,21 @@
+{
+	"version": 1,
+	"name": "Mods on the left",
+	"description": "Mod panels between the navigation and the view. Copy it into layouts/ and enable a mod to see it.",
+	"root": {
+		"type": "row",
+		"id": "root",
+		"children": [
+			{ "type": "navigation", "id": "navigation" },
+			{
+				"type": "stack",
+				"id": "panels",
+				"size": { "weight": 0.35 },
+				"max": 380,
+				"paint": { "border": { "width": 1, "color": "border" } },
+				"children": [{ "type": "mod", "id": "notes", "mod": "family-notes" }]
+			},
+			{ "type": "view", "id": "view", "size": { "weight": 1 } }
+		]
+	}
+}

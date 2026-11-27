@@ -12,6 +12,26 @@ a bundled copy when you are offline.
 
 ### Added
 
+- FontNest can now be reshaped from a folder of plain files. Open folder in Settings takes you
+  there, and saving a file in it changes the window within a second. Themes can change every color, paint the
+  window with gradients or images, blur what shows through, round the corners and set the interface
+  fonts. Layouts move the navigation, the view and any panels around. `keys.json` rebinds every
+  shortcut, and specimen templates add waterfalls, paragraphs, posters and type scales to the
+  preview. The folder comes with a guide and a working example of each.
+
+- Mods add panels of your own to the window: notes on a family, a list of recent installs, whatever
+  you write. They are small JavaScript files that run in a sandbox with no access to your files,
+  the network or the rest of the app, and a mod does nothing until you enable it and approve what
+  it asks for. No mod can install or remove a font; the most it can do is open the same review you
+  would.
+
+- Ctrl+K opens a command palette that runs any command, switches theme or layout, and finds a
+  family by name.
+
+- A theme that would make text hard to read is refused with the reason, and a file with a mistake
+  never takes effect: FontNest keeps the last version that worked and writes what went wrong next
+  to it. Ctrl+Alt+Shift+Esc always puts the shipped look back.
+
 - Settings now lists every font FontNest has installed on this computer, from Discover or from a
   file you imported, and each one can be removed on its own rather than a whole family at a time.
   Removing has never deleted anything: the file is moved into FontNest's own data and taken out of

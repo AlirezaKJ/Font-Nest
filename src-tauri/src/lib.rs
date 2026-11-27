@@ -1,5 +1,12 @@
 mod catalogue;
 mod commands;
+mod customize;
+mod customize_assets;
+mod customize_color;
+mod customize_keys;
+mod customize_layout;
+mod customize_specimen;
+mod customize_theme;
 mod dto;
 mod font_identity;
 mod font_inspection;
@@ -14,6 +21,8 @@ mod managed_ownership;
 mod managed_recovery;
 mod managed_storage;
 mod managed_uninstall;
+mod mod_host;
+mod mod_view;
 mod preferences;
 mod release_notes;
 mod versioned_document;
@@ -70,6 +79,63 @@ fn serve_preview_bytes<R: tauri::Runtime>(
 
 /// Starts the `FontNest` desktop application.
 ///
+/// Answers one request to the theme image protocol.
+///
+/// Like the preview protocol it is keyed by opaque handle and holds only images Rust decoded in
+/// full, so nothing but a validated PNG, JPEG or WebP a theme named can be served. Images are
+/// drawn as CSS backgrounds, which fetch without CORS, so no origin grant is needed.
+#[allow(clippy::needless_pass_by_value)] // Tauri hands a protocol handler owned values.
+fn serve_theme_image<R: tauri::Runtime>(
+    ctx: tauri::UriSchemeContext<'_, R>,
+    request: tauri::http::Request<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
+    use tauri::Manager;
+
+    let handle = request.uri().path().trim_start_matches('/');
+    let store = ctx
+        .app_handle()
+        .state::<customize_assets::ThemeImageStore>();
+    let (status, content_type, body) = match store.get(handle) {
+        Some((bytes, content_type)) => (tauri::http::StatusCode::OK, content_type, bytes.to_vec()),
+        None => (tauri::http::StatusCode::NOT_FOUND, "text/plain", Vec::new()),
+    };
+    tauri::http::Response::builder()
+        .status(status)
+        .header(tauri::http::header::CONTENT_TYPE, content_type)
+        .header(tauri::http::header::CACHE_CONTROL, "no-store")
+        .header("X-Content-Type-Options", "nosniff")
+        .body(body)
+        .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+}
+
+/// Reads the customization folder, starts the mod thread and watches the folder for edits.
+/// Mods run on their own thread from the start; none of them runs until the person enables it.
+fn start_customization(app: &tauri::App, app_data_dir: &std::path::Path) {
+    use tauri::Manager;
+
+    let customizer: customize::SharedCustomizer =
+        std::sync::Arc::new(customize::Customizer::initialize(
+            app_data_dir,
+            app.state::<local_fonts::PreviewStore>().inner().clone(),
+            app.state::<customize_assets::ThemeImageStore>()
+                .inner()
+                .clone(),
+        ));
+    let shipped = customize_theme::shipped_tokens();
+    let host = mod_host::ModHost::start(app_data_dir, shipped.light.clone(), shipped.dark.clone());
+    let home = customizer.home();
+    app.manage(std::sync::Arc::clone(&customizer));
+    app.manage(host);
+    let handle = app.handle().clone();
+    commands::refresh_customization(&handle);
+    if let Some(home) = home {
+        let watcher = customize::watch(&home, move || commands::refresh_customization(&handle));
+        if let Ok(mut slot) = app.state::<customize::WatcherSlot>().0.lock() {
+            *slot = watcher;
+        }
+    }
+}
+
 /// # Panics
 ///
 /// Panics when Tauri cannot initialize or run the desktop application.
@@ -82,10 +148,14 @@ pub fn run() {
         .manage(commands::ParserExports::default())
         .manage(local_fonts::PreviewStore::default())
         .manage(window_state::Tracker::default())
+        .manage(customize_assets::ThemeImageStore::default())
+        .manage(customize::WatcherSlot::default())
         // Serves validated local-font bytes to the WebView by opaque handle only.
         // The registry never exposes a filesystem path, and an unknown or malformed
         // handle yields 404, so nothing but already-validated fonts can be loaded.
         .register_uri_scheme_protocol("fontnest-preview", serve_preview_bytes)
+        // Serves validated theme images by opaque handle; see `customize_assets`.
+        .register_uri_scheme_protocol("fontnest-theme", serve_theme_image)
         .on_window_event(|window, event| {
             window_state::handle_window_event(window, event);
         })
@@ -111,6 +181,10 @@ pub fn run() {
                         .build(),
                 )?;
             }
+
+            // The customization folder is read before the window is shown, so a custom theme is
+            // in place for the first frame.
+            start_customization(app, &app_data_dir);
 
             // Put the window back where it was left, before it is shown, so restoring it is
             // not a visible jump. A rectangle that no longer lands on a monitor keeps its size
@@ -163,7 +237,18 @@ pub fn run() {
             commands::save_preferences,
             commands::fetch_remote_changelog,
             commands::check_for_app_update,
-            commands::install_app_update
+            commands::install_app_update,
+            commands::customization_snapshot,
+            commands::set_active_theme,
+            commands::set_active_layout,
+            commands::duplicate_theme,
+            commands::duplicate_layout,
+            commands::reset_customization,
+            commands::reload_customization,
+            commands::set_mod_enabled,
+            commands::open_customization_folder,
+            commands::render_mod,
+            commands::dispatch_mod_event
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

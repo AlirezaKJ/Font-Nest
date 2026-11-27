@@ -1,0 +1,18 @@
+{
+	"version": 1,
+	"name": "Headline proof",
+	"description": "Display sizes with tight spacing, then the same sample as running text.",
+	"blocks": [
+		{ "type": "label", "text": "Display" },
+		{ "type": "line", "size": 88, "lineHeight": 1, "tracking": -0.025, "weight": 700 },
+		{
+			"type": "line",
+			"size": 48,
+			"lineHeight": 1.05,
+			"tracking": -0.015,
+			"features": { "ss01": 1 }
+		},
+		{ "type": "label", "text": "Running text" },
+		{ "type": "paragraph", "size": 15, "lineHeight": 1.55 }
+	]
+}

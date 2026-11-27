@@ -46,11 +46,16 @@ describe('selectors that join one file to another', () => {
 		expect(orphaned, `queried but never rendered: ${JSON.stringify(orphaned)}`).toEqual([]);
 	});
 
-	// The shortcut itself: pressing / anywhere outside a text field focuses the search box.
+	// The shortcut itself: pressing / anywhere outside a text field focuses the search box. Keys are
+	// rebindable from keys.json now, so the guard is on the default binding (in Rust, and in the
+	// fallback the browser build uses) and on the command it runs.
 	it('still binds the key that focuses the search box', () => {
+		const keys = readFileSync(path.join(repoRoot, 'src-tauri/src/customize_keys.rs'), 'utf8');
+		expect(keys).toContain('("/", CommandId::LibraryFocusSearch)');
+		const fallback = readFileSync(path.join(repoRoot, 'src/lib/customize/fallback.ts'), 'utf8');
+		expect(fallback).toContain("binding('/', 'library.focusSearch')");
 		const route = readFileSync(path.join(repoRoot, 'src/routes/+page.svelte'), 'utf8');
-		expect(route).toContain("event.key === '/'");
-		expect(route).toMatch(/event\.key === '\/'[\s\S]{0,200}focusSearch\(\)/);
+		expect(route).toMatch(/'library\.focusSearch': \(\) => \{[\s\S]{0,120}focusSearch\(\)/);
 	});
 
 	// The other half of the same failure: the attribute the markup renders is the thing that gets

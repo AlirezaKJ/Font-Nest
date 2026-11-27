@@ -130,6 +130,9 @@ pub async fn scan_installed_fonts(app: tauri::AppHandle) -> Result<FontCatalogue
     .await
     .map_err(|_| CommandError::catalogue_unavailable())?;
     app.state::<CatalogueState>().replace(scanned.store)?;
+    // Mods read the catalogue as summaries; hand them this scan's.
+    app.state::<crate::mod_host::ModHost>()
+        .set_catalogue(&scanned.catalogue);
     Ok(scanned.catalogue)
 }
 
@@ -1334,4 +1337,316 @@ mod tests {
         invalid.variations[0].value = f32::NAN;
         assert!(validate_glyph_outline_request(&invalid).is_err());
     }
+}
+
+// ----- Customization --------------------------------------------------------------------------
+
+/// The result of a customization change: the snapshot after it, and why it was refused if it was.
+#[derive(Debug, Clone, serde::Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/bindings/")]
+pub struct CustomizeOutcome {
+    pub snapshot: crate::customize::CustomizationSnapshot,
+    pub refused: Vec<String>,
+    /// The id of a copy that was just written, when the change made one.
+    pub created: Option<String>,
+}
+
+/// Re-reads the customization folder and every mod, then tells the web view.
+pub fn refresh_customization(app: &tauri::AppHandle) {
+    use tauri::Emitter;
+
+    let customizer = app.state::<crate::customize::SharedCustomizer>();
+    let host = app.state::<crate::mod_host::ModHost>();
+    customizer.reload_documents();
+    let mods = host.reload(customizer.home(), customizer.approvals());
+    customizer.set_mods(mods);
+    share_theme_with_mods(&customizer, &host);
+    if let Err(error) = app.emit("customization-changed", ()) {
+        log::warn!("could not tell the window the customization changed: {error}");
+    }
+}
+
+fn share_theme_with_mods(
+    customizer: &crate::customize::Customizer,
+    host: &crate::mod_host::ModHost,
+) {
+    let shipped = crate::customize_theme::shipped_tokens();
+    let theme = customizer.snapshot().active_theme;
+    host.set_theme(
+        crate::customize_theme::TokenSet::from_document_names(&theme.light_colors, &shipped.light),
+        crate::customize_theme::TokenSet::from_document_names(&theme.dark_colors, &shipped.dark),
+    );
+}
+
+fn validate_customize_id(id: &str) -> Result<(), CommandError> {
+    let builtin = matches!(
+        id,
+        crate::customize_theme::BUILTIN_THEME_ID
+            | crate::customize_layout::BUILTIN_STANDARD_ID
+            | crate::customize_layout::BUILTIN_FOCUS_ID
+    );
+    let user = id
+        .strip_prefix("user:")
+        .is_some_and(crate::customize::is_document_stem);
+    if builtin || user {
+        Ok(())
+    } else {
+        Err(CommandError::invalid_customization_request())
+    }
+}
+
+fn validate_mod_name(name: &str) -> Result<(), CommandError> {
+    if crate::customize_layout::is_mod_name(name) {
+        Ok(())
+    } else {
+        Err(CommandError::invalid_customization_request())
+    }
+}
+
+fn validate_mod_context(context: &crate::mod_host::ModContext) -> Result<(), CommandError> {
+    let view_ok = matches!(
+        context.view.as_str(),
+        "library" | "discover" | "duplicates" | "preview" | "settings" | "whatsNew"
+    );
+    let selection_ok = context
+        .selected_family_id
+        .as_deref()
+        .is_none_or(|id| is_well_formed(IdentityKind::Family, id));
+    if view_ok && selection_ok {
+        Ok(())
+    } else {
+        Err(CommandError::invalid_customization_request())
+    }
+}
+
+fn outcome(
+    app: &tauri::AppHandle,
+    result: Result<Option<String>, crate::customize::ActivationRefused>,
+) -> CustomizeOutcome {
+    let customizer = app.state::<crate::customize::SharedCustomizer>();
+    let (refused, created) = match result {
+        Ok(created) => (Vec::new(), created),
+        Err(refusal) => (refusal.problems, None),
+    };
+    CustomizeOutcome {
+        snapshot: customizer.snapshot(),
+        refused,
+        created,
+    }
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri deserializes command arguments into owned values.
+pub fn customization_snapshot(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<crate::customize::CustomizationSnapshot, CommandError> {
+    ensure_trusted_window(&window)?;
+    Ok(app.state::<crate::customize::SharedCustomizer>().snapshot())
+}
+
+#[tauri::command]
+pub async fn set_active_theme(
+    id: String,
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<CustomizeOutcome, CommandError> {
+    ensure_trusted_window(&window)?;
+    validate_customize_id(&id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let customizer = app.state::<crate::customize::SharedCustomizer>();
+        let result = customizer.set_theme(&id).map(|()| None);
+        share_theme_with_mods(&customizer, &app.state::<crate::mod_host::ModHost>());
+        outcome(&app, result)
+    })
+    .await
+    .map_err(|_| CommandError::customization_unavailable())
+}
+
+#[tauri::command]
+pub async fn set_active_layout(
+    id: String,
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<CustomizeOutcome, CommandError> {
+    ensure_trusted_window(&window)?;
+    validate_customize_id(&id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = app
+            .state::<crate::customize::SharedCustomizer>()
+            .set_layout(&id)
+            .map(|()| None);
+        outcome(&app, result)
+    })
+    .await
+    .map_err(|_| CommandError::customization_unavailable())
+}
+
+#[tauri::command]
+pub async fn duplicate_theme(
+    id: String,
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<CustomizeOutcome, CommandError> {
+    ensure_trusted_window(&window)?;
+    validate_customize_id(&id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = app
+            .state::<crate::customize::SharedCustomizer>()
+            .duplicate_theme(&id)
+            .map(Some);
+        refresh_customization(&app);
+        outcome(&app, result)
+    })
+    .await
+    .map_err(|_| CommandError::customization_unavailable())
+}
+
+#[tauri::command]
+pub async fn duplicate_layout(
+    id: String,
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<CustomizeOutcome, CommandError> {
+    ensure_trusted_window(&window)?;
+    validate_customize_id(&id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = app
+            .state::<crate::customize::SharedCustomizer>()
+            .duplicate_layout(&id)
+            .map(Some);
+        refresh_customization(&app);
+        outcome(&app, result)
+    })
+    .await
+    .map_err(|_| CommandError::customization_unavailable())
+}
+
+#[tauri::command]
+pub async fn reset_customization(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<CustomizeOutcome, CommandError> {
+    ensure_trusted_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<crate::customize::SharedCustomizer>().reset();
+        refresh_customization(&app);
+        outcome(&app, Ok(None))
+    })
+    .await
+    .map_err(|_| CommandError::customization_unavailable())
+}
+
+#[tauri::command]
+pub async fn reload_customization(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<CustomizeOutcome, CommandError> {
+    ensure_trusted_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        refresh_customization(&app);
+        outcome(&app, Ok(None))
+    })
+    .await
+    .map_err(|_| CommandError::customization_unavailable())
+}
+
+/// Enables a mod with exactly the capabilities its manifest asks for now, or disables it.
+#[tauri::command]
+pub async fn set_mod_enabled(
+    name: String,
+    enabled: bool,
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<CustomizeOutcome, CommandError> {
+    ensure_trusted_window(&window)?;
+    validate_mod_name(&name)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let customizer = app.state::<crate::customize::SharedCustomizer>();
+        let requested = customizer
+            .snapshot()
+            .mods
+            .into_iter()
+            .find(|summary| summary.name == name)
+            .map(|summary| summary.requested);
+        let result = match requested {
+            None => Err(crate::customize::ActivationRefused {
+                problems: vec!["that mod is no longer in the customization folder".to_owned()],
+            }),
+            Some(capabilities) => {
+                customizer.set_mod_approval(
+                    &name,
+                    enabled.then_some(crate::customize::ModApproval {
+                        enabled: true,
+                        capabilities,
+                    }),
+                );
+                Ok(None)
+            }
+        };
+        refresh_customization(&app);
+        outcome(&app, result)
+    })
+    .await
+    .map_err(|_| CommandError::customization_unavailable())
+}
+
+#[tauri::command]
+pub async fn open_customization_folder(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<(), CommandError> {
+    ensure_trusted_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let home = app
+            .state::<crate::customize::SharedCustomizer>()
+            .home()
+            .ok_or_else(CommandError::customization_unavailable)?;
+        font_platform::reveal_in_file_manager(&home.join("README.md"))
+            .map(|_| ())
+            .map_err(|error| {
+                log::error!("Opening the customization folder failed: {error}");
+                CommandError::customization_unavailable()
+            })
+    })
+    .await
+    .map_err(|_| CommandError::customization_unavailable())?
+}
+
+#[tauri::command]
+pub async fn render_mod(
+    name: String,
+    context: crate::mod_host::ModContext,
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<crate::mod_host::ModRender, CommandError> {
+    ensure_trusted_window(&window)?;
+    validate_mod_name(&name)?;
+    validate_mod_context(&context)?;
+    let host = app.state::<crate::mod_host::ModHost>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || host.render(&name, context))
+        .await
+        .map_err(|_| CommandError::customization_unavailable())
+}
+
+#[tauri::command]
+pub async fn dispatch_mod_event(
+    name: String,
+    event: crate::mod_host::ModEvent,
+    context: crate::mod_host::ModContext,
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<crate::mod_host::ModRender, CommandError> {
+    ensure_trusted_window(&window)?;
+    validate_mod_name(&name)?;
+    validate_mod_context(&context)?;
+    let bounded = event.node_id.chars().count() <= 120 && event.action.chars().count() <= 64;
+    if !bounded {
+        return Err(CommandError::invalid_customization_request());
+    }
+    let host = app.state::<crate::mod_host::ModHost>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || host.dispatch(&name, event, context))
+        .await
+        .map_err(|_| CommandError::customization_unavailable())
 }

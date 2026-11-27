@@ -21,6 +21,12 @@
 		sourceLabel
 	} from '$lib/fonts/managed';
 
+	import type { KeyBinding } from '$lib/bindings/KeyBinding';
+	import { COMMANDS } from '$lib/customize/command-titles';
+	import { formatChord } from '$lib/customize/keys';
+	import type { Customization } from '$lib/customize/store.svelte';
+
+	import CustomizeSettings from './customize/CustomizeSettings.svelte';
 	import Icon from './Icon.svelte';
 
 	let {
@@ -37,7 +43,10 @@
 		busyId,
 		onRemove,
 		onRestore,
-		onDiscard
+		onDiscard,
+		customization,
+		bindings,
+		onToast
 	}: {
 		theme: ThemePreference;
 		density: DensityPreference;
@@ -54,7 +63,12 @@
 		onRemove: (id: string) => void;
 		onRestore: (id: string) => void;
 		onDiscard: (id: string) => void;
+		customization: Customization;
+		bindings: KeyBinding[];
+		onToast: (message: string, tone: 'success' | 'error') => void;
 	} = $props();
+
+	let forcedAppearance = $derived(customization.forcedAppearance);
 
 	// Deleting is the one thing here that cannot be undone, so it asks in place rather than behind
 	// a dialog that would make it feel like every other action.
@@ -102,7 +116,15 @@
 		<section class="setting-row" aria-labelledby="appearance-title">
 			<div>
 				<h2 id="appearance-title">Appearance</h2>
-				<p>Use the selected Quiet Ledger mode, or follow your operating system.</p>
+				<p>Use light or dark, or follow your operating system.</p>
+				{#if forcedAppearance}
+					<p>
+						{customization.snapshot.activeTheme.name} is {forcedAppearance === 'dark'
+							? 'dark'
+							: 'light'}
+						only, so it stays {forcedAppearance} whatever you choose here.
+					</p>
+				{/if}
 			</div>
 			<div class="segmented-control" aria-label="Theme preference">
 				<button
@@ -396,17 +418,26 @@
 			</div>
 		</section>
 
+		<CustomizeSettings {customization} {onToast} />
+
 		<section class="shortcuts" aria-labelledby="shortcuts-title">
 			<h2 id="shortcuts-title">Keyboard shortcuts</h2>
+			<p class="shortcuts-note">
+				Change these in <code>keys.json</code> in the customization folder.
+				{#if customization.snapshot.keys.warnings.length}
+					Some of its bindings didn’t apply; the folder section above says which.
+				{/if}
+			</p>
 			<dl>
-				<div>
-					<dt>Focus search</dt>
-					<dd><kbd>/</kbd></dd>
-				</div>
-				<div>
-					<dt>Clear search</dt>
-					<dd><kbd>Esc</kbd></dd>
-				</div>
+				{#each bindings as binding (binding.chord)}
+					<div>
+						<dt>
+							{COMMANDS[binding.command].title}
+							{#if binding.custom}<span class="custom-binding">Yours</span>{/if}
+						</dt>
+						<dd><kbd>{formatChord(binding.chord)}</kbd></dd>
+					</div>
+				{/each}
 				<div>
 					<dt>Move through families</dt>
 					<dd><kbd>↑</kbd> <kbd>↓</kbd></dd>
@@ -817,6 +848,28 @@
 
 	.shortcuts dd {
 		margin: 0;
+	}
+
+	.shortcuts-note {
+		max-width: 60ch;
+		margin: 6px 0 0;
+		color: var(--color-muted);
+		font-size: var(--text-body-sm);
+	}
+
+	.shortcuts-note code {
+		color: var(--color-text);
+		font-size: var(--text-label);
+	}
+
+	.custom-binding {
+		margin-left: var(--space-sm);
+		padding: 1px 7px;
+		border: 1px solid var(--color-border);
+		border-radius: var(--radius-shell);
+		color: var(--color-muted);
+		font-size: var(--text-micro);
+		font-weight: 600;
 	}
 
 	kbd {

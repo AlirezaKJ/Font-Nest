@@ -2,6 +2,8 @@ import { Channel, invoke } from '@tauri-apps/api/core';
 
 import type { AppUpdateEvent } from '$lib/bindings/AppUpdateEvent';
 import type { AppUpdateInfo } from '$lib/bindings/AppUpdateInfo';
+import type { CustomizationSnapshot } from '$lib/bindings/CustomizationSnapshot';
+import type { CustomizeOutcome } from '$lib/bindings/CustomizeOutcome';
 import type { FontCatalogue } from '$lib/bindings/FontCatalogue';
 import type { FontFaceInspection } from '$lib/bindings/FontFaceInspection';
 import type { FontGlyphOutline } from '$lib/bindings/FontGlyphOutline';
@@ -20,6 +22,9 @@ import type { FontRemovalReport } from '$lib/bindings/FontRemovalReport';
 import type { ManagedFontInventory } from '$lib/bindings/ManagedFontInventory';
 import type { LoadedPreferences } from '$lib/bindings/LoadedPreferences';
 import type { ManagedStorageStatus } from '$lib/bindings/ManagedStorageStatus';
+import type { ModContext } from '$lib/bindings/ModContext';
+import type { ModEvent } from '$lib/bindings/ModEvent';
+import type { ModRender } from '$lib/bindings/ModRender';
 import type { Preferences } from '$lib/bindings/Preferences';
 import type { ValidatedLocalFont } from '$lib/bindings/ValidatedLocalFont';
 
@@ -183,4 +188,56 @@ export function restoreManagedFont(id: string): Promise<void> {
 /** Deletes a set-aside font for good, and reports the bytes that frees. */
 export function discardManagedFont(id: string): Promise<number> {
 	return invoke<number>('discard_managed_font', { id });
+}
+
+// Customization. Rust reads and checks every theme, layout, key binding, template and mod; the
+// web view only applies what comes back.
+
+export function customizationSnapshot(): Promise<CustomizationSnapshot> {
+	return invoke<CustomizationSnapshot>('customization_snapshot');
+}
+
+export function setActiveTheme(id: string): Promise<CustomizeOutcome> {
+	return invoke<CustomizeOutcome>('set_active_theme', { id });
+}
+
+export function setActiveLayout(id: string): Promise<CustomizeOutcome> {
+	return invoke<CustomizeOutcome>('set_active_layout', { id });
+}
+
+export function duplicateTheme(id: string): Promise<CustomizeOutcome> {
+	return invoke<CustomizeOutcome>('duplicate_theme', { id });
+}
+
+export function duplicateLayout(id: string): Promise<CustomizeOutcome> {
+	return invoke<CustomizeOutcome>('duplicate_layout', { id });
+}
+
+export function resetCustomization(): Promise<CustomizeOutcome> {
+	return invoke<CustomizeOutcome>('reset_customization');
+}
+
+export function reloadCustomization(): Promise<CustomizeOutcome> {
+	return invoke<CustomizeOutcome>('reload_customization');
+}
+
+/** Enabling approves exactly the capabilities the mod's manifest asks for now. */
+export function setModEnabled(name: string, enabled: boolean): Promise<CustomizeOutcome> {
+	return invoke<CustomizeOutcome>('set_mod_enabled', { name, enabled });
+}
+
+export function openCustomizationFolder(): Promise<void> {
+	return invoke<void>('open_customization_folder');
+}
+
+export function renderMod(name: string, context: ModContext): Promise<ModRender> {
+	return invoke<ModRender>('render_mod', { name, context });
+}
+
+export function dispatchModEvent(
+	name: string,
+	event: ModEvent,
+	context: ModContext
+): Promise<ModRender> {
+	return invoke<ModRender>('dispatch_mod_event', { name, event, context });
 }

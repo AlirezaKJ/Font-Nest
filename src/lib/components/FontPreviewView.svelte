@@ -81,6 +81,9 @@
 		previewFontFace
 	} from '$lib/tauri/commands';
 
+	import type { SpecimenTemplate } from '$lib/bindings/SpecimenTemplate';
+
+	import SpecimenTemplates from './customize/SpecimenTemplates.svelte';
 	import Icon from './Icon.svelte';
 
 	let {
@@ -97,7 +100,8 @@
 		onPreviewWeight,
 		onCopy,
 		onRevealFile,
-		onCopyFilePath
+		onCopyFilePath,
+		specimenTemplates = []
 	}: {
 		family: FontFamilySummary | null;
 		previewText: string;
@@ -113,6 +117,8 @@
 		onCopy: (label: string, value: string) => void;
 		onRevealFile: (faceId: string) => void;
 		onCopyFilePath: (faceId: string) => void;
+		/** Templates from the customization folder and the shipped ones. */
+		specimenTemplates?: SpecimenTemplate[];
 	} = $props();
 
 	// Local presentation controls — text/size/weight persist via the parent,
@@ -1122,6 +1128,13 @@
 					</div>
 				</section>
 			{/if}
+
+			<SpecimenTemplates
+				templates={specimenTemplates}
+				familyName={family.name}
+				{previewText}
+				weight={previewWeight}
+			/>
 
 			<section
 				bind:this={stylesSectionEl}
