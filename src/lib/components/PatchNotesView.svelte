@@ -1,11 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 
-	import {
-		loadReleaseNotes,
-		markCurrentVersionSeen,
-		releaseNotes
-	} from '$lib/release-notes/loader';
+	import { loadReleaseNotes, releaseNotes } from '$lib/release-notes/loader';
 	import { releaseStatus, type ReleaseEntry } from '$lib/release-notes/changelog';
 
 	import Icon from './Icon.svelte';
@@ -21,8 +17,8 @@
 	let loading = $derived($releaseNotes.status === 'loading' && !$releaseNotes.changelog);
 
 	onMount(() => {
+		// The route records this version as seen when it opens this view; see `navigate`.
 		void loadReleaseNotes();
-		markCurrentVersionSeen();
 	});
 
 	function statusLabel(entry: ReleaseEntry): { text: string; tone: string } | null {

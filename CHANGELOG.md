@@ -125,7 +125,19 @@ a bundled copy when you are offline.
 - The Sort button no longer looks switched on when it is set to its default order, so a
   highlighted control really does mean something is narrowing or reordering the list.
 
+- FontNest now keeps a small log on your computer in every version, not only in development
+  builds. It holds at most about 3 MB, stays in FontNest's own log folder and is never sent
+  anywhere, and it records things like FontNest starting in read-only mode, which helps when
+  something goes wrong.
+
+- Which release notes you have already seen is now kept in FontNest's own settings. Clearing the
+  app's web storage no longer makes the next launch act like a first one.
+
 ### Security
+
+- FontNest now asks Windows where your personal font folder is, rather than trusting a setting any
+  program that starts it could change. The same goes for the system font folder it never imports
+  from.
 
 - Every request the window makes to FontNest is now checked to come from FontNest's own window
   before anything happens. Reading your fonts, your settings and the Google Fonts list used to

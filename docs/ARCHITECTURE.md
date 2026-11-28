@@ -148,10 +148,15 @@ a URL on the `fontnest-preview` protocol (`http://fontnest-preview.localhost/<ha
 
 ### Scope
 
-Windows only, current user only. Files go to `%LOCALAPPDATA%\Microsoft\Windows\Fonts` as
+Windows only, current user only. Files go to `<LocalAppData>\Microsoft\Windows\Fonts` as
 `FontNest-<12 hex>-<stem>.<ttf|otf>` and are registered under
 `HKCU\Software\Microsoft\Windows NT\CurrentVersion\Fonts`. On other platforms the
 `font_platform.rs` functions return `UnsupportedPlatform`, so install and removal fail there.
+
+`<LocalAppData>` is the account's known folder (`FOLDERID_LocalAppData`), asked of the shell by
+`font_platform::known_folder`, never the `LOCALAPPDATA` variable: whatever starts FontNest can set
+that to anything. The machine font directory that imports refuse to copy from is
+`FOLDERID_Fonts` the same way, not `%SystemRoot%\Fonts`.
 
 ### The ledger
 
@@ -287,34 +292,38 @@ that fails 3 launches in a row is marked quarantined and not retried; the count 
 
 ## Where state lives
 
-| State                                                                                                              | Owner       | Where                                                                               |
-| ------------------------------------------------------------------------------------------------------------------ | ----------- | ----------------------------------------------------------------------------------- |
-| Managed installs, journal, quarantine records, font IDs                                                            | Rust        | `<app data>/fontnest.sqlite3`                                                       |
-| Writer lock                                                                                                        | Rust        | `<app data>/fontnest.lock`                                                          |
-| Set-aside font files                                                                                               | Rust        | `<app data>/quarantine/<operation>/`                                                |
-| Preserved licences                                                                                                 | Rust        | `<app data>/licenses/google-fonts/`                                                 |
-| Downloaded Google artifacts                                                                                        | Rust        | `<app cache>/google-fonts/`                                                         |
-| Settings (theme, density, focus outlines, specimen text, sidebar, controls panel, pinned families) and the session | Rust file   | `<app data>/preferences.json` (`preferences.rs`)                                    |
-| Window size, position, maximized                                                                                   | Rust file   | `<app data>/window-state.json` (`window_state.rs`)                                  |
-| Themes, layouts, keys, specimen templates, mods (the person's files)                                               | Person      | `<app data>/customize/` (read by `customize.rs`, never trusted)                     |
-| Active theme and layout, which mods are enabled with which capabilities                                            | Rust file   | `<app data>/customization-state.json` (`customize.rs`)                              |
-| Each mod's storage                                                                                                 | Rust file   | `<app data>/mod-data/<mod>.json` (`mod_host.rs`), 256 KiB each                      |
-| Resolved theme, layouts, keys, templates, problems                                                                 | Rust memory | `Customizer` (`customize.rs`)                                                       |
-| Theme images                                                                                                       | Rust memory | `ThemeImageStore` (`customize_assets.rs`)                                           |
-| Mod runtimes and their state                                                                                       | Rust thread | `fontnest-mods` thread (`mod_host.rs`), one QuickJS runtime per enabled mod         |
-| Customization snapshot, command palette                                                                            | Frontend    | `Customization` (`src/lib/customize/store.svelte.ts`), `+page.svelte`               |
-| Installed-font catalogue                                                                                           | Rust memory | `CatalogueState`, rebuilt every scan                                                |
-| Preview bytes                                                                                                      | Rust memory | `PreviewStore`                                                                      |
-| Library search, filters, sort, specimen, display limit                                                             | Frontend    | `LibrarySettings` (`src/lib/library/settings.svelte.ts`), saved through the session |
-| Discover filters and sort                                                                                          | Frontend    | local to `DiscoverView`, not saved                                                  |
-| Discover search (the title bar's box searches whichever catalogue is on screen)                                    | Frontend    | `discoverSearch` in `+page.svelte`, passed to `DiscoverView`, not saved             |
-| Current view, selection, toasts, import review, inventory                                                          | Frontend    | `src/routes/+page.svelte`                                                           |
-| Context menu                                                                                                       | Frontend    | `src/lib/context-menu/store.svelte.ts`                                              |
-| Update state, release notes                                                                                        | Frontend    | `svelte/store` writables in `app-updater.ts` and `release-notes/loader.ts`          |
-| Last-seen release version                                                                                          | Web view    | `localStorage` `fontnest.releaseNotes.lastSeenVersion.v1` (see Known gaps)          |
+| State                                                                                                                                 | Owner       | Where                                                                               |
+| ------------------------------------------------------------------------------------------------------------------------------------- | ----------- | ----------------------------------------------------------------------------------- |
+| Managed installs, journal, quarantine records, font IDs                                                                               | Rust        | `<app data>/fontnest.sqlite3`                                                       |
+| Writer lock                                                                                                                           | Rust        | `<app data>/fontnest.lock`                                                          |
+| Set-aside font files                                                                                                                  | Rust        | `<app data>/quarantine/<operation>/`                                                |
+| Preserved licences                                                                                                                    | Rust        | `<app data>/licenses/google-fonts/`                                                 |
+| Downloaded Google artifacts                                                                                                           | Rust        | `<app cache>/google-fonts/`                                                         |
+| Settings (theme, density, focus outlines, specimen text, sidebar, controls panel, pinned families, last-seen release) and the session | Rust file   | `<app data>/preferences.json` (`preferences.rs`)                                    |
+| Log (in every build), up to three files of about 1 MB, never sent anywhere                                                            | Rust file   | `<app log dir>/FontNest.log` (`tauri-plugin-log`, registered first in `lib.rs`)     |
+| Window size, position, maximized                                                                                                      | Rust file   | `<app data>/window-state.json` (`window_state.rs`)                                  |
+| Themes, layouts, keys, specimen templates, mods (the person's files)                                                                  | Person      | `<app data>/customize/` (read by `customize.rs`, never trusted)                     |
+| Active theme and layout, which mods are enabled with which capabilities                                                               | Rust file   | `<app data>/customization-state.json` (`customize.rs`)                              |
+| Each mod's storage                                                                                                                    | Rust file   | `<app data>/mod-data/<mod>.json` (`mod_host.rs`), 256 KiB each                      |
+| Resolved theme, layouts, keys, templates, problems                                                                                    | Rust memory | `Customizer` (`customize.rs`)                                                       |
+| Theme images                                                                                                                          | Rust memory | `ThemeImageStore` (`customize_assets.rs`)                                           |
+| Mod runtimes and their state                                                                                                          | Rust thread | `fontnest-mods` thread (`mod_host.rs`), one QuickJS runtime per enabled mod         |
+| Customization snapshot, command palette                                                                                               | Frontend    | `Customization` (`src/lib/customize/store.svelte.ts`), `+page.svelte`               |
+| Installed-font catalogue                                                                                                              | Rust memory | `CatalogueState`, rebuilt every scan                                                |
+| Preview bytes                                                                                                                         | Rust memory | `PreviewStore`                                                                      |
+| Library search, filters, sort, specimen, display limit                                                                                | Frontend    | `LibrarySettings` (`src/lib/library/settings.svelte.ts`), saved through the session |
+| Discover filters and sort                                                                                                             | Frontend    | local to `DiscoverView`, not saved                                                  |
+| Discover search (the title bar's box searches whichever catalogue is on screen)                                                       | Frontend    | `discoverSearch` in `+page.svelte`, passed to `DiscoverView`, not saved             |
+| Current view, selection, toasts, import review, inventory                                                                             | Frontend    | `src/routes/+page.svelte`                                                           |
+| Context menu                                                                                                                          | Frontend    | `src/lib/context-menu/store.svelte.ts`                                              |
+| Update state, release notes                                                                                                           | Frontend    | `svelte/store` writables in `app-updater.ts` and `release-notes/loader.ts`          |
 
-`<app data>` is Tauri's app data directory for `com.fontnest.desktop`; `<app cache>` is its cache
-directory.
+`<app data>` is Tauri's app data directory for `com.fontnest.desktop`; `<app cache>` and
+`<app log dir>` are its cache and log directories. The web view's `localStorage` holds nothing on
+desktop. What earlier builds left there is read once and carried over: the old preferences record
+(`fontnest.preferences.v1`, removed at once) and the last-seen release
+(`fontnest.releaseNotes.lastSeenVersion.v1`, removed once `lastSeenRelease` is saved). The browser
+dev build keeps its throwaway settings there.
 
 ### The settings files
 
@@ -514,8 +523,6 @@ Places where the code does not yet meet the rules above. Delete a line when you 
 - The theme tokens `stickyGlass`, `stickyGlassElevated` and `stickyEdge`, and the `sticky` shadow,
   are still accepted but style nothing: they painted the catalogue toolbar, which became the
   controls panel (painted with `panel`). A theme that sets them loads as before.
-- The last-seen release version is still in `localStorage` on desktop, so clearing web view data
-  makes the What's New prompt behave like a first run.
 - Startup recovery moves files between the font folder and the quarantine (putting back an
   interrupted removal, setting aside an interrupted restore) without re-checking their hash. It
   does check the managed name, containment, and that the ledger does not own the destination.
@@ -523,5 +530,3 @@ Places where the code does not yet meet the rules above. Delete a line when you 
   processes, and outside Windows it excludes nothing.
 - The install temp file is not journalled, so a crash mid-write can leave `.<name>.<pid>.tmp` in
   the user font folder.
-- Startup logs (including entering read-only mode) are lost in release builds: the logger is only
-  registered in debug builds, and after `ManagedStorage::initialize`.

@@ -51,7 +51,12 @@
 	import { LibrarySettings } from '$lib/library/settings.svelte';
 	import { EMPTY_INVENTORY, formatBytes, refusalDetail } from '$lib/fonts/managed';
 	import { importLocalFontPreview, releaseLocalFontPreview } from '$lib/fonts/local-fonts';
-	import { hasUnseenRelease } from '$lib/release-notes/loader';
+	import {
+		currentVersion,
+		forgetLegacyLastSeenVersion,
+		isNewerThanSeen,
+		legacyLastSeenVersion
+	} from '$lib/release-notes/loader';
 	import { reorderIds, type ReorderPosition } from '$lib/reorder';
 	import {
 		parseSession,
@@ -103,7 +108,11 @@
 	];
 
 	function navigate(nextView: AppView) {
-		if (nextView === 'whatsNew') unseenRelease = false;
+		if (nextView === 'whatsNew') {
+			unseenRelease = false;
+			// Its notes have now been shown, so What's new is not offered again until the next one.
+			if (currentVersion) lastSeenRelease = currentVersion;
+		}
 		view = nextView;
 	}
 
@@ -127,7 +136,8 @@
 			library.specimenWeight,
 			previewSize,
 			previewWeight,
-			library.displayLimit
+			library.displayLimit,
+			lastSeenRelease
 		];
 		// Until the stored session has been applied, the values above are still defaults and
 		// writing them would throw away what the last session left.
@@ -197,6 +207,9 @@
 	let sidebarCollapsed = $state(false);
 	let controlsCollapsed = $state(false);
 	let pinnedFamilyIds = $state<string[]>([]);
+	// The version whose release notes were last shown. Saved with the other settings by the session
+	// effect, which waits until the stored session is back in place before it writes anything.
+	let lastSeenRelease = $state<string | null>(null);
 	let toast = $state<Toast | null>(null);
 	let localPreview = $state<ValidatedLocalFont | null>(null);
 	// The review a person is looking at, what the import then did, and whether it is still running.
@@ -289,11 +302,6 @@
 		document.addEventListener('visibilitychange', handleVisibilityChange);
 		void refreshCatalogue();
 
-		unseenRelease = hasUnseenRelease();
-		if (unseenRelease) {
-			showToast('FontNest was updated. Open What’s new to see what changed.', 'success');
-		}
-
 		if ('__TAURI_INTERNALS__' in window) {
 			updateCheckTimer = setTimeout(() => {
 				void checkForUpdates().then((update) => {
@@ -338,6 +346,15 @@
 			...new Set(saved.pinnedFamilyIds.filter((value) => FAMILY_ID_PATTERN.test(value)))
 		];
 
+		// Which release's notes were last shown. An earlier build kept it in web view storage; that
+		// copy is carried over, and only dropped once FontNest's own settings hold a value, so a quit
+		// before the first save cannot lose it. A first launch records the version it started on
+		// instead of announcing it.
+		const legacySeen = legacyLastSeenVersion();
+		if (saved.lastSeenRelease !== null) forgetLegacyLastSeenVersion();
+		lastSeenRelease = saved.lastSeenRelease ?? legacySeen ?? currentVersion;
+		unseenRelease = isNewerThanSeen(lastSeenRelease);
+
 		pendingSession = parseSession(saved.session);
 		library.apply(pendingSession);
 		if (pendingSession.previewSize !== undefined) previewSize = pendingSession.previewSize;
@@ -358,6 +375,8 @@
 			);
 		} else if (loaded.recovery !== null) {
 			showToast('FontNest could not read your saved settings, so it started fresh.', 'error');
+		} else if (unseenRelease) {
+			showToast('FontNest was updated. Open What’s new to see what changed.', 'success');
 		}
 	}
 
@@ -377,6 +396,7 @@
 				sidebarCollapsed,
 				controlsCollapsed,
 				pinnedFamilyIds,
+				lastSeenRelease,
 				session: {
 					view: restorableView(view),
 					selectedFamilyId,

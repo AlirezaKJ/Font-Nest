@@ -77,8 +77,12 @@ fn serve_preview_bytes<R: tauri::Runtime>(
     })
 }
 
-/// Starts the `FontNest` desktop application.
-///
+/// How large one log file grows before it is set aside for a new one.
+const LOG_FILE_BYTES: u128 = 1_000_000;
+
+/// How many log files are kept, the one being written included.
+const LOG_FILES_KEPT: usize = 3;
+
 /// Answers one request to the theme image protocol.
 ///
 /// Like the preview protocol it is keyed by opaque handle and holds only images Rust decoded in
@@ -136,12 +140,25 @@ fn start_customization(app: &tauri::App, app_data_dir: &std::path::Path) {
     }
 }
 
+/// Starts the `FontNest` desktop application.
+///
 /// # Panics
 ///
 /// Panics when Tauri cannot initialize or run the desktop application.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // First, so it is listening before anything below can have something to say. Setup is
+        // where the session can drop into read-only recovery, and a release build is where that
+        // most needs a record, so the log runs in every build. It stays on this computer, in the
+        // app's log directory, and keeps at most three files of about a megabyte.
+        .plugin(
+            tauri_plugin_log::Builder::default()
+                .level(log::LevelFilter::Info)
+                .max_file_size(LOG_FILE_BYTES)
+                .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepSome(LOG_FILES_KEPT))
+                .build(),
+        )
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .manage(commands::CatalogueState::default())
@@ -173,14 +190,6 @@ pub fn run() {
                 );
             }
             app.manage(managed_storage);
-
-            if cfg!(debug_assertions) {
-                app.handle().plugin(
-                    tauri_plugin_log::Builder::default()
-                        .level(log::LevelFilter::Info)
-                        .build(),
-                )?;
-            }
 
             // The customization folder is read before the window is shown, so a custom theme is
             // in place for the first frame.

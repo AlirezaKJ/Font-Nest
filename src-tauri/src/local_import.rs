@@ -401,11 +401,9 @@ fn is_system_owned(path: &Path) -> bool {
 
 #[cfg(windows)]
 fn system_font_directories() -> Vec<PathBuf> {
-    let mut directories = Vec::new();
-    if let Some(windows) = std::env::var_os("SystemRoot") {
-        directories.push(PathBuf::from(windows).join("Fonts"));
-    }
-    directories
+    crate::font_platform::system_font_directory()
+        .into_iter()
+        .collect()
 }
 
 #[cfg(not(windows))]

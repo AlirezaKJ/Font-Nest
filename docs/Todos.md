@@ -608,7 +608,7 @@ Design and reasoning in `docs/CUSTOMIZATION.md`: data documents plus panels sand
 
 ## 16. Windows platform integration
 
-- [ ] **P0** Use Windows Known Folder APIs for managed roots instead of trusting mutable environment variables.
+- [x] **P0** Use Windows Known Folder APIs for managed roots instead of trusting mutable environment variables. Done 2026-11-28: the per-user font directory is built on `FOLDERID_LocalAppData` from `SHGetKnownFolderPath`, and the system font directory that imports refuse is `FOLDERID_Fonts`; neither reads `LOCALAPPDATA` or `SystemRoot` any more. A test run with both variables pointed at a missing folder still finds the real directories.
 - [ ] **P0** Model HKCU/HKLM registration, DirectWrite enumeration, user/system directories, package/Store fonts, substitutions, linking, and protection.
 - [ ] **P0** Verify Add/RemoveFontResourceEx flags and registry operations are symmetrical and idempotent.
 - [ ] **P0** Handle long paths, UNC paths, reparse points, hardlinks, case-insensitive containment, locked files, font cache behavior, and `WM_FONTCHANGE`.
@@ -671,7 +671,7 @@ Design and reasoning in `docs/CUSTOMIZATION.md`: data documents plus panels sand
 ### Production diagnostics
 
 - [ ] **P1** Add structured spans for scan, parse, hash, query, preview, download, validation, install, rollback, uninstall, migration, and watcher reconciliation.
-- [ ] **P1** Enable redacted rotating production logs with operation/correlation IDs and configurable levels.
+- [ ] **P1** Enable redacted rotating production logs with operation/correlation IDs and configurable levels. Partly done 2026-11-28: release builds now keep a rotating local log (three files of about 1 MB in the app log directory), registered before setup so read-only recovery is recorded. Operation IDs, redaction rules and configurable levels are still open.
 - [ ] **P1** Preserve internal error chains in logs while returning safe, actionable UI errors.
 - [ ] **P1** Add a FontNest Doctor check for DB, schema, manifest, caches, managed files, registry entries, watchers, platform adapter, and pending recovery.
 - [ ] **P1** Add a safe mode that can disable providers/watchers, bypass derived caches, load last-known-good catalogue/provider snapshots, and open recovery/diagnostics without mutating font state.

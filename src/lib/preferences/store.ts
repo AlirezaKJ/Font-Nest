@@ -28,6 +28,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
 	sidebarCollapsed: false,
 	controlsCollapsed: false,
 	pinnedFamilyIds: [],
+	lastSeenRelease: null,
 	session: null
 };
 
@@ -66,6 +67,9 @@ export function parsePreferences(raw: unknown): Preferences {
 				stored.pinnedFamilyIds.filter((value): value is string => typeof value === 'string')
 			)
 		];
+	}
+	if (typeof stored.lastSeenRelease === 'string') {
+		preferences.lastSeenRelease = stored.lastSeenRelease;
 	}
 	if (typeof stored.session === 'object' && stored.session !== null) {
 		preferences.session = stored.session as Record<string, unknown>;
@@ -106,6 +110,7 @@ export function isUntouched(preferences: Preferences): boolean {
 		preferences.sidebarCollapsed === DEFAULT_PREFERENCES.sidebarCollapsed &&
 		preferences.controlsCollapsed === DEFAULT_PREFERENCES.controlsCollapsed &&
 		preferences.pinnedFamilyIds.length === 0 &&
+		preferences.lastSeenRelease === null &&
 		preferences.session === null
 	);
 }

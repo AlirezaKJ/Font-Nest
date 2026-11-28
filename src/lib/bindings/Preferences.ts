@@ -12,6 +12,11 @@ export type Preferences = { theme: ThemePreference, density: DensityPreference, 
  */
 controlsCollapsed: boolean, pinnedFamilyIds: Array<string>, 
 /**
+ * The version whose release notes were last shown, so What's new is offered once per update.
+ * `None` until a first launch records the version it started on.
+ */
+lastSeenRelease: string | null, 
+/**
  * Where the interface was: the view, the selection, the filters, the scroll position. Stored
  * as it arrives and handed back the same way; see the note at the top of this file.
  */

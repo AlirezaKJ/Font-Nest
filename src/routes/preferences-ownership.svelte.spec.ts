@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { PreferencesRecovery } from '$lib/bindings/PreferencesRecovery';
+import { currentVersion } from '$lib/release-notes/loader';
 
 import Page from './+page.svelte';
 
@@ -13,6 +14,7 @@ import Page from './+page.svelte';
 
 const stored = vi.hoisted(() => ({
 	recovery: null as PreferencesRecovery | null,
+	lastSeenRelease: null as string | null,
 	save: vi.fn()
 }));
 
@@ -21,13 +23,21 @@ vi.mock('$lib/preferences/store', async (importOriginal) => {
 	return {
 		...actual,
 		load: async () => ({
-			preferences: { ...actual.DEFAULT_PREFERENCES },
+			preferences: { ...actual.DEFAULT_PREFERENCES, lastSeenRelease: stored.lastSeenRelease },
 			recovery: stored.recovery,
 			migrated: false
 		}),
 		save: stored.save
 	};
 });
+
+// What's new would fetch the changelog from GitHub; these tests are about when it is offered.
+vi.mock('$lib/release-notes/loader', async (importOriginal) => {
+	const actual = await importOriginal<typeof import('$lib/release-notes/loader')>();
+	return { ...actual, loadReleaseNotes: async () => {} };
+});
+
+const LEGACY_LAST_SEEN_KEY = 'fontnest.releaseNotes.lastSeenVersion.v1';
 
 async function app() {
 	const view = render(Page);
@@ -42,6 +52,8 @@ async function collapseTheSidebar() {
 
 beforeEach(() => {
 	stored.recovery = null;
+	stored.lastSeenRelease = null;
+	localStorage.removeItem(LEGACY_LAST_SEEN_KEY);
 	stored.save.mockReset();
 	stored.save.mockResolvedValue(undefined);
 });
@@ -75,5 +87,54 @@ describe('settings saved by a newer FontNest', () => {
 		await collapseTheSidebar();
 
 		await waitFor(() => expect(stored.save).toHaveBeenCalled());
+	});
+});
+
+/**
+ * Which release's notes were last shown is one of FontNest's own settings now. It used to sit in
+ * web view storage, where clearing that storage made every launch look like the first.
+ */
+describe('the release notes prompt', () => {
+	function savedLastSeenRelease() {
+		return stored.save.mock.lastCall?.[0]?.lastSeenRelease;
+	}
+
+	it('announces an update, and opening What’s new records it as seen', async () => {
+		stored.lastSeenRelease = '0.0.1';
+		await app();
+
+		expect(await screen.findByText(/FontNest was updated/)).toBeDefined();
+		const [patchNotes] = screen.getAllByRole('button', {
+			name: 'Patch notes (new release available)'
+		});
+		await fireEvent.click(patchNotes);
+
+		await waitFor(() => expect(savedLastSeenRelease()).toBe(currentVersion));
+	});
+
+	it('announces nothing on a first launch, and records the version it started on', async () => {
+		await app();
+
+		await waitFor(() => expect(savedLastSeenRelease()).toBe(currentVersion));
+		expect(screen.queryByText(/FontNest was updated/)).toBeNull();
+	});
+
+	it('carries over the version an earlier build kept in web view storage', async () => {
+		localStorage.setItem(LEGACY_LAST_SEEN_KEY, '0.0.1');
+		await app();
+
+		expect(await screen.findByText(/FontNest was updated/)).toBeDefined();
+		// Kept until FontNest's own settings hold a value, so a quit before the first save loses
+		// nothing.
+		expect(localStorage.getItem(LEGACY_LAST_SEEN_KEY)).toBe('0.0.1');
+	});
+
+	it('drops the web view’s copy once the settings hold the version', async () => {
+		localStorage.setItem(LEGACY_LAST_SEEN_KEY, '0.0.1');
+		stored.lastSeenRelease = currentVersion;
+		await app();
+
+		expect(localStorage.getItem(LEGACY_LAST_SEEN_KEY)).toBeNull();
+		expect(screen.queryByText(/FontNest was updated/)).toBeNull();
 	});
 });

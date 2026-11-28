@@ -35,6 +35,9 @@ const MAX_PREVIEW_TEXT: usize = 2_000;
 /// make the interface render.
 const MAX_PINNED_FAMILIES: usize = 500;
 
+/// Longer than any version `FontNest` has carried or will; `0.1.5`, `1.12.0-beta.3`.
+const MAX_RELEASE_LENGTH: usize = 32;
+
 /// Far more than a session needs: it holds a view, a selection, a search, a few filters and some
 /// numbers, a few hundred bytes in all.
 const MAX_SESSION_BYTES: usize = 16 * 1024;
@@ -73,6 +76,9 @@ pub struct Preferences {
     /// Whether the catalogue views' controls panel, on the right, is folded down to its rail.
     pub controls_collapsed: bool,
     pub pinned_family_ids: Vec<String>,
+    /// The version whose release notes were last shown, so What's new is offered once per update.
+    /// `None` until a first launch records the version it started on.
+    pub last_seen_release: Option<String>,
     /// Where the interface was: the view, the selection, the filters, the scroll position. Stored
     /// as it arrives and handed back the same way; see the note at the top of this file.
     #[ts(type = "Record<string, unknown> | null")]
@@ -87,8 +93,28 @@ impl Preferences {
             self.preview_text = self.preview_text.chars().take(MAX_PREVIEW_TEXT).collect();
         }
         self.pinned_family_ids.truncate(MAX_PINNED_FAMILIES);
+        // A version is compared, never shown or followed, so anything that is not one is
+        // forgotten rather than trimmed into something that looks like one.
+        if self
+            .last_seen_release
+            .as_deref()
+            .is_some_and(|release| !is_release_version(release))
+        {
+            self.last_seen_release = None;
+        }
         self
     }
+}
+
+/// Whether `value` has the shape of a version: digits and letters joined by dots, dashes or a
+/// plus, short enough to be one.
+fn is_release_version(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_RELEASE_LENGTH
+        && value.starts_with(|first: char| first.is_ascii_digit())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+'))
 }
 
 /// Whether the session the interface sent is small enough to keep.
@@ -252,6 +278,7 @@ mod tests {
             sidebar_collapsed: true,
             controls_collapsed: true,
             pinned_family_ids: vec!["family:0123".to_owned()],
+            last_seen_release: Some("0.1.5".to_owned()),
             session: Some(a_session()),
         }
     }
@@ -497,5 +524,34 @@ mod tests {
         };
 
         assert!(!session_is_within_bounds(&preferences));
+    }
+
+    // The version only decides whether What's new is offered, so a value that is not a version is
+    // dropped on the way in, and the interface treats that like a first launch.
+    #[test]
+    fn a_last_seen_release_that_is_not_a_version_is_forgotten() {
+        let directory = tempdir().expect("a temporary directory");
+        for bad in ["", "latest", "1.0.0<script>", &"9".repeat(40)] {
+            let stored = Preferences {
+                last_seen_release: Some(bad.to_owned()),
+                ..settings()
+            };
+            save(directory.path(), &stored).expect("the settings write");
+
+            assert_eq!(
+                load(directory.path()).preferences.last_seen_release,
+                None,
+                "{bad:?} should not survive"
+            );
+        }
+
+        save(directory.path(), &settings()).expect("the settings write");
+        assert_eq!(
+            load(directory.path())
+                .preferences
+                .last_seen_release
+                .as_deref(),
+            Some("0.1.5")
+        );
     }
 }

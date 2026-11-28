@@ -9,7 +9,12 @@ import { compareVersions, parseChangelog, type Changelog } from './changelog';
 const REMOTE_CHANGELOG_URL =
 	'https://raw.githubusercontent.com/AlirezaKJ/Font-Nest/main/CHANGELOG.md';
 
-const LAST_SEEN_KEY = 'fontnest.releaseNotes.lastSeenVersion.v1';
+/**
+ * Where earlier builds kept the version whose notes were last shown. That is FontNest's own setting
+ * now (`lastSeenRelease` in the preferences), and this key is only read to carry an existing value
+ * across once.
+ */
+const LEGACY_LAST_SEEN_KEY = 'fontnest.releaseNotes.lastSeenVersion.v1';
 
 export type ReleaseNotesSource = 'remote' | 'bundled';
 export type ReleaseNotesStatus = 'idle' | 'loading' | 'ready' | 'error';
@@ -95,37 +100,30 @@ export async function loadReleaseNotes(force = false): Promise<void> {
 	});
 }
 
-/** The application version whose notes the user last acknowledged, if any. */
-export function lastSeenVersion(): string | null {
+/** The last-seen version an earlier build left in web view storage, if any. */
+export function legacyLastSeenVersion(): string | null {
 	try {
-		return localStorage.getItem(LAST_SEEN_KEY);
+		return localStorage.getItem(LEGACY_LAST_SEEN_KEY);
 	} catch {
 		return null;
 	}
 }
 
-/** Records the running version so the "what's new" prompt does not reappear for it. */
-export function markCurrentVersionSeen(): void {
-	if (!currentVersion) return;
+/** Drops the web view's copy once FontNest's own settings hold the value. */
+export function forgetLegacyLastSeenVersion(): void {
 	try {
-		localStorage.setItem(LAST_SEEN_KEY, currentVersion);
+		localStorage.removeItem(LEGACY_LAST_SEEN_KEY);
 	} catch {
-		// Ignore storage failures; the prompt simply reappears next launch.
+		// Nothing to do: the copy that matters is in FontNest's settings.
 	}
 }
 
 /**
- * Whether the running version is newer than the last one the user acknowledged. Returns `false`
- * on a fresh install (nothing acknowledged yet) so first-run does not show an update prompt; the
- * current version is recorded silently instead.
+ * Whether the running version is newer than the last one whose notes were shown. Nothing seen yet
+ * is a first launch, not an update, so it is not announced.
  */
-export function hasUnseenRelease(): boolean {
-	if (!currentVersion) return false;
-	const seen = lastSeenVersion();
-	if (seen === null) {
-		markCurrentVersionSeen();
-		return false;
-	}
+export function isNewerThanSeen(seen: string | null): boolean {
+	if (!currentVersion || seen === null) return false;
 	return compareVersions(currentVersion, seen) > 0;
 }
 

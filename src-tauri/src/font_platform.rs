@@ -312,18 +312,73 @@ pub fn managed_file_name(
 
 /// Where per-user fonts live for the signed-in account.
 ///
+/// This is the one directory `FontNest` installs into and removes from, so it comes from the shell
+/// (the account's local application data folder) and never from `LOCALAPPDATA`: an environment
+/// variable is whatever the process that started `FontNest` said it was. Windows has no known
+/// folder for per-user fonts itself; they live at a fixed place under that one.
+///
 /// # Errors
 ///
-/// Returns [`FontPlatformError::UserFontDirectoryUnavailable`] when the environment does not name
-/// a local application data directory.
+/// Returns [`FontPlatformError::UserFontDirectoryUnavailable`] when the shell cannot name the
+/// account's local application data folder.
 #[cfg(windows)]
 pub fn user_font_directory() -> Result<PathBuf, FontPlatformError> {
-    let local_app_data =
-        std::env::var_os("LOCALAPPDATA").ok_or(FontPlatformError::UserFontDirectoryUnavailable)?;
-    Ok(PathBuf::from(local_app_data)
+    let local_app_data = known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData)
+        .ok_or(FontPlatformError::UserFontDirectoryUnavailable)?;
+    Ok(local_app_data
         .join("Microsoft")
         .join("Windows")
         .join("Fonts"))
+}
+
+/// The machine's own font directory, which nothing may import from, as the shell names it.
+///
+/// Read from the shell for the same reason as [`user_font_directory`]: `SystemRoot` is only an
+/// environment variable, and a protected directory decided by one is decided by whoever set it.
+#[cfg(windows)]
+#[must_use]
+pub fn system_font_directory() -> Option<PathBuf> {
+    known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Fonts)
+}
+
+/// A folder Windows names for the signed-in account, asked of the shell rather than the
+/// environment. `None` when the shell has no path for it.
+#[cfg(windows)]
+#[allow(unsafe_code)] // Known folders are only reachable through this Win32 call.
+fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+
+    // windows-sys types the flag constants as i32 and the parameter as u32. The default flags
+    // are zero, so the conversion loses nothing.
+    #[allow(clippy::cast_sign_loss)]
+    let flags = KF_FLAG_DEFAULT as u32;
+    let mut raw: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // SAFETY: `id` is a live GUID for the whole call, a null token asks for the current user, and
+    // `raw` is a valid place for the shell to write the pointer it allocates.
+    let result = unsafe { SHGetKnownFolderPath(id, flags, std::ptr::null_mut(), &raw mut raw) };
+
+    let path = if result >= 0 && !raw.is_null() {
+        let mut length = 0;
+        // SAFETY: on success `raw` is a null-terminated UTF-16 string the shell allocated, so every
+        // unit up to and including the terminator is readable.
+        while unsafe { *raw.add(length) } != 0 {
+            length += 1;
+        }
+        // SAFETY: the `length` units before the terminator were just read one by one, and nothing
+        // frees or writes `raw` until after this slice is copied into an owned string.
+        let wide = unsafe { std::slice::from_raw_parts(raw, length) };
+        Some(PathBuf::from(std::ffi::OsString::from_wide(wide)))
+    } else {
+        None
+    };
+
+    // SAFETY: the shell allocates the string with CoTaskMemAlloc and leaves freeing it to the
+    // caller even when the call fails. CoTaskMemFree accepts null, and `raw` is freed once.
+    unsafe { CoTaskMemFree(raw.cast()) };
+    // A folder the shell names by a relative path is not one to install into or trust.
+    path.filter(|path| path.is_absolute())
 }
 
 /// Nothing installs fonts on a platform `FontNest` cannot manage, so it reports no managed
@@ -728,6 +783,8 @@ fn broadcast_font_change() {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::{FontPlatformError, InstallableFormat, is_managed_file_name, managed_file_name};
 
     /// Pins the assumption the Windows reveal path branches on: files inside the system
@@ -870,5 +927,36 @@ mod tests {
         assert!(is_managed_file_name("FontNest-047c92f6e221-Cardo.otf"));
         assert!(!is_managed_file_name("FontNest-047c92f6e221-Noto.ttc"));
         assert!(!is_managed_file_name("Inter.ttf"));
+    }
+
+    // The managed root is where installs and removals happen, so it has to be the account's own
+    // folder as the shell names it. Changing LOCALAPPDATA cannot be tried here (setting a variable
+    // races every other test), so this pins what the shell answers with instead.
+    #[cfg(windows)]
+    #[test]
+    fn the_managed_root_comes_from_the_shell() {
+        let directory = super::user_font_directory().expect("the shell names the folder");
+
+        assert!(directory.is_absolute());
+        assert!(directory.ends_with("Microsoft/Windows/Fonts"));
+        assert!(
+            directory
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+                .is_some_and(Path::is_dir),
+            "{} should sit under an existing local application data folder",
+            directory.display()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_system_font_directory_comes_from_the_shell() {
+        let directory = super::system_font_directory().expect("the shell names the folder");
+
+        assert!(directory.is_absolute());
+        assert!(directory.ends_with("Fonts"));
+        assert!(directory.is_dir());
     }
 }
