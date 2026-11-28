@@ -63,7 +63,8 @@ function mount(
 		onOpenFamilyPreview: vi.fn(),
 		onToggleFamily: vi.fn(),
 		onTogglePinned: vi.fn(),
-		onReviewConflict: vi.fn()
+		onReviewConflict: vi.fn(),
+		onToggleControls: vi.fn()
 	};
 	const result = render(LibraryView, {
 		library: settings,
@@ -77,6 +78,7 @@ function mount(
 		pinnedFamilyIds: [],
 		selectedFamilyId: null,
 		filteredFamilies: filterFamilies(FAMILIES, '', NO_FILTERS, 'name-asc'),
+		controlsCollapsed: false,
 		libraryScrollElement: undefined,
 		familyMenu: () => ({ entries: [] }),
 		faceMenu: () => ({ entries: [] }),
@@ -228,15 +230,23 @@ describe('the controls the library is driven by', () => {
 		expect(screen.queryByRole('button', { name: 'Reset all' })).toBeNull();
 	});
 
-	it('dismisses an active filter from its chip', () => {
+	// Each filter is its own row now, so the row is what names an active choice, and Clear is only
+	// offered while there is something to clear.
+	it('names an active filter on its own row and clears it from the panel', () => {
 		const settings = new LibrarySettings();
 		settings.setFilter('origin', 'userInstalled');
 		mount({}, settings);
 
-		const chip = screen.getByRole('button', { name: 'Remove Installed filter' });
-		chip.click();
+		expect(screen.getByRole('button', { name: 'Origin Installed' })).toBeDefined();
+		screen.getByRole('button', { name: 'Clear filters' }).click();
 
 		expect(settings.filters.origin).toBe('all');
+	});
+
+	it('offers Clear only while a filter is on', () => {
+		mount();
+
+		expect(screen.queryByRole('button', { name: 'Clear filters' })).toBeNull();
 	});
 
 	it('shows more of the list when asked, and says how much is left', () => {
@@ -322,14 +332,53 @@ describe('the specimen sliders and the menus', () => {
 		expect(settings.sortOrder).toBe('styles');
 	});
 
-	it('sets a filter from the popover', async () => {
+	it('sets a filter from its own menu', async () => {
 		const { settings } = mount();
 
-		const origin = screen.getByRole('group', { name: 'Origin', hidden: true });
+		// The trigger names the list it opens, which is how the options are reached here.
+		const trigger = screen.getByRole('button', { name: 'Origin Anywhere' });
+		const origin = document.getElementById(trigger.getAttribute('aria-controls') ?? '');
+		if (!origin) throw new Error('the Origin trigger names no menu');
 		await fireEvent.click(
-			within(origin).getByRole('menuitemradio', { name: /^Installed/, hidden: true })
+			within(origin).getByRole('option', { name: /^Installed/, hidden: true })
 		);
 
 		expect(settings.filters.origin).toBe('userInstalled');
+	});
+});
+
+describe('the controls panel', () => {
+	it('folds from its edge handle, through the route', () => {
+		const spies = mount();
+
+		screen.getByRole('button', { name: 'Collapse controls panel' }).click();
+
+		expect(spies.onToggleControls).toHaveBeenCalledOnce();
+	});
+
+	// Folded, the title and the controls are out of the way, but the actions stay one click away
+	// and the rail still says how many filters are narrowing the list.
+	it('keeps the actions and the filter count on the rail once folded', () => {
+		const settings = new LibrarySettings();
+		settings.setFilter('origin', 'userInstalled');
+		const spies = mount({ controlsCollapsed: true }, settings);
+
+		expect(screen.queryByRole('button', { name: 'Clear filters' })).toBeNull();
+		expect(
+			screen
+				.getByRole('button', { name: 'Filters: Installed (1 on)' })
+				.getAttribute('aria-expanded')
+		).toBe('false');
+
+		screen.getByRole('button', { name: 'Import fonts' }).click();
+		expect(spies.onImport).toHaveBeenCalledOnce();
+	});
+
+	it('opens again from a rail button, at the part that was asked for', async () => {
+		const spies = mount({ controlsCollapsed: true });
+
+		screen.getByRole('button', { name: 'Sort' }).click();
+
+		expect(spies.onToggleControls).toHaveBeenCalledOnce();
 	});
 });

@@ -229,7 +229,8 @@ declare module 'fontnest' {
 		| 'fonts.import'
 		| 'fonts.previewFile'
 		| 'selection.togglePinned'
-		| 'sidebar.toggle';
+		| 'sidebar.toggle'
+		| 'controls.toggle';
 
 	export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 

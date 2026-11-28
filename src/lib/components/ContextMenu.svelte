@@ -37,20 +37,28 @@
 	let {
 		resolvedTheme,
 		sidebarCollapsed,
+		controlsCollapsed,
+		controlsAvailable,
 		onToast,
 		onRefresh,
 		onToggleTheme,
 		onToggleSidebar,
+		onToggleControls,
 		onNavigate,
 		onSearch,
 		onPreviewText
 	}: {
 		resolvedTheme: 'light' | 'dark';
 		sidebarCollapsed: boolean;
+		/** Whether the controls panel on the right is folded to its rail. */
+		controlsCollapsed: boolean;
+		/** Only the catalogue views have one, so elsewhere the entry is left out. */
+		controlsAvailable: boolean;
 		onToast: (message: string, tone: 'success' | 'error') => void;
 		onRefresh: () => void;
 		onToggleTheme: () => void;
 		onToggleSidebar: () => void;
+		onToggleControls: () => void;
 		onNavigate: (view: AppView) => void;
 		onSearch: (value: string) => void;
 		onPreviewText: (value: string) => void;
@@ -453,6 +461,19 @@
 					icon: 'sidebar',
 					run: onToggleSidebar
 				},
+				...(controlsAvailable
+					? [
+							{
+								kind: 'action' as const,
+								id: 'controls',
+								label: controlsCollapsed
+									? 'Expand controls panel'
+									: 'Collapse controls panel',
+								icon: 'sidebar' as const,
+								run: onToggleControls
+							}
+						]
+					: []),
 				{ kind: 'separator', id: 'nav-rule' },
 				{
 					kind: 'action',

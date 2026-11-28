@@ -104,7 +104,7 @@
 </script>
 
 <section class="settings-view" aria-labelledby="settings-title">
-	<header class="view-toolbar static">
+	<header class="view-toolbar">
 		<div class="toolbar-row">
 			<div class="toolbar-title">
 				<h1 id="settings-title">Settings</h1>

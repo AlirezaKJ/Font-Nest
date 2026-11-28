@@ -195,6 +195,7 @@
 	let density = $state<DensityPreference>('comfortable');
 	let focusOutlines = $state(false);
 	let sidebarCollapsed = $state(false);
+	let controlsCollapsed = $state(false);
 	let pinnedFamilyIds = $state<string[]>([]);
 	let toast = $state<Toast | null>(null);
 	let localPreview = $state<ValidatedLocalFont | null>(null);
@@ -332,6 +333,7 @@
 		focusOutlines = saved.focusOutlines;
 		if (saved.previewText.trim()) previewText = saved.previewText;
 		sidebarCollapsed = saved.sidebarCollapsed;
+		controlsCollapsed = saved.controlsCollapsed;
 		pinnedFamilyIds = [
 			...new Set(saved.pinnedFamilyIds.filter((value) => FAMILY_ID_PATTERN.test(value)))
 		];
@@ -373,6 +375,7 @@
 				focusOutlines,
 				previewText,
 				sidebarCollapsed,
+				controlsCollapsed,
 				pinnedFamilyIds,
 				session: {
 					view: restorableView(view),
@@ -484,8 +487,12 @@
 		});
 	});
 
+	/** Only the catalogue views have a controls panel to fold. */
+	let controlsAvailable = $derived(view === 'library' || view === 'discover');
+
 	function commandApplies(command: CommandId): boolean {
 		if (command === 'library.clearSearch') return titleSearch.length > 0;
+		if (command === 'controls.toggle') return controlsAvailable;
 		return true;
 	}
 
@@ -522,6 +529,9 @@
 			else showToast('Select a family in the library to pin it.', 'error');
 		},
 		'sidebar.toggle': () => toggleSidebar(),
+		'controls.toggle': () => {
+			if (controlsAvailable) toggleControls();
+		},
 		'appearance.toggle': () => {
 			if (customization.forcedAppearance) {
 				showToast(
@@ -667,6 +677,11 @@
 
 	function toggleSidebar() {
 		sidebarCollapsed = !sidebarCollapsed;
+		savePreferences();
+	}
+
+	function toggleControls() {
+		controlsCollapsed = !controlsCollapsed;
 		savePreferences();
 	}
 
@@ -1072,7 +1087,9 @@
 				{pinnedFamilyIds}
 				{selectedFamilyId}
 				{filteredFamilies}
+				{controlsCollapsed}
 				bind:libraryScrollElement
+				onToggleControls={toggleControls}
 				onSetPreviewText={setPreviewText}
 				onRefreshCatalogue={refreshCatalogue}
 				onImport={openImportPicker}
@@ -1093,6 +1110,8 @@
 				onPreviewText={setPreviewText}
 				onInstalled={refreshCatalogue}
 				onToast={showToast}
+				{controlsCollapsed}
+				onToggleControls={toggleControls}
 			/>
 		{:else if view === 'duplicates'}
 			<ConflictsView families={conflictFamilies} onInspect={inspectConflict} />
@@ -1156,10 +1175,13 @@
 <ContextMenu
 	{resolvedTheme}
 	{sidebarCollapsed}
+	{controlsCollapsed}
+	{controlsAvailable}
 	onToast={showToast}
 	onRefresh={() => void refreshCatalogue()}
 	onToggleTheme={toggleTheme}
 	onToggleSidebar={toggleSidebar}
+	onToggleControls={toggleControls}
 	onNavigate={navigate}
 	onSearch={updateGlobalSearch}
 	onPreviewText={setPreviewText}

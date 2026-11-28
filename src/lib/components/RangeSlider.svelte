@@ -14,6 +14,7 @@
 		labelWidth = 'auto',
 		valueWidth = '48px',
 		trackWidth = '96px',
+		stacked = false,
 		disabled = false,
 		onChange
 	}: {
@@ -27,6 +28,8 @@
 		labelWidth?: string;
 		valueWidth?: string;
 		trackWidth?: string;
+		/** Label and value on one line with the track under them, for a narrow column. */
+		stacked?: boolean;
 		disabled?: boolean;
 		onChange: (value: number) => void;
 	} = $props();
@@ -41,6 +44,7 @@
 
 <label
 	class="range-field"
+	class:stacked
 	class:disabled
 	style={`--range-fill: ${fill}%; --range-label-width: ${labelWidth}; --range-value-width: ${valueWidth}; --range-track-width: ${trackWidth};`}
 >
@@ -70,6 +74,28 @@
 		gap: var(--space-sm);
 		color: var(--color-subtle);
 		font-size: var(--text-micro);
+	}
+
+	/* In a side panel the track gets the full width, which is what makes a step findable. */
+	.range-field.stacked {
+		grid-template-areas:
+			'label value'
+			'track track';
+		grid-template-columns: minmax(0, 1fr) auto;
+		row-gap: 4px;
+	}
+
+	.range-field.stacked .range-label {
+		grid-area: label;
+	}
+
+	.range-field.stacked .range-value {
+		grid-area: value;
+		text-align: right;
+	}
+
+	.range-field.stacked input[type='range'] {
+		grid-area: track;
 	}
 
 	.range-field.disabled {
@@ -190,7 +216,7 @@
 
 	/* Only a window too narrow for two sliders side by side gives each one a line of its own. */
 	@media (max-width: 600px) {
-		.range-field {
+		.range-field:not(.stacked) {
 			grid-template-columns:
 				var(--range-label-width) minmax(80px, 1fr)
 				var(--range-value-width);

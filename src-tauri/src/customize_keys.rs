@@ -46,6 +46,8 @@ pub enum CommandId {
     SelectionTogglePinned,
     #[serde(rename = "sidebar.toggle")]
     SidebarToggle,
+    #[serde(rename = "controls.toggle")]
+    ControlsToggle,
     #[serde(rename = "appearance.toggle")]
     AppearanceToggle,
     #[serde(rename = "theme.next")]
@@ -66,7 +68,7 @@ pub enum CommandId {
 
 impl CommandId {
     #[cfg(test)]
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::PaletteOpen,
         Self::LibraryFocusSearch,
         Self::LibraryClearSearch,
@@ -81,6 +83,7 @@ impl CommandId {
         Self::FontsPreviewFile,
         Self::SelectionTogglePinned,
         Self::SidebarToggle,
+        Self::ControlsToggle,
         Self::AppearanceToggle,
         Self::ThemeNext,
         Self::ThemePrevious,
@@ -112,7 +115,8 @@ impl CommandId {
             | Self::FontsImport
             | Self::FontsPreviewFile
             | Self::SelectionTogglePinned
-            | Self::SidebarToggle => true,
+            | Self::SidebarToggle
+            | Self::ControlsToggle => true,
             Self::AppearanceToggle
             | Self::ThemeNext
             | Self::ThemePrevious
@@ -288,7 +292,7 @@ pub struct ResolvedKeys {
     pub warnings: Vec<String>,
 }
 
-const DEFAULT_BINDINGS: [(&str, CommandId); 13] = [
+const DEFAULT_BINDINGS: [(&str, CommandId); 14] = [
     ("/", CommandId::LibraryFocusSearch),
     ("escape", CommandId::LibraryClearSearch),
     ("ctrl+k", CommandId::PaletteOpen),
@@ -297,6 +301,7 @@ const DEFAULT_BINDINGS: [(&str, CommandId); 13] = [
     ("ctrl+3", CommandId::ViewDuplicates),
     ("ctrl+,", CommandId::ViewSettings),
     ("ctrl+b", CommandId::SidebarToggle),
+    ("ctrl+alt+b", CommandId::ControlsToggle),
     ("ctrl+o", CommandId::FontsPreviewFile),
     ("ctrl+shift+l", CommandId::LayoutNext),
     ("ctrl+shift+t", CommandId::ThemeNext),

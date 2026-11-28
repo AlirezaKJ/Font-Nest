@@ -39,6 +39,7 @@ export const DEFAULT_BINDINGS: KeyBinding[] = [
 	binding('ctrl+3', 'view.duplicates'),
 	binding('ctrl+,', 'view.settings'),
 	binding('ctrl+b', 'sidebar.toggle'),
+	binding('ctrl+alt+b', 'controls.toggle'),
 	binding('ctrl+o', 'fonts.previewFile'),
 	binding('ctrl+shift+l', 'layout.next'),
 	binding('ctrl+shift+t', 'theme.next'),

@@ -178,7 +178,8 @@
 	.filter-control {
 		display: grid;
 		min-width: 142px;
-		grid-template-columns: auto minmax(0, 1fr);
+		/* A column of these (the controls panel) sets one width so the values line up. */
+		grid-template-columns: var(--filter-label-width, auto) minmax(0, 1fr);
 		align-items: center;
 		gap: var(--space-sm);
 		padding-left: 10px;

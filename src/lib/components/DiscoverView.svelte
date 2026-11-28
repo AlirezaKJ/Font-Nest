@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onDestroy, onMount, tick, untrack } from 'svelte';
+	import { onDestroy, onMount, untrack } from 'svelte';
 	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 
 	import { weightName } from '$lib/fonts/weights';
@@ -30,16 +30,14 @@
 		uninstallGoogleFont
 	} from '$lib/tauri/commands';
 
-	import DiscoverFilterMenu, { type DiscoverFilterOption } from './DiscoverFilterMenu.svelte';
-	import FilterPopover, { type FilterGroup } from './FilterPopover.svelte';
+	import CataloguePanel, { type FilterGroup, type PanelStatus } from './CataloguePanel.svelte';
+	import type { DiscoverFilterOption } from './DiscoverFilterMenu.svelte';
 	import Icon from './Icon.svelte';
-	import RangeSlider from './RangeSlider.svelte';
 
 	type FilterKey = 'category' | 'subset' | 'technology' | 'availability' | 'sort';
 	type SpecimenMode = 'names' | 'custom';
 	type PreviewStatus = 'idle' | 'loading' | 'loaded' | 'error';
 	type LoadedPreview = { face: FontFace; fontFamily: string };
-	type ActiveFilter = { key: FilterKey; label: string };
 
 	const PAGE_SIZE = 40;
 	const MAX_LOADED_PREVIEWS = 24;
@@ -180,7 +178,9 @@
 		previewText,
 		onPreviewText,
 		onInstalled,
-		onToast
+		onToast,
+		controlsCollapsed,
+		onToggleControls
 	}: {
 		/** Typed into the title bar, which is the only search box in the window. */
 		search: string;
@@ -190,6 +190,9 @@
 		onPreviewText: (value: string) => void;
 		onInstalled: () => void | Promise<void>;
 		onToast: (message: string, tone: 'success' | 'error') => void;
+		/** Whether the controls panel on the right is folded to its rail. The route remembers it. */
+		controlsCollapsed: boolean;
+		onToggleControls: () => void;
 	} = $props();
 
 	let nativeMode = $state(false);
@@ -223,8 +226,6 @@
 	/** The weight the loaded file actually draws, which a static family may round off. */
 	let renderWeights = $state<Record<string, number>>({});
 	let discoverScroll = $state<HTMLElement>();
-	let toolbarElevated = $state(false);
-	let previewTextInput = $state<HTMLInputElement>();
 	/** The query the list was last loaded for, so a search reloads it once it settles. */
 	let searchedFor: string | null = null;
 	let installDialog = $state<HTMLDialogElement>();
@@ -280,19 +281,17 @@
 		}
 	]);
 
-	// The trigger no longer shows each filter's value, so these chips are the only place
-	// active choices are named. Sort stays out of them: it always has a visible value.
-	let activeFilters = $derived.by<ActiveFilter[]>(() =>
-		filterGroups
-			.filter((group) => group.value !== 'all')
-			.map((group) => ({
-				key: group.key as FilterKey,
-				label: optionLabel(group.options, group.value)
-			}))
-	);
+	// Where the list comes from is a trust signal, so it stays in the panel; the snapshot it was
+	// read from is a hover away.
+	let status = $derived<PanelStatus>({
+		label: nativeMode ? 'Secure desktop catalogue' : 'Browser fixture',
+		title: page?.snapshot ?? 'Reading source snapshot',
+		trusted: nativeMode
+	});
+	let filtering = $derived(filterGroups.some((group) => group.value !== 'all'));
 	let hasResettableState = $derived(
 		Boolean(search) ||
-			activeFilters.length > 0 ||
+			filtering ||
 			sort !== DEFAULT_SORT ||
 			specimenMode !== 'names' ||
 			specimenSize !== DEFAULT_SPECIMEN_SIZE ||
@@ -485,10 +484,6 @@
 		if (key === 'availability') availability = value;
 		if (key === 'sort') sort = value;
 		void loadCatalogue(true);
-	}
-
-	function clearFilter(key: FilterKey) {
-		updateFilter(key, key === 'sort' ? DEFAULT_SORT : 'all');
 	}
 
 	function clearFilters() {
@@ -739,19 +734,6 @@
 		return specimenMode === 'names' ? family.family : previewText.trim() || family.family;
 	}
 
-	// The toolbar is the first thing in the view, so it is lifted as soon as anything scrolls under it.
-	function handleDiscoverScroll(event: Event) {
-		const elevated = (event.currentTarget as HTMLElement).scrollTop > 0;
-		if (elevated !== toolbarElevated) toolbarElevated = elevated;
-	}
-
-	/** The text field only exists in this mode, so choosing it is also asking to type. */
-	async function useOwnText() {
-		specimenMode = 'custom';
-		await tick();
-		previewTextInput?.focus();
-	}
-
 	function toggleArtifact(artifactId: string) {
 		selectedArtifactIds = selectedArtifactIds.includes(artifactId)
 			? selectedArtifactIds.filter((id) => id !== artifactId)
@@ -922,358 +904,293 @@
 	}
 </script>
 
-<section
-	bind:this={discoverScroll}
-	class="discover-view"
-	aria-labelledby="discover-title"
-	onscroll={handleDiscoverScroll}
->
-	<!-- One sticky block, laid out like the library's. The search box is the title bar's. -->
-	<header class:is-elevated={toolbarElevated} class="view-toolbar sticky-control-surface">
-		<div class="toolbar-row">
-			<div class="toolbar-title">
-				<h1 id="discover-title">Discover</h1>
-				<p class="catalogue-summary" aria-live="polite">
-					{#if page}
-						{page.total.toLocaleString()}
-						{page.total === 1 ? 'family' : 'families'} from Google Fonts
-					{:else}
-						Reading the Google Fonts catalogue…
-					{/if}
-				</p>
-			</div>
-			<div class="filter-strip">
-				<FilterPopover
-					id="discover-filters"
-					groups={filterGroups}
-					onChange={(key, value) => updateFilter(key as FilterKey, value)}
-					onClear={clearFilters}
-				/>
-				<DiscoverFilterMenu
-					id="discover-sort"
-					label="Sort"
-					value={sort}
-					defaultValue={DEFAULT_SORT}
-					options={SORT_OPTIONS}
-					onChange={(value) => updateFilter('sort', value)}
-				/>
-				<div
-					class:empty={activeFilters.length === 0}
-					class="active-filter-summary"
-					aria-live="polite"
+<section class="discover-view" aria-labelledby="discover-title">
+	<!-- Laid out like the library's: title, counts and every control in the panel on the right.
+	     The search box is the title bar's. -->
+	<CataloguePanel
+		id="discover"
+		title="Discover"
+		titleId="discover-title"
+		summary={page
+			? `${page.total.toLocaleString()} ${page.total === 1 ? 'family' : 'families'} from Google Fonts`
+			: 'Reading the Google Fonts catalogue…'}
+		{status}
+		{filterGroups}
+		onFilterChange={(key, value) => updateFilter(key as FilterKey, value)}
+		onClearFilters={clearFilters}
+		sortValue={sort}
+		sortDefault={DEFAULT_SORT}
+		sortOptions={SORT_OPTIONS}
+		onSortChange={(value) => updateFilter('sort', value)}
+		{specimenMode}
+		onSpecimenMode={(mode) => (specimenMode = mode)}
+		{previewText}
+		{onPreviewText}
+		size={specimenSize}
+		sizeMin={64}
+		sizeMax={156}
+		onSize={(value) => (specimenSize = value)}
+		weight={specimenWeight}
+		onWeight={(value) => {
+			specimenWeight = value;
+			showWeightNotes();
+		}}
+		dirty={hasResettableState}
+		onReset={resetAll}
+		collapsed={controlsCollapsed}
+		onToggleCollapsed={onToggleControls}
+	/>
+
+	<div bind:this={discoverScroll} class="discover-scroll">
+		{#if !nativeMode}
+			<div class="desktop-notice" role="note">
+				<Icon name="alert" size={15} />
+				<span
+					>Run <code>pnpm desktop</code> to download real previews or install fonts.</span
 				>
-					{#each activeFilters as filter (filter.key)}
-						<button
-							type="button"
-							aria-label={`Remove ${filter.label} filter`}
-							onclick={() => clearFilter(filter.key)}
-						>
-							{filter.label}<Icon name="close" size={12} />
-						</button>
+			</div>
+		{/if}
+
+		{#if recoveryNotice}
+			<div class="desktop-notice" role="note">
+				<Icon name="alert" size={15} />
+				<span>{recoveryNotice}</span>
+			</div>
+		{/if}
+
+		<div class="specimen-feed" style={`--specimen-size: ${specimenSize}px`}>
+			{#if loadingCatalogue && !families.length}
+				<div class="specimen-list" aria-label="Loading font families">
+					{#each SKELETON_ROWS as row (row)}
+						<div class="specimen-entry loading-entry" aria-hidden="true">
+							<div class="loading-meta"><span></span><span></span><span></span></div>
+							<div class="specimen-skeleton">
+								<span></span><span></span><span></span>
+							</div>
+						</div>
 					{/each}
 				</div>
-			</div>
-			<!-- Where the list comes from is a trust signal, so it stays; the snapshot is a hover away. -->
-			<span
-				class:native={nativeMode}
-				class="source-status"
-				title={page?.snapshot ?? 'Reading source snapshot'}
-			>
-				<span class="source-dot"></span>
-				{nativeMode ? 'Secure desktop catalogue' : 'Browser fixture'}
-			</span>
-		</div>
-
-		<div class="toolbar-row specimen-row">
-			<div class="specimen-modes" role="group" aria-label="Specimen text">
-				<button
-					type="button"
-					class:active={specimenMode === 'names'}
-					aria-pressed={specimenMode === 'names'}
-					onclick={() => (specimenMode = 'names')}>Names</button
-				>
-				<button
-					type="button"
-					class:active={specimenMode === 'custom'}
-					aria-pressed={specimenMode === 'custom'}
-					onclick={() => void useOwnText()}>Your text</button
-				>
-			</div>
-			{#if specimenMode === 'custom'}
-				<label class="preview-text-control">
-					<span class="sr-only">Preview text</span>
-					<input
-						bind:this={previewTextInput}
-						type="text"
-						value={previewText}
-						placeholder="Type something to preview"
-						oninput={(event) => onPreviewText(event.currentTarget.value)}
-					/>
-				</label>
-			{/if}
-			<RangeSlider
-				label="Size"
-				value={specimenSize}
-				min={64}
-				max={156}
-				step={4}
-				display={`${specimenSize}px`}
-				onChange={(value) => (specimenSize = value)}
-			/>
-			<RangeSlider
-				label="Weight"
-				value={specimenWeight}
-				min={100}
-				max={900}
-				step={100}
-				display={weightName(specimenWeight)}
-				valueText={`${weightName(specimenWeight)} ${specimenWeight}`}
-				valueWidth="68px"
-				onChange={(value) => {
-					specimenWeight = value;
-					showWeightNotes();
-				}}
-			/>
-			{#if hasResettableState}
-				<button type="button" class="reset-action" onclick={resetAll}>Reset all</button>
-			{/if}
-		</div>
-	</header>
-
-	{#if !nativeMode}
-		<div class="desktop-notice" role="note">
-			<Icon name="alert" size={15} />
-			<span>Run <code>pnpm desktop</code> to download real previews or install fonts.</span>
-		</div>
-	{/if}
-
-	{#if recoveryNotice}
-		<div class="desktop-notice" role="note">
-			<Icon name="alert" size={15} />
-			<span>{recoveryNotice}</span>
-		</div>
-	{/if}
-
-	<div class="specimen-feed" style={`--specimen-size: ${specimenSize}px`}>
-		{#if loadingCatalogue && !families.length}
-			<div class="specimen-list" aria-label="Loading font families">
-				{#each SKELETON_ROWS as row (row)}
-					<div class="specimen-entry loading-entry" aria-hidden="true">
-						<div class="loading-meta"><span></span><span></span><span></span></div>
-						<div class="specimen-skeleton"><span></span><span></span><span></span></div>
-					</div>
-				{/each}
-			</div>
-		{:else if catalogueError}
-			<div class="catalogue-state" role="alert">
-				<div class="state-icon error"><Icon name="alert" size={20} /></div>
-				<h2>Online catalogue unavailable</h2>
-				<p>{catalogueError}</p>
-				<button type="button" onclick={() => void loadCatalogue(true)}>Try again</button>
-			</div>
-		{:else if !families.length}
-			<div class="catalogue-state">
-				<div class="state-icon"><Icon name="search" size={20} /></div>
-				<h2>No families match</h2>
-				<p>Try a broader search or remove one of the active filters.</p>
-				<button type="button" onclick={resetAll}>Reset discover</button>
-			</div>
-		{:else}
-			<div class="specimen-list" aria-label="Google Fonts families">
-				{#each families as family (family.id)}
-					<article
-						use:contextMenu={() => familyMenu(family)}
-						class:selected={selectedFamilyId === family.id}
-						class="specimen-entry"
-					>
-						<button
-							type="button"
-							class="specimen-toggle"
-							aria-expanded={selectedFamilyId === family.id}
-							aria-controls={`family-details-${family.id}`}
-							onclick={() => void selectFamily(family.id)}
-						>
-							<span class="family-line">
-								<strong>{family.family}</strong>
-								<span>{categoryLabel(family.category)}</span>
-								<span
-									>{family.artifactCount}
-									{family.artifactCount === 1 ? 'style' : 'styles'}</span
-								>
-								<span>{family.variable ? 'Variable' : 'Static'}</span>
-								<span>{family.license}</span>
-								<span class:managed={family.installed} class="availability-label">
-									<span></span>{family.installed ? 'Managed' : 'Available'}
-								</span>
-								<!-- The row says it opens through aria-expanded; the chevron is the visible cue. -->
-								<span class="open-label" aria-hidden="true">
-									<Icon name="chevron" size={14} />
-								</span>
-							</span>
-
-							<span
-								use:observePreview={family}
-								class:ready={previewStatus(family.id) === 'loaded'}
-								class:error={previewStatus(family.id) === 'error'}
-								class="specimen-canvas"
-							>
-								{#if previewStatus(family.id) === 'loaded'}
-									<span
-										class="specimen-text"
-										style:font-family={previewFamilies[family.id]}
-										style:font-weight={renderWeight(family.id)}
-										>{specimenText(family)}</span
-									>
-									{#if substituteWeightNote(family.id)}
-										<small
-											class="weight-note"
-											class:visible={weightNotesVisible}
-											>{substituteWeightNote(family.id)}</small
-										>
-									{/if}
-								{:else if previewStatus(family.id) === 'error'}
-									<span class="specimen-text fallback"
-										>{specimenText(family)}</span
-									>
-									<small>Preview unavailable · system fallback</small>
-								{:else}
-									<span class="specimen-skeleton" aria-hidden="true">
-										<span></span><span></span><span></span>
-									</span>
-									<small
-										>{previewStatus(family.id) === 'loading'
-											? 'Loading preview'
-											: 'Waiting for viewport'}</small
-									>
-								{/if}
-							</span>
-						</button>
-
-						{#if selectedFamilyId === family.id}
-							<section
-								id={`family-details-${family.id}`}
-								class="family-details"
-								aria-live="polite"
-							>
-								{#if loadingDetails}
-									<div class="detail-message">Reading family files…</div>
-								{:else if detailsError}
-									<div class="detail-message error">
-										<Icon name="alert" size={15} />
-										{detailsError}
-									</div>
-								{:else if details}
-									<div class="detail-heading">
-										<div>
-											<strong
-												>{details.artifacts.length} desktop font files</strong
-											>
-											<p>{details.subsets.slice(0, 8).join(' · ')}</p>
-										</div>
-										<div class="detail-facts">
-											<span>{details.version}</span>
-											<span>Updated {details.lastModified}</span>
-											{#if localFamilyPresent && !family.installed}<span
-													>Found locally</span
-												>{/if}
-										</div>
-									</div>
-
-									<div class="artifact-list">
-										{#each details.artifacts as artifact (artifact.id)}
-											<label class:installed={artifact.installed}>
-												<input
-													type="checkbox"
-													checked={artifact.installed ||
-														selectedArtifactIds.includes(artifact.id)}
-													disabled={artifact.installed || !canInstall}
-													onchange={() => toggleArtifact(artifact.id)}
-												/>
-												<span>
-													<strong>{artifact.style}</strong>
-													<small>{artifact.fileName}</small>
-												</span>
-												<small
-													>{artifact.installed
-														? 'Installed'
-														: formatBytes(artifact.sizeBytes)}</small
-												>
-											</label>
-										{/each}
-									</div>
-
-									<footer class="install-footer">
-										<div>
-											<strong
-												>{selectedArtifactIds.length} selected · {formatBytes(
-													selectedBytes
-												)}</strong
-											>
-											{#if installBlockedNotice}
-												<small class="install-blocked"
-													>{installBlockedNotice}</small
-												>
-											{:else}
-												<small
-													>Per-user install · no administrator access</small
-												>
-											{/if}
-										</div>
-										<div class="install-actions">
-											{#if installedArtifacts.length}
-												<button
-													type="button"
-													class="remove-action"
-													disabled={!canInstall || installing || removing}
-													onclick={() => (confirmingRemoval = true)}
-												>
-													{removing ? 'Removing…' : 'Remove'}
-												</button>
-											{/if}
-											<button
-												type="button"
-												class="install-action"
-												disabled={!canInstall ||
-													!selectedArtifactIds.length ||
-													installing ||
-													removing}
-												onclick={() => (confirmingInstall = true)}
-											>
-												{details.artifacts.every(
-													(artifact) => artifact.installed
-												)
-													? 'Managed'
-													: `Review ${selectedArtifactIds.length} ${selectedArtifactIds.length === 1 ? 'file' : 'files'}`}
-											</button>
-										</div>
-									</footer>
-								{/if}
-							</section>
-						{/if}
-					</article>
-				{/each}
-			</div>
-
-			{#if page && page.families.length < page.total}
-				<div
-					class="load-more-sentinel"
-					bind:this={loadMoreSentinel}
-					aria-hidden="true"
-				></div>
-				<div class="load-more-row">
-					<button
-						type="button"
-						disabled={loadingCatalogue}
-						onclick={() => void loadCatalogue(false)}
-					>
-						{loadingCatalogue ? 'Loading more families…' : 'Load more families'}
-					</button>
-					<span
-						>{page.families.length.toLocaleString()} of {page.total.toLocaleString()}</span
+			{:else if catalogueError}
+				<div class="catalogue-state" role="alert">
+					<div class="state-icon error"><Icon name="alert" size={20} /></div>
+					<h2>Online catalogue unavailable</h2>
+					<p>{catalogueError}</p>
+					<button type="button" onclick={() => void loadCatalogue(true)}>Try again</button
 					>
 				</div>
+			{:else if !families.length}
+				<div class="catalogue-state">
+					<div class="state-icon"><Icon name="search" size={20} /></div>
+					<h2>No families match</h2>
+					<p>Try a broader search or remove one of the active filters.</p>
+					<button type="button" onclick={resetAll}>Reset discover</button>
+				</div>
+			{:else}
+				<div class="specimen-list" aria-label="Google Fonts families">
+					{#each families as family (family.id)}
+						<article
+							use:contextMenu={() => familyMenu(family)}
+							class:selected={selectedFamilyId === family.id}
+							class="specimen-entry"
+						>
+							<button
+								type="button"
+								class="specimen-toggle"
+								aria-expanded={selectedFamilyId === family.id}
+								aria-controls={`family-details-${family.id}`}
+								onclick={() => void selectFamily(family.id)}
+							>
+								<span class="family-line">
+									<strong>{family.family}</strong>
+									<span>{categoryLabel(family.category)}</span>
+									<span
+										>{family.artifactCount}
+										{family.artifactCount === 1 ? 'style' : 'styles'}</span
+									>
+									<span>{family.variable ? 'Variable' : 'Static'}</span>
+									<span>{family.license}</span>
+									<span
+										class:managed={family.installed}
+										class="availability-label"
+									>
+										<span></span>{family.installed ? 'Managed' : 'Available'}
+									</span>
+									<!-- The row says it opens through aria-expanded; the chevron is the visible cue. -->
+									<span class="open-label" aria-hidden="true">
+										<Icon name="chevron" size={14} />
+									</span>
+								</span>
+
+								<span
+									use:observePreview={family}
+									class:ready={previewStatus(family.id) === 'loaded'}
+									class:error={previewStatus(family.id) === 'error'}
+									class="specimen-canvas"
+								>
+									{#if previewStatus(family.id) === 'loaded'}
+										<span
+											class="specimen-text"
+											style:font-family={previewFamilies[family.id]}
+											style:font-weight={renderWeight(family.id)}
+											>{specimenText(family)}</span
+										>
+										{#if substituteWeightNote(family.id)}
+											<small
+												class="weight-note"
+												class:visible={weightNotesVisible}
+												>{substituteWeightNote(family.id)}</small
+											>
+										{/if}
+									{:else if previewStatus(family.id) === 'error'}
+										<span class="specimen-text fallback"
+											>{specimenText(family)}</span
+										>
+										<small>Preview unavailable · system fallback</small>
+									{:else}
+										<span class="specimen-skeleton" aria-hidden="true">
+											<span></span><span></span><span></span>
+										</span>
+										<small
+											>{previewStatus(family.id) === 'loading'
+												? 'Loading preview'
+												: 'Waiting for viewport'}</small
+										>
+									{/if}
+								</span>
+							</button>
+
+							{#if selectedFamilyId === family.id}
+								<section
+									id={`family-details-${family.id}`}
+									class="family-details"
+									aria-live="polite"
+								>
+									{#if loadingDetails}
+										<div class="detail-message">Reading family files…</div>
+									{:else if detailsError}
+										<div class="detail-message error">
+											<Icon name="alert" size={15} />
+											{detailsError}
+										</div>
+									{:else if details}
+										<div class="detail-heading">
+											<div>
+												<strong
+													>{details.artifacts.length} desktop font files</strong
+												>
+												<p>{details.subsets.slice(0, 8).join(' · ')}</p>
+											</div>
+											<div class="detail-facts">
+												<span>{details.version}</span>
+												<span>Updated {details.lastModified}</span>
+												{#if localFamilyPresent && !family.installed}<span
+														>Found locally</span
+													>{/if}
+											</div>
+										</div>
+
+										<div class="artifact-list">
+											{#each details.artifacts as artifact (artifact.id)}
+												<label class:installed={artifact.installed}>
+													<input
+														type="checkbox"
+														checked={artifact.installed ||
+															selectedArtifactIds.includes(
+																artifact.id
+															)}
+														disabled={artifact.installed || !canInstall}
+														onchange={() => toggleArtifact(artifact.id)}
+													/>
+													<span>
+														<strong>{artifact.style}</strong>
+														<small>{artifact.fileName}</small>
+													</span>
+													<small
+														>{artifact.installed
+															? 'Installed'
+															: formatBytes(
+																	artifact.sizeBytes
+																)}</small
+													>
+												</label>
+											{/each}
+										</div>
+
+										<footer class="install-footer">
+											<div>
+												<strong
+													>{selectedArtifactIds.length} selected · {formatBytes(
+														selectedBytes
+													)}</strong
+												>
+												{#if installBlockedNotice}
+													<small class="install-blocked"
+														>{installBlockedNotice}</small
+													>
+												{:else}
+													<small
+														>Per-user install · no administrator access</small
+													>
+												{/if}
+											</div>
+											<div class="install-actions">
+												{#if installedArtifacts.length}
+													<button
+														type="button"
+														class="remove-action"
+														disabled={!canInstall ||
+															installing ||
+															removing}
+														onclick={() => (confirmingRemoval = true)}
+													>
+														{removing ? 'Removing…' : 'Remove'}
+													</button>
+												{/if}
+												<button
+													type="button"
+													class="install-action"
+													disabled={!canInstall ||
+														!selectedArtifactIds.length ||
+														installing ||
+														removing}
+													onclick={() => (confirmingInstall = true)}
+												>
+													{details.artifacts.every(
+														(artifact) => artifact.installed
+													)
+														? 'Managed'
+														: `Review ${selectedArtifactIds.length} ${selectedArtifactIds.length === 1 ? 'file' : 'files'}`}
+												</button>
+											</div>
+										</footer>
+									{/if}
+								</section>
+							{/if}
+						</article>
+					{/each}
+				</div>
+
+				{#if page && page.families.length < page.total}
+					<div
+						class="load-more-sentinel"
+						bind:this={loadMoreSentinel}
+						aria-hidden="true"
+					></div>
+					<div class="load-more-row">
+						<button
+							type="button"
+							disabled={loadingCatalogue}
+							onclick={() => void loadCatalogue(false)}
+						>
+							{loadingCatalogue ? 'Loading more families…' : 'Load more families'}
+						</button>
+						<span
+							>{page.families.length.toLocaleString()} of {page.total.toLocaleString()}</span
+						>
+					</div>
+				{/if}
 			{/if}
-		{/if}
+		</div>
 	</div>
 </section>
 
@@ -1388,39 +1305,24 @@
 		min-width: 0;
 		height: 100%;
 		min-height: 0;
-		flex-direction: column;
-		overflow-x: hidden;
-		overflow-y: auto;
+		overflow: hidden;
 		background: var(--color-surface);
 	}
 
-	h1,
+	/* The list scrolls on its own, so the panel beside it holds still at any depth. */
+	.discover-scroll {
+		display: flex;
+		min-width: 0;
+		height: 100%;
+		flex: 1 1 auto;
+		flex-direction: column;
+		overflow-x: hidden;
+		overflow-y: auto;
+	}
+
 	h2,
 	p {
 		margin-top: 0;
-	}
-
-	.source-status {
-		display: inline-flex;
-		flex: none;
-		align-items: center;
-		gap: 7px;
-		margin-left: auto;
-		color: var(--color-muted);
-		font-size: var(--text-label);
-		white-space: nowrap;
-	}
-
-	.source-dot {
-		width: 7px;
-		height: 7px;
-		flex: none;
-		border-radius: 50%;
-		background: var(--color-warning);
-	}
-
-	.source-status.native .source-dot {
-		background: var(--color-success);
 	}
 
 	.desktop-notice {

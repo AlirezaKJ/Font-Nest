@@ -281,13 +281,21 @@ Components are compact, familiar, and quietly tactile. Every interactive control
 
 ### View Toolbar
 
-The header every view opens with (`src/routes/view-toolbar.css`). It exists to orient and to hold the view's controls, not to introduce the view, so it stays small.
+The header the other views (Conflicts, Settings, What's new) open with (`src/routes/view-toolbar.css`). It exists to orient, not to introduce the view, so it stays small: one row that scrolls away with the page.
 
-- **Title:** Geist SemiBold 18px (`--text-heading-sm`), with a muted line of counts on the same baseline beside it ("207 families · 426 faces", "12 of 207 families" while a search or filter narrows the list). No eyebrow label above it and no subtitle paragraph below it.
-- **Controls:** On the title's row, 32px high. The catalogue views (Your fonts, Discover) keep the toolbar sticky as two rows: what is listed and in what order (filters, sort, active filter chips, actions), then how it is drawn (specimen text, size, weight). Other views use one row that scrolls away with the page.
+- **Title:** Geist SemiBold 18px (`--text-heading-sm`), with a muted line beside it on the same baseline. No eyebrow label above it and no subtitle paragraph below it.
 - **One search box:** Search lives only in the title bar, and it searches whichever catalogue is on screen. A view never adds a second search box.
 - **Nothing greyed out by default:** A control that could not do anything yet is not drawn until it can. The preview text field appears with Your text, and Reset all once something has changed.
-- **One way to each place:** An action belongs in one visible spot. Settings is the title bar's gear; scanning again is the sidebar's and the application menu's.
+- **One way to each place:** An action belongs in one visible spot. Settings is the exception: the title bar's gear, which no layout can remove, and the foot of the sidebar, where people look for it. Scanning again is the sidebar's and the application menu's.
+
+### Controls Panel
+
+The catalogue views (Your fonts, Discover) have no header above the list; the specimens get the full height of the window. Everything that orients and shapes the list sits in a panel on the right (`CataloguePanel.svelte` inside `ViewPanel.svelte`), the mirror of the navigation rail on the left.
+
+- **Surface:** Navigation Panel color with a one-pixel structural line on its inner edge, 272px wide. Flat, like the left rail.
+- **Order, top to bottom:** the title (18px SemiBold) with its counts under it ("207 families · 426 faces", "12 of 207 families" while a search or filter narrows the list) and, on Discover, where the list comes from; the view's actions (Import, then Preview a font as the one primary); Filters, one labelled row per filter with a shared label column so the values line up, and Clear while any is on; Sort by, a row of its own; Specimen (Names or Your text, the preview text field, then Size and Weight with the track under their label and value). Reset all is pinned under the scrolling part, only while something differs from the defaults.
+- **Folding:** the panel folds to a 56px icon rail: the view's actions, then Filters (with a count of active filters, and a tooltip naming them), Sort and Specimen, each of which opens the panel at that part with the cursor on its first control. The edge handle on its inner edge, `ctrl+alt+b` and the background context menu fold and unfold it, and FontNest remembers the choice.
+- **Narrow windows:** below 1000px the panel is always the rail, and opening it lays it over the list with the floating shadow rather than squeezing the specimens. Escape, the close button, or going back to the list closes it.
 
 ### Navigation
 

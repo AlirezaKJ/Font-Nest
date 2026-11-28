@@ -82,10 +82,19 @@ a bundled copy when you are offline.
   fonts found and no conflicts found, are set in Instrument Serif. Nothing here needs a network
   connection, and neither typeface joins your catalogue or can be installed from it.
 
-- The window gives more of itself to your fonts. Your fonts and Discover each open with one
-  compact toolbar instead of four stacked bars, so the first specimen starts about half as far
-  down, and the rows between specimens are tighter. The preview text field only appears when you
-  choose Your text, and Reset all only when there is something to reset.
+- The window gives more of itself to your fonts. In Your fonts and Discover the list now starts
+  at the very top: the title, Import and Preview a font, the filters, the sort order and the
+  specimen controls have moved into a panel on the right. Each filter has its own row there, so
+  you can see what is on without opening anything.
+
+- That panel folds down to a narrow strip of icons, the way the sidebar on the left does. Use the
+  handle on its edge, the right-click menu, or Ctrl+Alt+B, and FontNest remembers how you left
+  it. Folded, the strip still has Import and Preview a font, shows how many filters are on, and
+  opens the panel at filters, sort or specimen. On a narrow window the panel opens over the list
+  instead of squeezing it.
+
+- The rows between specimens are tighter. The preview text field only appears when you choose
+  Your text, and Reset all only when there is something to reset.
 
 - There is one search box now, in the title bar. It searches your fonts, or Google Fonts while
   Discover is open, and `/` still jumps to it. The second box that used to sit under each heading
@@ -95,9 +104,9 @@ a bundled copy when you are offline.
   below them, and the switches in Settings are only as wide as their labels. A family's preview
   lists its facts on one line rather than as a row of pills.
 
-- Settings is reached from the gear in the title bar, so the sidebar no longer repeats it, and the
-  sidebar button that scans your fonts is now called Scan fonts again. The title bar only shows the
-  scan status while a scan is running.
+- The sidebar button that scans your fonts is now called Scan again, and Settings sits beside it
+  at the foot of the sidebar as well as behind the gear in the title bar. The title bar only shows
+  the scan status while a scan is running.
 
 ### Fixed
 
@@ -115,9 +124,6 @@ a bundled copy when you are offline.
 
 - The Sort button no longer looks switched on when it is set to its default order, so a
   highlighted control really does mean something is narrowing or reordering the list.
-
-- Below a width of about 1080 pixels the size and weight sliders each took a whole line, which
-  pushed the fonts further down. They stay side by side until the window is genuinely narrow.
 
 ## [0.1.5] - 2026-09-14
 

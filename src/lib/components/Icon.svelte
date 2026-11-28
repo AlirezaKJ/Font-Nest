@@ -25,8 +25,10 @@
 		| 'select-all'
 		| 'settings'
 		| 'sidebar'
+		| 'sort'
 		| 'sparkle'
 		| 'sun'
+		| 'text'
 		| 'upload';
 </script>
 
@@ -65,6 +67,11 @@
 		<path d="m15.1 15.1 4.1 4.1" />
 	{:else if name === 'filter'}
 		<path d="M4.5 6.5h15M7.5 12h9M10 17.5h4" />
+	{:else if name === 'sort'}
+		<path d="M8 18.5V5.5M4.75 8.75 8 5.5l3.25 3.25M16 5.5v13M12.75 15.25 16 18.5l3.25-3.25" />
+	{:else if name === 'text'}
+		<path d="M4.5 7.25V5.5h9.5v1.75M9.25 5.5v13M7.25 18.5h4" />
+		<path d="M14.5 11.75v-1.25h5v1.25M17 10.5v8M15.75 18.5h2.5" />
 	{:else if name === 'refresh'}
 		<path d="M18.25 8.25V4.8l-2.1 2.1a7 7 0 1 0 1.35 8.45" />
 	{:else if name === 'upload'}

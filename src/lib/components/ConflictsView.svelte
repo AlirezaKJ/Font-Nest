@@ -13,7 +13,7 @@
 </script>
 
 <section class="conflicts-view" aria-labelledby="conflicts-title">
-	<header class="view-toolbar static">
+	<header class="view-toolbar">
 		<div class="toolbar-row">
 			<div class="toolbar-title">
 				<h1 id="conflicts-title">Conflicts</h1>

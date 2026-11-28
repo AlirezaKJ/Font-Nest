@@ -66,6 +66,8 @@ pub struct Preferences {
     pub focus_outlines: bool,
     pub preview_text: String,
     pub sidebar_collapsed: bool,
+    /// Whether the catalogue views' controls panel, on the right, is folded down to its rail.
+    pub controls_collapsed: bool,
     pub pinned_family_ids: Vec<String>,
     /// Where the interface was: the view, the selection, the filters, the scroll position. Stored
     /// as it arrives and handed back the same way; see the note at the top of this file.
@@ -231,6 +233,7 @@ mod tests {
             focus_outlines: true,
             preview_text: "Hamburgefonstiv".to_owned(),
             sidebar_collapsed: true,
+            controls_collapsed: true,
             pinned_family_ids: vec!["family:0123".to_owned()],
             session: Some(a_session()),
         }

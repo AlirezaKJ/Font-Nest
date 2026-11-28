@@ -18,6 +18,7 @@ export const COMMANDS: Record<CommandId, { title: string; group: CommandGroup }>
 	'fonts.previewFile': { title: 'Preview a font file…', group: 'Fonts' },
 	'selection.togglePinned': { title: 'Pin or unpin the selected family', group: 'Fonts' },
 	'sidebar.toggle': { title: 'Show or hide the sidebar labels', group: 'Window' },
+	'controls.toggle': { title: 'Show or hide the controls panel', group: 'Window' },
 	'appearance.toggle': { title: 'Switch between light and dark', group: 'Window' },
 	'theme.next': { title: 'Next theme', group: 'Customize' },
 	'theme.previous': { title: 'Previous theme', group: 'Customize' },

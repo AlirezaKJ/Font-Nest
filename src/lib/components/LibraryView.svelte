@@ -1,9 +1,8 @@
 <script lang="ts">
-	import { tick } from 'svelte';
 	import { slide } from 'svelte/transition';
 	import { quintOut } from 'svelte/easing';
 
-	import { type LibraryFilterKey, activeFiltersFrom, formatValues } from '$lib/library/filters';
+	import { type LibraryFilterKey, formatValues } from '$lib/library/filters';
 	import {
 		DEFAULT_SORT_ORDER,
 		PAGE_SIZE,
@@ -12,12 +11,12 @@
 	import type { FontCatalogue } from '$lib/bindings/FontCatalogue';
 	import type { FontFamilySummary } from '$lib/bindings/FontFamilySummary';
 	import type { ContextMenuRequest } from '$lib/context-menu/types';
-	import DiscoverFilterMenu, {
-		type DiscoverFilterOption
-	} from '$lib/components/DiscoverFilterMenu.svelte';
-	import FilterPopover, { type FilterGroup } from '$lib/components/FilterPopover.svelte';
+	import type { DiscoverFilterOption } from '$lib/components/DiscoverFilterMenu.svelte';
+	import CataloguePanel, {
+		type FilterGroup,
+		type PanelAction
+	} from '$lib/components/CataloguePanel.svelte';
 	import Icon from './Icon.svelte';
-	import RangeSlider from './RangeSlider.svelte';
 	import { contextMenu } from '$lib/context-menu/action';
 	import {
 		FONT_ORIGIN_ORDER,
@@ -33,7 +32,6 @@
 		substituteWeightNote as substituteWeightNoteFor,
 		weightRange
 	} from '$lib/library/specimen';
-	import { weightName } from '$lib/fonts/weights';
 
 	let {
 		library,
@@ -47,7 +45,9 @@
 		pinnedFamilyIds,
 		selectedFamilyId,
 		filteredFamilies,
+		controlsCollapsed,
 		libraryScrollElement = $bindable(),
+		onToggleControls,
 		onSetPreviewText,
 		onRefreshCatalogue,
 		onImport,
@@ -71,8 +71,11 @@
 		pinnedFamilyIds: string[];
 		selectedFamilyId: string | null;
 		filteredFamilies: FontFamilySummary[];
+		/** Whether the controls panel on the right is folded to its rail. The route remembers it. */
+		controlsCollapsed: boolean;
 		/** Held by the route too, which saves and restores where the list was scrolled to. */
 		libraryScrollElement: HTMLElement | undefined;
+		onToggleControls: () => void;
 		onSetPreviewText: (value: string) => void;
 		onRefreshCatalogue: () => void;
 		onImport: () => void;
@@ -150,26 +153,42 @@
 	const SKELETON_ROWS = [0, 1, 2, 3];
 	const WEIGHT_NOTE_LINGER_MS = 2600;
 
-	// These belong to the view and go with it: the list unmounts when another view is shown, which
-	// is also what puts the sticky header back to rest.
-	let toolbarElevated = $state(false);
-	let previewTextInput = $state<HTMLInputElement>();
+	// This belongs to the view and goes with it: the list unmounts when another view is shown.
 	let weightNotesVisible = $state(false);
 	let weightNoteTimer: ReturnType<typeof setTimeout> | undefined;
 
-	let activeFilters = $derived(activeFiltersFrom(filterGroups));
 	let renderedFamilies = $derived(filteredFamilies.slice(0, library.displayLimit));
 	// The search lives in the title bar, so this count is what says a search is narrowing the list.
 	let narrowed = $derived(
 		catalogue !== null && filteredFamilies.length !== catalogue.familyCount
 	);
-
-	/** The text field only exists in this mode, so choosing it is also asking to type. */
-	async function useOwnText() {
-		library.specimenMode = 'custom';
-		await tick();
-		previewTextInput?.focus();
-	}
+	let summary = $derived.by(() => {
+		if (catalogue && narrowed) {
+			return `${filteredFamilies.length.toLocaleString()} of ${catalogue.familyCount.toLocaleString()} families`;
+		}
+		if (catalogue) {
+			return `${catalogue.familyCount.toLocaleString()} families · ${catalogue.faceCount.toLocaleString()} faces`;
+		}
+		return loading ? 'Reading installed fonts…' : 'Catalogue unavailable';
+	});
+	let actions = $derived<PanelAction[]>([
+		{
+			key: 'import',
+			label: 'Import',
+			ariaLabel: 'Import fonts',
+			title: 'Import fonts',
+			icon: 'plus',
+			onSelect: onImport
+		},
+		{
+			key: 'preview',
+			label: 'Preview a font',
+			title: 'Preview a font without installing it',
+			icon: 'upload',
+			primary: true,
+			onSelect: onPreviewFile
+		}
+	]);
 
 	function familyPreviewStyle(family: FontFamilySummary): string {
 		return familyPreviewStyleFor(family, library.specimenWeight);
@@ -197,12 +216,6 @@
 		weightNoteTimer = setTimeout(() => (weightNotesVisible = false), WEIGHT_NOTE_LINGER_MS);
 	}
 
-	// The toolbar is the first thing in the view, so it is lifted as soon as anything scrolls under it.
-	function handleLibraryScroll(event: Event) {
-		const elevated = (event.currentTarget as HTMLElement).scrollTop > 0;
-		if (elevated !== toolbarElevated) toolbarElevated = elevated;
-	}
-
 	function handleRowKeydown(event: KeyboardEvent, index: number) {
 		if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
 		event.preventDefault();
@@ -219,370 +232,270 @@
 	}
 </script>
 
-<section
-	class="library-view"
-	class:compact={density === 'compact'}
-	aria-labelledby="library-title"
-	bind:this={libraryScrollElement}
-	onscroll={handleLibraryScroll}
->
-	<!-- One sticky block: what is listed and how it is ordered, then how it is drawn. The search
-	     box is the title bar's; a second one here only ever repeated it. -->
-	<header class:is-elevated={toolbarElevated} class="view-toolbar sticky-control-surface">
-		<div class="toolbar-row">
-			<div class="toolbar-title">
-				<h1 id="library-title">Your fonts</h1>
-				<p
-					class="catalogue-summary"
-					aria-live="polite"
-					title={catalogue && catalogueMode === 'native'
-						? `Scanned in ${catalogue.scanDurationMs.toLocaleString()} ms`
-						: undefined}
-				>
-					{#if catalogue && narrowed}
-						{filteredFamilies.length.toLocaleString()} of {catalogue.familyCount.toLocaleString()}
-						families
-					{:else if catalogue}
-						{catalogue.familyCount.toLocaleString()} families · {catalogue.faceCount.toLocaleString()}
-						faces
-					{:else if loading}
-						Reading installed fonts…
-					{:else}
-						Catalogue unavailable
-					{/if}
-				</p>
-			</div>
-			<div class="filter-strip">
-				<FilterPopover
-					id="library-filters"
-					groups={filterGroups}
-					onChange={(key, value) => library.setFilter(key as LibraryFilterKey, value)}
-					onClear={() => library.clearFilters()}
-				/>
-				<DiscoverFilterMenu
-					id="library-sort"
-					label="Sort"
-					value={library.sortOrder}
-					defaultValue={DEFAULT_SORT_ORDER}
-					options={SORT_OPTIONS}
-					onChange={(value) => library.setFilter('sort', value)}
-				/>
-				<div
-					class:empty={activeFilters.length === 0}
-					class="active-filter-summary"
-					aria-live="polite"
-				>
-					{#each activeFilters as filter (filter.key)}
-						<button
-							type="button"
-							aria-label={`Remove ${filter.label} filter`}
-							onclick={() => library.clearFilter(filter.key)}
-						>
-							{filter.label}<Icon name="close" size={12} />
-						</button>
+<section class="library-view" class:compact={density === 'compact'} aria-labelledby="library-title">
+	<!-- The title, the actions and every control that shapes the list sit in one panel on the
+	     right. The search box is the title bar's; a second one here only ever repeated it. -->
+	<CataloguePanel
+		id="library"
+		title="Your fonts"
+		titleId="library-title"
+		{summary}
+		summaryTitle={catalogue && catalogueMode === 'native'
+			? `Scanned in ${catalogue.scanDurationMs.toLocaleString()} ms`
+			: undefined}
+		{actions}
+		{filterGroups}
+		onFilterChange={(key, value) => library.setFilter(key as LibraryFilterKey, value)}
+		onClearFilters={() => library.clearFilters()}
+		sortValue={library.sortOrder}
+		sortDefault={DEFAULT_SORT_ORDER}
+		sortOptions={SORT_OPTIONS}
+		onSortChange={(value) => library.setFilter('sort', value)}
+		specimenMode={library.specimenMode}
+		onSpecimenMode={(mode) => (library.specimenMode = mode)}
+		{previewText}
+		onPreviewText={onSetPreviewText}
+		size={library.specimenSize}
+		sizeMin={48}
+		sizeMax={148}
+		onSize={(value) => (library.specimenSize = value)}
+		weight={library.specimenWeight}
+		onWeight={(value) => {
+			library.specimenWeight = value;
+			showWeightNotes();
+		}}
+		dirty={library.isDirty}
+		onReset={() => library.reset()}
+		collapsed={controlsCollapsed}
+		onToggleCollapsed={onToggleControls}
+	/>
+
+	<div class="library-scroll" bind:this={libraryScrollElement}>
+		<div class="specimen-feed" style={`--specimen-size: ${library.specimenSize}px`}>
+			{#if loading && !catalogue}
+				<div class="specimen-list" aria-label="Loading font families">
+					{#each SKELETON_ROWS as row (row)}
+						<div class="specimen-entry loading-entry" aria-hidden="true">
+							<div class="loading-meta">
+								<span></span><span></span><span></span>
+							</div>
+							<div class="specimen-skeleton">
+								<span></span><span></span><span></span>
+							</div>
+						</div>
 					{/each}
 				</div>
-			</div>
-			<div class="header-actions">
-				<!-- Importing is the quieter of the two: previewing a file changes nothing, and
-				     installing one should not be the louder invitation of the pair. -->
-				<button
-					type="button"
-					class="secondary-action"
-					aria-label="Import fonts"
-					title="Import fonts"
-					onclick={onImport}
-				>
-					<Icon name="plus" size={15} />
-					<span>Import</span>
-				</button>
-				<button
-					type="button"
-					class="primary-action"
-					aria-label="Preview a font"
-					title="Preview a font without installing it"
-					onclick={onPreviewFile}
-				>
-					<Icon name="upload" size={15} />
-					<span>Preview a font</span>
-				</button>
-			</div>
-		</div>
-
-		<div class="toolbar-row specimen-row">
-			<div class="specimen-modes" role="group" aria-label="Specimen text">
-				<button
-					type="button"
-					class:active={library.specimenMode === 'names'}
-					aria-pressed={library.specimenMode === 'names'}
-					onclick={() => (library.specimenMode = 'names')}>Names</button
-				>
-				<button
-					type="button"
-					class:active={library.specimenMode === 'custom'}
-					aria-pressed={library.specimenMode === 'custom'}
-					onclick={() => void useOwnText()}>Your text</button
-				>
-			</div>
-			{#if library.specimenMode === 'custom'}
-				<label class="preview-text-control">
-					<span class="sr-only">Preview text</span>
-					<input
-						bind:this={previewTextInput}
-						type="text"
-						value={previewText}
-						placeholder="Type something to preview"
-						oninput={(event) => onSetPreviewText(event.currentTarget.value)}
-					/>
-				</label>
-			{/if}
-			<RangeSlider
-				label="Size"
-				value={library.specimenSize}
-				min={48}
-				max={148}
-				step={4}
-				display={`${library.specimenSize}px`}
-				onChange={(value) => (library.specimenSize = value)}
-			/>
-			<RangeSlider
-				label="Weight"
-				value={library.specimenWeight}
-				min={100}
-				max={900}
-				step={100}
-				display={weightName(library.specimenWeight)}
-				valueText={`${weightName(library.specimenWeight)} ${library.specimenWeight}`}
-				valueWidth="68px"
-				onChange={(value) => {
-					library.specimenWeight = value;
-					showWeightNotes();
-				}}
-			/>
-			<!-- Only there when there is something to put back. -->
-			{#if library.isDirty}
-				<button type="button" class="reset-action" onclick={() => library.reset()}
-					>Reset all</button
-				>
-			{/if}
-		</div>
-	</header>
-
-	<div class="specimen-feed" style={`--specimen-size: ${library.specimenSize}px`}>
-		{#if loading && !catalogue}
-			<div class="specimen-list" aria-label="Loading font families">
-				{#each SKELETON_ROWS as row (row)}
-					<div class="specimen-entry loading-entry" aria-hidden="true">
-						<div class="loading-meta">
-							<span></span><span></span><span></span>
-						</div>
-						<div class="specimen-skeleton">
-							<span></span><span></span><span></span>
-						</div>
-					</div>
-				{/each}
-			</div>
-		{:else if errorMessage}
-			<div class="catalogue-state" role="alert">
-				<div class="state-icon error"><Icon name="alert" size={20} /></div>
-				<h2>Catalogue scan did not finish</h2>
-				<p>{errorMessage}</p>
-				<button type="button" onclick={() => void onRefreshCatalogue()}>Scan again</button>
-			</div>
-		{:else if !catalogue?.familyCount}
-			<div class="catalogue-state">
-				<div class="state-icon"><Icon name="font" size={20} /></div>
-				<h2 class="type-display">No installed fonts found</h2>
-				<p>Scan again, or open a font file to preview it without installing anything.</p>
-				<button type="button" onclick={onPreviewFile}>Preview a font file</button>
-			</div>
-		{:else if !renderedFamilies.length}
-			<div class="catalogue-state">
-				<div class="state-icon"><Icon name="search" size={20} /></div>
-				<h2>No families match</h2>
-				<p>Try a shorter search, or remove one of the active filters.</p>
-				<button
-					type="button"
-					onclick={() => {
-						library.setSearch('');
-						library.clearFilters();
-					}}>Clear search and filters</button
-				>
-			</div>
-		{:else}
-			<div class="specimen-list" aria-label="Font families">
-				{#each renderedFamilies as family, index (family.id)}
-					{@const saved = pinnedFamilyIds.includes(family.id)}
-					<article
-						use:contextMenu={() => familyMenu(family)}
-						class:selected={selectedFamilyId === family.id}
-						class="specimen-entry"
-					>
-						<button
-							type="button"
-							class="specimen-toggle"
-							aria-expanded={selectedFamilyId === family.id}
-							aria-controls={`family-details-${family.id}`}
-							onclick={() => onToggleFamily(family.id)}
-							onkeydown={(event) => handleRowKeydown(event, index)}
-						>
-							<span class="family-line">
-								<strong>{family.name}</strong>
-								<span
-									class="meta-origin"
-									class:is-added={!isSystemOnly(family.origins)}
-									title={familyOrigin(family.origins).description}
-									>{familyOrigin(family.origins).label}</span
-								>
-								<span class="meta-format">{family.formats.join(' · ')}</span>
-								<span class="meta-count">
-									{family.faceCount}
-									{family.faceCount === 1 ? 'style' : 'styles'}
-								</span>
-								<span class="meta-spacing"
-									>{family.monospaced ? 'Monospaced' : 'Proportional'}</span
-								>
-								{#if family.variable}
-									<span
-										class="meta-variable"
-										title="One file covers a range of weights or widths."
-										>Variable</span
-									>
-								{/if}
-								{#if family.hasConflict}
-									<span class="conflict-label"
-										><Icon name="alert" size={12} /> Conflict</span
-									>
-								{/if}
-								<!-- The whole row opens the family and says so through aria-expanded;
-								     the chevron is the only visible cue it needs. -->
-								<span class="open-label" aria-hidden="true">
-									<Icon name="chevron" size={14} />
-								</span>
-							</span>
-							<span class="specimen-canvas" style={familyPreviewStyle(family)}>
-								<span class="specimen-text">{specimenText(family)}</span>
-								{#if substituteWeightNote(family)}
-									<small class:visible={weightNotesVisible}
-										>{substituteWeightNote(family)}</small
-									>
-								{/if}
-							</span>
-						</button>
-
-						<!-- Outside the disclosure button on purpose: saving a family and
-								     opening it are different intents, and a button inside a button
-								     is invalid markup. -->
-						<button
-							type="button"
-							class:saved
-							class="row-save"
-							aria-pressed={saved}
-							aria-label={saved
-								? `Remove ${family.name} from saved previews`
-								: `Save ${family.name} to previews`}
-							title={saved ? 'Saved to previews' : 'Save to previews'}
-							onclick={() => onTogglePinned(family.id)}
-						>
-							<Icon name={saved ? 'check' : 'plus'} size={15} />
-						</button>
-
-						{#if selectedFamilyId === family.id}
-							<section
-								id={`family-details-${family.id}`}
-								class="family-details"
-								in:slide={{
-									duration: prefersReducedMotion ? 0 : 240,
-									easing: quintOut
-								}}
-								out:slide={{
-									duration: prefersReducedMotion ? 0 : 170,
-									easing: quintOut
-								}}
-							>
-								<div class="detail-bar">
-									<p class="detail-facts">
-										{#if weightRange(family)}
-											<span>{weightRange(family)}</span>
-										{/if}
-										<span
-											>{family.fileCount}
-											{family.fileCount === 1 ? 'file' : 'files'}</span
-										>
-										<span>{familyOrigin(family.origins).description}</span>
-									</p>
-									<div class="detail-actions">
-										{#if family.hasConflict}
-											<button
-												type="button"
-												class="detail-action ghost"
-												onclick={() => onReviewConflict(family.id)}
-											>
-												<Icon name="alert" size={15} /> Review conflict
-											</button>
-										{/if}
-										<button
-											type="button"
-											class="detail-action"
-											onclick={() => onOpenFamilyPreview(family.id)}
-										>
-											Open preview
-											<Icon name="chevron" size={14} />
-										</button>
-									</div>
-								</div>
-
-								<!-- Every face draws the same string so the cuts stack and compare;
-										     setting each one in its own style name compared different words. -->
-								<ul class="face-list">
-									{#each family.faces.slice(0, MAX_DETAIL_FACES) as face (face.id)}
-										<li use:contextMenu={() => faceMenu(family, face)}>
-											<span class="face-meta">
-												<span class="face-name">
-													<strong>{face.styleName}</strong>
-													<span class="face-weight">{face.weight}</span>
-												</span>
-												<small title={face.fileName}
-													>{faceDetail(family, face)}</small
-												>
-											</span>
-											<span
-												class="face-specimen"
-												style={faceSpecimenStyle(
-													family,
-													face.weight,
-													face.style
-												)}>{specimenText(family)}</span
-											>
-										</li>
-									{/each}
-								</ul>
-								{#if family.faces.length > MAX_DETAIL_FACES}
-									<button
-										type="button"
-										class="more-faces"
-										onclick={() => onOpenFamilyPreview(family.id)}
-									>
-										Show all {family.faceCount} styles in preview
-									</button>
-								{/if}
-							</section>
-						{/if}
-					</article>
-				{/each}
-			</div>
-
-			{#if renderedFamilies.length < filteredFamilies.length}
-				<div class="load-more-row">
-					<button type="button" onclick={() => library.showMore(filteredFamilies.length)}>
-						{Math.min(PAGE_SIZE, filteredFamilies.length - renderedFamilies.length)} more
-					</button>
-					<span
-						>{renderedFamilies.length.toLocaleString()} of {filteredFamilies.length.toLocaleString()}</span
+			{:else if errorMessage}
+				<div class="catalogue-state" role="alert">
+					<div class="state-icon error"><Icon name="alert" size={20} /></div>
+					<h2>Catalogue scan did not finish</h2>
+					<p>{errorMessage}</p>
+					<button type="button" onclick={() => void onRefreshCatalogue()}
+						>Scan again</button
 					>
 				</div>
+			{:else if !catalogue?.familyCount}
+				<div class="catalogue-state">
+					<div class="state-icon"><Icon name="font" size={20} /></div>
+					<h2 class="type-display">No installed fonts found</h2>
+					<p>
+						Scan again, or open a font file to preview it without installing anything.
+					</p>
+					<button type="button" onclick={onPreviewFile}>Preview a font file</button>
+				</div>
+			{:else if !renderedFamilies.length}
+				<div class="catalogue-state">
+					<div class="state-icon"><Icon name="search" size={20} /></div>
+					<h2>No families match</h2>
+					<p>Try a shorter search, or remove one of the active filters.</p>
+					<button
+						type="button"
+						onclick={() => {
+							library.setSearch('');
+							library.clearFilters();
+						}}>Clear search and filters</button
+					>
+				</div>
+			{:else}
+				<div class="specimen-list" aria-label="Font families">
+					{#each renderedFamilies as family, index (family.id)}
+						{@const saved = pinnedFamilyIds.includes(family.id)}
+						<article
+							use:contextMenu={() => familyMenu(family)}
+							class:selected={selectedFamilyId === family.id}
+							class="specimen-entry"
+						>
+							<button
+								type="button"
+								class="specimen-toggle"
+								aria-expanded={selectedFamilyId === family.id}
+								aria-controls={`family-details-${family.id}`}
+								onclick={() => onToggleFamily(family.id)}
+								onkeydown={(event) => handleRowKeydown(event, index)}
+							>
+								<span class="family-line">
+									<strong>{family.name}</strong>
+									<span
+										class="meta-origin"
+										class:is-added={!isSystemOnly(family.origins)}
+										title={familyOrigin(family.origins).description}
+										>{familyOrigin(family.origins).label}</span
+									>
+									<span class="meta-format">{family.formats.join(' · ')}</span>
+									<span class="meta-count">
+										{family.faceCount}
+										{family.faceCount === 1 ? 'style' : 'styles'}
+									</span>
+									<span class="meta-spacing"
+										>{family.monospaced ? 'Monospaced' : 'Proportional'}</span
+									>
+									{#if family.variable}
+										<span
+											class="meta-variable"
+											title="One file covers a range of weights or widths."
+											>Variable</span
+										>
+									{/if}
+									{#if family.hasConflict}
+										<span class="conflict-label"
+											><Icon name="alert" size={12} /> Conflict</span
+										>
+									{/if}
+									<!-- The whole row opens the family and says so through aria-expanded;
+									     the chevron is the only visible cue it needs. -->
+									<span class="open-label" aria-hidden="true">
+										<Icon name="chevron" size={14} />
+									</span>
+								</span>
+								<span class="specimen-canvas" style={familyPreviewStyle(family)}>
+									<span class="specimen-text">{specimenText(family)}</span>
+									{#if substituteWeightNote(family)}
+										<small class:visible={weightNotesVisible}
+											>{substituteWeightNote(family)}</small
+										>
+									{/if}
+								</span>
+							</button>
+
+							<!-- Outside the disclosure button on purpose: saving a family and
+									     opening it are different intents, and a button inside a button
+									     is invalid markup. -->
+							<button
+								type="button"
+								class:saved
+								class="row-save"
+								aria-pressed={saved}
+								aria-label={saved
+									? `Remove ${family.name} from saved previews`
+									: `Save ${family.name} to previews`}
+								title={saved ? 'Saved to previews' : 'Save to previews'}
+								onclick={() => onTogglePinned(family.id)}
+							>
+								<Icon name={saved ? 'check' : 'plus'} size={15} />
+							</button>
+
+							{#if selectedFamilyId === family.id}
+								<section
+									id={`family-details-${family.id}`}
+									class="family-details"
+									in:slide={{
+										duration: prefersReducedMotion ? 0 : 240,
+										easing: quintOut
+									}}
+									out:slide={{
+										duration: prefersReducedMotion ? 0 : 170,
+										easing: quintOut
+									}}
+								>
+									<div class="detail-bar">
+										<p class="detail-facts">
+											{#if weightRange(family)}
+												<span>{weightRange(family)}</span>
+											{/if}
+											<span
+												>{family.fileCount}
+												{family.fileCount === 1 ? 'file' : 'files'}</span
+											>
+											<span>{familyOrigin(family.origins).description}</span>
+										</p>
+										<div class="detail-actions">
+											{#if family.hasConflict}
+												<button
+													type="button"
+													class="detail-action ghost"
+													onclick={() => onReviewConflict(family.id)}
+												>
+													<Icon name="alert" size={15} /> Review conflict
+												</button>
+											{/if}
+											<button
+												type="button"
+												class="detail-action"
+												onclick={() => onOpenFamilyPreview(family.id)}
+											>
+												Open preview
+												<Icon name="chevron" size={14} />
+											</button>
+										</div>
+									</div>
+
+									<!-- Every face draws the same string so the cuts stack and compare;
+											     setting each one in its own style name compared different words. -->
+									<ul class="face-list">
+										{#each family.faces.slice(0, MAX_DETAIL_FACES) as face (face.id)}
+											<li use:contextMenu={() => faceMenu(family, face)}>
+												<span class="face-meta">
+													<span class="face-name">
+														<strong>{face.styleName}</strong>
+														<span class="face-weight"
+															>{face.weight}</span
+														>
+													</span>
+													<small title={face.fileName}
+														>{faceDetail(family, face)}</small
+													>
+												</span>
+												<span
+													class="face-specimen"
+													style={faceSpecimenStyle(
+														family,
+														face.weight,
+														face.style
+													)}>{specimenText(family)}</span
+												>
+											</li>
+										{/each}
+									</ul>
+									{#if family.faces.length > MAX_DETAIL_FACES}
+										<button
+											type="button"
+											class="more-faces"
+											onclick={() => onOpenFamilyPreview(family.id)}
+										>
+											Show all {family.faceCount} styles in preview
+										</button>
+									{/if}
+								</section>
+							{/if}
+						</article>
+					{/each}
+				</div>
+
+				{#if renderedFamilies.length < filteredFamilies.length}
+					<div class="load-more-row">
+						<button
+							type="button"
+							onclick={() => library.showMore(filteredFamilies.length)}
+						>
+							{Math.min(PAGE_SIZE, filteredFamilies.length - renderedFamilies.length)} more
+						</button>
+						<span
+							>{renderedFamilies.length.toLocaleString()} of {filteredFamilies.length.toLocaleString()}</span
+						>
+					</div>
+				{/if}
 			{/if}
-		{/if}
+		</div>
 	</div>
 </section>
 
@@ -593,13 +506,19 @@
 		min-width: 0;
 		height: 100%;
 		min-height: 0;
-		flex-direction: column;
-		overflow-x: hidden;
-		overflow-y: auto;
+		overflow: hidden;
 		background: var(--color-surface);
 	}
 
-	h1,
+	/* The list scrolls on its own, so the panel beside it holds still at any depth. */
+	.library-scroll {
+		min-width: 0;
+		height: 100%;
+		flex: 1 1 auto;
+		overflow-x: hidden;
+		overflow-y: auto;
+	}
+
 	h2,
 	p {
 		margin-top: 0;

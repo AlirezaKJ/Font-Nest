@@ -145,12 +145,13 @@ A chord is any of `ctrl`, `alt`, `shift` and `meta`, then a key: a letter or sym
 Commands: `palette.open`, `library.focusSearch`, `library.clearSearch`, `view.library`,
 `view.discover`, `view.duplicates`, `view.preview`, `view.settings`, `view.whatsNew`,
 `catalogue.rescan`, `fonts.import`, `fonts.previewFile`, `selection.togglePinned`,
-`sidebar.toggle`, `appearance.toggle`, `theme.next`, `theme.previous`, `layout.next`,
-`layout.previous`, `customize.openFolder`, `mods.reload`.
+`sidebar.toggle`, `controls.toggle`, `appearance.toggle`, `theme.next`, `theme.previous`,
+`layout.next`, `layout.previous`, `customize.openFolder`, `mods.reload`.
 
 The defaults: `/` search, `escape` clear the search, `ctrl+k` command palette, `ctrl+1` to
-`ctrl+3` library, discover and duplicates, `ctrl+,` settings, `ctrl+b` sidebar, `ctrl+o` preview a
-font file, `ctrl+shift+l` next layout, `ctrl+shift+t` next theme, `ctrl+shift+d` light or dark.
+`ctrl+3` library, discover and duplicates, `ctrl+,` settings, `ctrl+b` sidebar, `ctrl+alt+b` the
+controls panel on the right, `ctrl+o` preview a font file, `ctrl+shift+l` next layout,
+`ctrl+shift+t` next theme, `ctrl+shift+d` light or dark.
 
 ## Specimen templates
 
@@ -207,8 +208,8 @@ later version asks for more, it runs with what you approved until you approve th
 Families come as names, styles, weights, formats, origins and opaque ids. A mod never sees file
 paths or font bytes. `ctx.request` takes `palette.open`, `library.focusSearch`,
 `library.clearSearch`, the `view.*` commands, `catalogue.rescan`, `fonts.import`,
-`fonts.previewFile`, `selection.togglePinned` and `sidebar.toggle`. Importing opens the same review
-you'd see yourself; nothing is installed until you confirm it there.
+`fonts.previewFile`, `selection.togglePinned`, `sidebar.toggle` and `controls.toggle`. Importing
+opens the same review you'd see yourself; nothing is installed until you confirm it there.
 
 ```js
 import { panel, text, button } from 'fontnest';

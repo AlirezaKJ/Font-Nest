@@ -63,7 +63,7 @@
 
 <section class="patch-notes-view" aria-labelledby="patch-notes-title">
 	<!-- Where the notes came from used to be a band of its own under the header; it is one clause. -->
-	<header class="view-toolbar static">
+	<header class="view-toolbar">
 		<div class="toolbar-row">
 			<div class="toolbar-title">
 				<h1 id="patch-notes-title">What's new</h1>

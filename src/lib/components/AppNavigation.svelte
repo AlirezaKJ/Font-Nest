@@ -140,7 +140,8 @@
 		{
 			key: 'refresh',
 			icon: 'refresh',
-			label: 'Scan fonts again',
+			// Short enough that the row of three fits the sidebar with any one label open.
+			label: 'Scan again',
 			disabled: loading,
 			badge: false,
 			onSelect: onRefresh
@@ -152,9 +153,17 @@
 			disabled: false,
 			badge: unseenRelease,
 			onSelect: () => onNavigate('whatsNew')
+		},
+		// The title bar's gear stays the way to Settings that no layout can remove; this one is
+		// where people look for it at the foot of a sidebar.
+		{
+			key: 'settings',
+			icon: 'settings',
+			label: 'Settings',
+			disabled: false,
+			badge: false,
+			onSelect: () => onNavigate('settings')
 		}
-		// Settings is not here: the title bar's gear is the one way to it, and the title bar is the
-		// part of the window no layout can remove.
 	]);
 
 	// A single sliding highlight is shared by every sidebar item — primary nav, saved previews,
@@ -180,6 +189,8 @@
 				return 'nav:conflicts';
 			case 'whatsNew':
 				return 'action:whatsNew';
+			case 'settings':
+				return 'action:settings';
 			case 'preview':
 				return activeFamilyId ? `preview:${activeFamilyId}` : null;
 			default:
@@ -193,7 +204,7 @@
 	);
 
 	// Footer geometry constants, mirrored from the CSS below.
-	const FOOTER_GAP = 4;
+	const FOOTER_GAP = 2;
 	const FOOTER_COLLAPSED = 32;
 	const FOOTER_ICON_GAP = 7;
 
@@ -742,7 +753,7 @@
 		position: relative;
 		z-index: 1;
 		margin-top: auto;
-		padding: 8px 2px 2px;
+		padding: 8px 0 2px;
 		border-top: 1px solid var(--color-border);
 	}
 
@@ -751,7 +762,7 @@
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		gap: 4px;
+		gap: 2px;
 	}
 
 	.action-button {

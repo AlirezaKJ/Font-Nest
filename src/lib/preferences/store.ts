@@ -26,6 +26,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
 	focusOutlines: false,
 	previewText: '',
 	sidebarCollapsed: false,
+	controlsCollapsed: false,
 	pinnedFamilyIds: [],
 	session: null
 };
@@ -55,6 +56,9 @@ export function parsePreferences(raw: unknown): Preferences {
 	if (typeof stored.previewText === 'string') preferences.previewText = stored.previewText;
 	if (typeof stored.sidebarCollapsed === 'boolean') {
 		preferences.sidebarCollapsed = stored.sidebarCollapsed;
+	}
+	if (typeof stored.controlsCollapsed === 'boolean') {
+		preferences.controlsCollapsed = stored.controlsCollapsed;
 	}
 	if (Array.isArray(stored.pinnedFamilyIds)) {
 		preferences.pinnedFamilyIds = [
@@ -100,6 +104,7 @@ export function isUntouched(preferences: Preferences): boolean {
 		preferences.focusOutlines === DEFAULT_PREFERENCES.focusOutlines &&
 		preferences.previewText === DEFAULT_PREFERENCES.previewText &&
 		preferences.sidebarCollapsed === DEFAULT_PREFERENCES.sidebarCollapsed &&
+		preferences.controlsCollapsed === DEFAULT_PREFERENCES.controlsCollapsed &&
 		preferences.pinnedFamilyIds.length === 0 &&
 		preferences.session === null
 	);

@@ -1,0 +1,19 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "design-system-font",
+        "value": "cascadia code",
+        "createdAt": "2026-11-26T14:52:52.462Z",
+        "reason": "Existing project pattern: FontPreviewView.svelte already sets parser JSON in ui-monospace, 'Cascadia Code', monospace; mod mono text reuses that stack for data"
+      },
+      {
+        "rule": "overused-font",
+        "value": "geist",
+        "createdAt": "2026-11-28T06:27:14.404Z"
+      }
+    ]
+  }
+}

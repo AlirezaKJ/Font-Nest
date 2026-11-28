@@ -283,31 +283,31 @@ that fails 3 launches in a row is marked quarantined and not retried; the count 
 
 ## Where state lives
 
-| State                                                                                              | Owner       | Where                                                                               |
-| -------------------------------------------------------------------------------------------------- | ----------- | ----------------------------------------------------------------------------------- |
-| Managed installs, journal, quarantine records, font IDs                                            | Rust        | `<app data>/fontnest.sqlite3`                                                       |
-| Writer lock                                                                                        | Rust        | `<app data>/fontnest.lock`                                                          |
-| Set-aside font files                                                                               | Rust        | `<app data>/quarantine/<operation>/`                                                |
-| Preserved licences                                                                                 | Rust        | `<app data>/licenses/google-fonts/`                                                 |
-| Downloaded Google artifacts                                                                        | Rust        | `<app cache>/google-fonts/`                                                         |
-| Settings (theme, density, focus outlines, specimen text, sidebar, pinned families) and the session | Rust file   | `<app data>/preferences.json` (`preferences.rs`)                                    |
-| Window size, position, maximized                                                                   | Rust file   | `<app data>/window-state.json` (`window_state.rs`)                                  |
-| Themes, layouts, keys, specimen templates, mods (the person's files)                               | Person      | `<app data>/customize/` (read by `customize.rs`, never trusted)                     |
-| Active theme and layout, which mods are enabled with which capabilities                            | Rust file   | `<app data>/customization-state.json` (`customize.rs`)                              |
-| Each mod's storage                                                                                 | Rust file   | `<app data>/mod-data/<mod>.json` (`mod_host.rs`), 256 KiB each                      |
-| Resolved theme, layouts, keys, templates, problems                                                 | Rust memory | `Customizer` (`customize.rs`)                                                       |
-| Theme images                                                                                       | Rust memory | `ThemeImageStore` (`customize_assets.rs`)                                           |
-| Mod runtimes and their state                                                                       | Rust thread | `fontnest-mods` thread (`mod_host.rs`), one QuickJS runtime per enabled mod         |
-| Customization snapshot, command palette                                                            | Frontend    | `Customization` (`src/lib/customize/store.svelte.ts`), `+page.svelte`               |
-| Installed-font catalogue                                                                           | Rust memory | `CatalogueState`, rebuilt every scan                                                |
-| Preview bytes                                                                                      | Rust memory | `PreviewStore`                                                                      |
-| Library search, filters, sort, specimen, display limit                                             | Frontend    | `LibrarySettings` (`src/lib/library/settings.svelte.ts`), saved through the session |
-| Discover filters and sort                                                                          | Frontend    | local to `DiscoverView`, not saved                                                  |
-| Discover search (the title bar's box searches whichever catalogue is on screen)                    | Frontend    | `discoverSearch` in `+page.svelte`, passed to `DiscoverView`, not saved             |
-| Current view, selection, toasts, import review, inventory                                          | Frontend    | `src/routes/+page.svelte`                                                           |
-| Context menu                                                                                       | Frontend    | `src/lib/context-menu/store.svelte.ts`                                              |
-| Update state, release notes                                                                        | Frontend    | `svelte/store` writables in `app-updater.ts` and `release-notes/loader.ts`          |
-| Last-seen release version                                                                          | Web view    | `localStorage` `fontnest.releaseNotes.lastSeenVersion.v1` (see Known gaps)          |
+| State                                                                                                              | Owner       | Where                                                                               |
+| ------------------------------------------------------------------------------------------------------------------ | ----------- | ----------------------------------------------------------------------------------- |
+| Managed installs, journal, quarantine records, font IDs                                                            | Rust        | `<app data>/fontnest.sqlite3`                                                       |
+| Writer lock                                                                                                        | Rust        | `<app data>/fontnest.lock`                                                          |
+| Set-aside font files                                                                                               | Rust        | `<app data>/quarantine/<operation>/`                                                |
+| Preserved licences                                                                                                 | Rust        | `<app data>/licenses/google-fonts/`                                                 |
+| Downloaded Google artifacts                                                                                        | Rust        | `<app cache>/google-fonts/`                                                         |
+| Settings (theme, density, focus outlines, specimen text, sidebar, controls panel, pinned families) and the session | Rust file   | `<app data>/preferences.json` (`preferences.rs`)                                    |
+| Window size, position, maximized                                                                                   | Rust file   | `<app data>/window-state.json` (`window_state.rs`)                                  |
+| Themes, layouts, keys, specimen templates, mods (the person's files)                                               | Person      | `<app data>/customize/` (read by `customize.rs`, never trusted)                     |
+| Active theme and layout, which mods are enabled with which capabilities                                            | Rust file   | `<app data>/customization-state.json` (`customize.rs`)                              |
+| Each mod's storage                                                                                                 | Rust file   | `<app data>/mod-data/<mod>.json` (`mod_host.rs`), 256 KiB each                      |
+| Resolved theme, layouts, keys, templates, problems                                                                 | Rust memory | `Customizer` (`customize.rs`)                                                       |
+| Theme images                                                                                                       | Rust memory | `ThemeImageStore` (`customize_assets.rs`)                                           |
+| Mod runtimes and their state                                                                                       | Rust thread | `fontnest-mods` thread (`mod_host.rs`), one QuickJS runtime per enabled mod         |
+| Customization snapshot, command palette                                                                            | Frontend    | `Customization` (`src/lib/customize/store.svelte.ts`), `+page.svelte`               |
+| Installed-font catalogue                                                                                           | Rust memory | `CatalogueState`, rebuilt every scan                                                |
+| Preview bytes                                                                                                      | Rust memory | `PreviewStore`                                                                      |
+| Library search, filters, sort, specimen, display limit                                                             | Frontend    | `LibrarySettings` (`src/lib/library/settings.svelte.ts`), saved through the session |
+| Discover filters and sort                                                                                          | Frontend    | local to `DiscoverView`, not saved                                                  |
+| Discover search (the title bar's box searches whichever catalogue is on screen)                                    | Frontend    | `discoverSearch` in `+page.svelte`, passed to `DiscoverView`, not saved             |
+| Current view, selection, toasts, import review, inventory                                                          | Frontend    | `src/routes/+page.svelte`                                                           |
+| Context menu                                                                                                       | Frontend    | `src/lib/context-menu/store.svelte.ts`                                              |
+| Update state, release notes                                                                                        | Frontend    | `svelte/store` writables in `app-updater.ts` and `release-notes/loader.ts`          |
+| Last-seen release version                                                                                          | Web view    | `localStorage` `fontnest.releaseNotes.lastSeenVersion.v1` (see Known gaps)          |
 
 `<app data>` is Tauri's app data directory for `com.fontnest.desktop`; `<app cache>` is its cache
 directory.
@@ -388,6 +388,14 @@ The design and its reasoning are in `docs/CUSTOMIZATION.md`; the guide people re
 - The window below the title bar is the active layout. `+page.svelte` hands `LayoutNodeView` three
   snippets (the navigation, the view inside `<main id="main-content">`, and a mod panel by name),
   so the shell keeps its state wherever the layout puts the regions.
+- The catalogue views (`LibraryView`, `DiscoverView`) have no header above the list. Their title,
+  counts, actions, filters, sort and specimen controls are `CataloguePanel.svelte`, drawn on the
+  right inside `ViewPanel.svelte`: first in the document, so it comes before the rows in reading
+  and tab order. The list scrolls in its own element beside it (the one the session's
+  `scrollTop` and Discover's preview observers use). The panel folds to an icon rail; whether it
+  is folded is `controlsCollapsed` in `preferences.json`, shared by both views, toggled by its
+  edge handle, the `controls.toggle` command (`ctrl+alt+b`) and the background context menu.
+  Below 1000 px wide it is always the rail and opens over the list instead (not saved).
 - `+page.svelte` still owns: the scan and catalogue mode, selection, pinned previews, theme and
   density, toasts, import review, managed inventory (loaded when Settings opens), context-menu
   builders, the command table every key binding runs through, the command palette, what mods ask
@@ -451,7 +459,8 @@ and metrics, outlines and window controls are disabled. `pnpm desktop` runs the 
 - `routes/+page.svelte`: the shell and persistence. `routes/fonts.css`, `layout.css`: interface
   typefaces and global styles.
 - `lib/components/`: views (`LibraryView`, `DiscoverView`, `FontPreviewView`, `ConflictsView`,
-  `SettingsView`, `PatchNotesView`), navigation, title bar, modals, controls.
+  `SettingsView`, `PatchNotesView`), navigation, title bar, the catalogue controls panel
+  (`CataloguePanel` inside the generic `ViewPanel`), modals, controls.
 - `lib/tauri/commands.ts`: one typed wrapper per command.
 - `lib/bindings/`: generated from Rust.
 - `lib/library/`: library settings, filtering and sorting, specimen helpers.
@@ -498,6 +507,9 @@ and metrics, outlines and window controls are disabled. `pnpm desktop` runs the 
 
 Places where the code does not yet meet the rules above. Delete a line when you close it.
 
+- The theme tokens `stickyGlass`, `stickyGlassElevated` and `stickyEdge`, and the `sticky` shadow,
+  are still accepted but style nothing: they painted the catalogue toolbar, which became the
+  controls panel (painted with `panel`). A theme that sets them loads as before.
 - The last-seen release version is still in `localStorage` on desktop, so clearing web view data
   makes the What's New prompt behave like a first run.
 - Six commands skip `ensure_trusted_window`: `scan_installed_fonts`, `list_google_fonts`,
