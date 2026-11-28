@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::font_identity::IdentityKey;
 
@@ -879,8 +879,18 @@ impl ManagedInstallationRepository {
     /// journal mode is a property of the file rather than of a statement. `synchronous = FULL`
     /// costs an fsync per commit and buys the thing the journal exists for: an intent record that
     /// is really on the disk before the filesystem and the registry are touched.
+    ///
+    /// Every transaction on the ledger writes, so every one takes the write lock at `BEGIN`
+    /// (`IMMEDIATE`). `SQLite`'s default asks for it at the first write instead, and a
+    /// transaction that has already read is refused outright when another connection holds the
+    /// lock: the busy timeout waits for a lock, but never for a read to become a write, because
+    /// the other writer may have changed what was read. Asking at `BEGIN` puts the wait where
+    /// the timeout covers it. A scan's identity lookup reads before it writes, and used to fail
+    /// whenever an install's commit or a second scan had the ledger when it reached its first
+    /// write.
     fn open(&self) -> Result<Connection, rusqlite::Error> {
-        let connection = Connection::open(&self.path)?;
+        let mut connection = Connection::open(&self.path)?;
+        connection.set_transaction_behavior(TransactionBehavior::Immediate);
         connection.busy_timeout(BUSY_TIMEOUT)?;
         connection.execute_batch(
             "
@@ -954,8 +964,9 @@ mod tests {
         SCHEMA_VERSION, schema_version,
     };
     use crate::font_identity::{FileIdentity, face_identity_key, family_identity_key};
-    use rusqlite::Connection;
+    use rusqlite::{Connection, TransactionBehavior};
     use std::path::Path;
+    use std::time::Duration;
 
     const OPERATION: &str = "google-fonts:gf:inter:1723996800000000000:4242";
 
@@ -1038,6 +1049,41 @@ mod tests {
             .resolve_font_identities(std::slice::from_ref(&key))
             .expect("the identities resolve");
 
+        assert_eq!(
+            resolved.get(key.key()).map(String::as_str),
+            Some(key.derived_id())
+        );
+    }
+
+    /// A scan reads which IDs the ledger already holds and then writes what it saw. Another writer
+    /// can have the ledger at that moment (an install committing, or a second scan), and the scan
+    /// has to wait its turn. One that gives up records nothing and leaves an error in the log.
+    #[test]
+    fn a_scan_waits_for_another_writer_instead_of_failing() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let repository = ready_repository(temp.path());
+        let key = family_identity_key("Source Serif 4");
+
+        let mut other = Connection::open(&repository.path).expect("a second connection");
+        let held = other
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .expect("the other writer takes the ledger");
+        let scan = std::thread::spawn({
+            let directory = temp.path().to_path_buf();
+            let key = key.clone();
+            move || {
+                ManagedInstallationRepository::in_app_data_dir(&directory)
+                    .resolve_font_identities(std::slice::from_ref(&key))
+            }
+        });
+        // Long enough for the scan to reach the lock, and well inside the time it waits for one.
+        std::thread::sleep(Duration::from_millis(250));
+        held.commit().expect("the other writer finishes");
+
+        let resolved = scan
+            .join()
+            .expect("the scan thread finishes")
+            .expect("the scan waits for the other writer, then records what it saw");
         assert_eq!(
             resolved.get(key.key()).map(String::as_str),
             Some(key.derived_id())

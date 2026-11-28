@@ -161,7 +161,10 @@ that to anything. The machine font directory that imports refuse to copy from is
 ### The ledger
 
 - `<app data>/fontnest.sqlite3`, owned by `managed_installations.rs`. WAL, `synchronous = FULL`,
-  foreign keys on.
+  foreign keys on, a 5-second busy timeout. Every connection makes its transactions `IMMEDIATE`
+  (the write lock is taken at `BEGIN`): `SQLite` never waits to turn a read into a write, so a
+  transaction that reads first, like a scan's identity lookup, would fail at once whenever
+  another writer had the ledger.
 - Tables: `managed_installations` (what FontNest owns), `managed_operations` and
   `managed_operation_steps` (the journal), `quarantined_fonts`, `font_identities`.
 - Migrations are the numbered `MIGRATIONS` list stamped into `PRAGMA user_version`, forward only,
