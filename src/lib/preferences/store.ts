@@ -124,7 +124,15 @@ export async function load(): Promise<PreferencesLoad> {
 		};
 	}
 
-	const loaded = await loadNativePreferences();
+	let loaded: LoadedPreferences;
+	try {
+		loaded = await loadNativePreferences();
+	} catch {
+		// Refused, which only happens to a window that is not FontNest's own. Starting from the
+		// defaults and saying the settings could not be read is the honest answer, and calling it a
+		// recovery keeps the web view's old copy from being adopted over settings nobody has seen.
+		return { preferences: { ...DEFAULT_PREFERENCES }, recovery: 'unreadable', migrated: false };
+	}
 
 	// A store with nothing in it and a web view that still has the old record: this is the first
 	// launch after the move, so adopt it and write it where it belongs now.

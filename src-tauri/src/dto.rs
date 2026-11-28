@@ -820,7 +820,7 @@ impl CommandError {
     pub const fn untrusted_origin() -> Self {
         Self {
             code: "untrusted_origin",
-            message: "Font installation is not allowed from this window.",
+            message: "FontNest only takes this request from its own window.",
         }
     }
 }

@@ -146,6 +146,19 @@ describe('the desktop store', () => {
 		expect(saveNative).not.toHaveBeenCalled();
 	});
 
+	// Every command checks the window it came from, so a read can be refused. Startup must not
+	// fail over it, and the old copy must not be adopted over settings nobody has seen.
+	it('starts from the defaults and says so when the read is refused', async () => {
+		localStorage.setItem(LEGACY_STORAGE_KEY, JSON.stringify(settings()));
+		loadNative.mockRejectedValue({ code: 'untrusted_origin', message: 'refused' });
+
+		const loaded = await load();
+
+		expect(loaded.preferences).toEqual(DEFAULT_PREFERENCES);
+		expect(loaded.recovery).toBe('unreadable');
+		expect(saveNative).not.toHaveBeenCalled();
+	});
+
 	it('writes through to the desktop side', async () => {
 		await save(settings());
 

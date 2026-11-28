@@ -43,9 +43,13 @@ Two halves with one boundary between them:
 ### Adding a command
 
 1. Implement it in `commands.rs`. Start with `ensure_trusted_window(&window)?`, then validate
-   every argument (`validate_face_id`, `validate_export_id`, `google_fonts::is_safe_id`, and so
-   on). If it mutates managed fonts, call `ManagedStorage::ensure_writable()` next.
-2. Register it in `lib.rs`.
+   every argument (`validate_face_id`, `validate_export_id`, `google_fonts::is_safe_id`,
+   `google_fonts::is_valid_page_request`, `preferences::session_is_within_bounds`, and so on).
+   If it mutates managed fonts, call `ManagedStorage::ensure_writable()` next. A command that
+   cannot otherwise fail still returns `Result` so the window check can refuse it.
+2. Register it in `lib.rs`. The test `every_command_checks_its_window_before_anything_else` in
+   `commands.rs` reads both files: it fails for a command whose first statement is not the window
+   check, and for a registered command it cannot find in `commands.rs`.
 3. Add the typed wrapper in `src/lib/tauri/commands.ts`.
 4. If it introduces a DTO, export it with ts-rs and run `pnpm typegen`.
 
@@ -512,8 +516,6 @@ Places where the code does not yet meet the rules above. Delete a line when you 
   controls panel (painted with `panel`). A theme that sets them loads as before.
 - The last-seen release version is still in `localStorage` on desktop, so clearing web view data
   makes the What's New prompt behave like a first run.
-- Six commands skip `ensure_trusted_window`: `scan_installed_fonts`, `list_google_fonts`,
-  `get_google_font_details`, `load_preferences`, `save_preferences`, `managed_storage_status`.
 - Startup recovery moves files between the font folder and the quarantine (putting back an
   interrupted removal, setting aside an interrupted restore) without re-checking their hash. It
   does check the managed name, containment, and that the ledger does not own the destination.

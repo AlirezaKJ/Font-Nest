@@ -22,8 +22,9 @@ code does not meet them yet.
 3. The web view names fonts by opaque ID, never by path. Paths come in only from a file dialog the
    person used, and Rust re-reads and re-validates them. `font_face_file_path` is the only command
    that hands a path back.
-4. Every new command calls `ensure_trusted_window` and validates its arguments before doing
-   anything else.
+4. Every command calls `ensure_trusted_window` first and validates its arguments before doing
+   anything else. A test in `commands.rs` reads every command and fails if the window check is
+   not its first statement.
 5. Every command that installs, removes, restores, discards or imports fonts calls
    `ManagedStorage::ensure_writable()` first and fails closed in read-only recovery mode.
 6. A managed operation journals its plan (`begin_operation`) before touching disk, registry or

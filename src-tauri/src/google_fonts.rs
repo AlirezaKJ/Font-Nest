@@ -153,7 +153,7 @@ pub fn list_fonts(
     app_data_dir: &Path,
 ) -> Result<GoogleFontPageDto, GoogleFontsError> {
     let manifest = bundled_manifest()?;
-    if !catalogue_request_is_valid(request) {
+    if !is_valid_page_request(request) {
         return Err(GoogleFontsError::InvalidRequest);
     }
     let installed_family_ids = installation_repository(app_data_dir)
@@ -1035,7 +1035,10 @@ fn family_is_variable(family: &GoogleFontFamily) -> bool {
         .any(|artifact| artifact.style.starts_with("Variable"))
 }
 
-fn catalogue_request_is_valid(request: &GoogleFontPageRequestDto) -> bool {
+/// Whether a page request asks for something the catalogue offers: a bounded query and filter
+/// and sort values from the closed lists. Checked by the command before any work, and again by
+/// [`list_fonts`].
+pub(crate) fn is_valid_page_request(request: &GoogleFontPageRequestDto) -> bool {
     request.query.chars().count() <= 120
         && filter_token_is_valid(&request.category)
         && filter_token_is_valid(&request.subset)
@@ -1096,7 +1099,9 @@ fn is_hex_sha(value: &str) -> bool {
     value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn is_safe_id(value: &str) -> bool {
+/// The shape every family and artifact ID in the bundled manifest has. Anything else cannot name
+/// one, so it is refused before the manifest is read.
+pub(crate) fn is_safe_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 160
         && value.bytes().all(|byte| {
@@ -1304,7 +1309,7 @@ mod shipped_manifest_tests {
     use super::{
         BUNDLED_MANIFEST, GoogleFontPageRequest, GoogleFontsManifest, MANIFEST_SCHEMA_VERSION,
         MAX_CATALOGUE_PAGE_SIZE, MAX_INSTALL_ARTIFACTS, MAX_INSTALL_BYTES, PROVIDER_ID,
-        catalogue_page, catalogue_request_is_valid, family_is_variable, manifest_artifact,
+        catalogue_page, family_is_variable, is_valid_page_request, manifest_artifact,
         parse_manifest, selected_artifacts,
     };
     use crate::dto::GoogleFontPageRequest as GoogleFontPageRequestDto;
@@ -1450,7 +1455,7 @@ mod shipped_manifest_tests {
 
         for category in &categories {
             assert!(
-                catalogue_request_is_valid(&requested(category, "all")),
+                is_valid_page_request(&requested(category, "all")),
                 "the {category} category is in the snapshot but cannot be requested"
             );
             assert!(
@@ -1461,7 +1466,7 @@ mod shipped_manifest_tests {
 
         for subset in &subsets {
             assert!(
-                catalogue_request_is_valid(&requested("all", subset)),
+                is_valid_page_request(&requested("all", subset)),
                 "the {subset} subset is in the snapshot but cannot be requested"
             );
             assert!(

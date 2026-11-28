@@ -683,7 +683,7 @@ Design and reasoning in `docs/CUSTOMIZATION.md`: data documents plus panels sand
 
 - [ ] **P0** Maintain a threat model covering IPC, local preview, internal protocol, parsing, watched roots, providers, cache, install, uninstall, activation, updater, diagnostics, and plugins.
 - [ ] **P0** Treat UI inputs, provider manifests, cached bytes, SQLite rows, registry entries, and filesystem metadata as untrusted at destructive boundaries.
-- [ ] **P0** Validate origin, top-level frame, window label, IDs, enum values, lengths, rates, operation state, and authorization for sensitive commands.
+- [ ] **P0** Validate origin, top-level frame, window label, IDs, enum values, lengths, rates, operation state, and authorization for sensitive commands. Partly done 2026-11-28: every command now checks the calling window's origin first, including the six that read the catalogue, the Google Fonts list and details, the settings and the storage status, and a test in `commands.rs` fails if a command does anything before that check. Those six also validate their arguments first (page request, family ID, session size). Window label, top-level frame, rates and operation state are still open.
 - [ ] **P0** Add canonical containment checks resistant to path traversal, case differences, symlinks, junctions/reparse points, hardlinks, and TOCTOU changes.
 - [ ] **P0** Never load unvalidated user/provider font bytes into the WebView or register them with the OS.
 - [ ] **P0** Add malicious-font fixtures, parser fuzzing, property tests, and resource exhaustion guards.

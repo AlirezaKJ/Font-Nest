@@ -35,6 +35,10 @@ const MAX_PREVIEW_TEXT: usize = 2_000;
 /// make the interface render.
 const MAX_PINNED_FAMILIES: usize = 500;
 
+/// Far more than a session needs: it holds a view, a selection, a search, a few filters and some
+/// numbers, a few hundred bytes in all.
+const MAX_SESSION_BYTES: usize = 16 * 1024;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../src/lib/bindings/")]
@@ -85,6 +89,18 @@ impl Preferences {
         self.pinned_family_ids.truncate(MAX_PINNED_FAMILIES);
         self
     }
+}
+
+/// Whether the session the interface sent is small enough to keep.
+///
+/// The typed settings are trimmed on the way to disk, but the session is stored as the object it
+/// arrives as, so its size is checked as a whole: a session this large is not one the interface
+/// wrote, and it is refused rather than cut somewhere arbitrary.
+#[must_use]
+pub fn session_is_within_bounds(preferences: &Preferences) -> bool {
+    preferences.session.as_ref().is_none_or(|session| {
+        serde_json::to_vec(session).is_ok_and(|bytes| bytes.len() <= MAX_SESSION_BYTES)
+    })
 }
 
 /// Why the settings on disk could not be used, when that happens.
@@ -212,8 +228,9 @@ pub fn save(app_data_dir: &Path, preferences: &Preferences) -> Result<(), SaveEr
 #[cfg(test)]
 mod tests {
     use super::{
-        DensityPreference, MAX_PINNED_FAMILIES, MAX_PREVIEW_TEXT, Preferences, PreferencesRecovery,
-        SCHEMA_VERSION, SaveError, ThemePreference, load, preferences_path, save,
+        DensityPreference, MAX_PINNED_FAMILIES, MAX_PREVIEW_TEXT, MAX_SESSION_BYTES, Preferences,
+        PreferencesRecovery, SCHEMA_VERSION, SaveError, ThemePreference, load, preferences_path,
+        save, session_is_within_bounds,
     };
     use serde_json::{Map, Value, json};
     use std::fs;
@@ -457,5 +474,28 @@ mod tests {
         save(directory.path(), &settings()).expect("the settings write");
 
         assert_eq!(load(directory.path()).preferences, settings());
+    }
+
+    #[test]
+    fn an_ordinary_session_or_none_is_within_bounds() {
+        assert!(session_is_within_bounds(&settings()));
+        assert!(session_is_within_bounds(&Preferences::default()));
+    }
+
+    // The session is the one part stored as it arrives, so it is the one part a window could use
+    // to fill the disk through the settings file.
+    #[test]
+    fn a_session_too_large_to_be_the_interfaces_is_refused() {
+        let mut session = a_session();
+        session.insert(
+            "padding".to_owned(),
+            Value::String("x".repeat(MAX_SESSION_BYTES)),
+        );
+        let preferences = Preferences {
+            session: Some(session),
+            ..settings()
+        };
+
+        assert!(!session_is_within_bounds(&preferences));
     }
 }

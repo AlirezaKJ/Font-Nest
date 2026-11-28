@@ -113,7 +113,11 @@ impl CatalogueState {
 }
 
 #[tauri::command]
-pub async fn scan_installed_fonts(app: tauri::AppHandle) -> Result<FontCatalogue, CommandError> {
+pub async fn scan_installed_fonts(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<FontCatalogue, CommandError> {
+    ensure_trusted_window(&window)?;
     // The ledger is what makes a font's ID outlive the scan that found it. A session in read-only
     // recovery must not write to it, and scans without it: the IDs are the same ones the ledger
     // would have stored, they just are not recorded for the next launch.
@@ -483,7 +487,12 @@ pub async fn preview_font_face(
 pub async fn list_google_fonts(
     request: GoogleFontPageRequest,
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
 ) -> Result<GoogleFontPage, CommandError> {
+    ensure_trusted_window(&window)?;
+    if !google_fonts::is_valid_page_request(&request) {
+        return Err(CommandError::invalid_google_font_request());
+    }
     let app_data_dir = app
         .path()
         .app_data_dir()
@@ -499,7 +508,12 @@ pub async fn list_google_fonts(
 pub async fn get_google_font_details(
     family_id: String,
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
 ) -> Result<GoogleFontFamilyDetails, CommandError> {
+    ensure_trusted_window(&window)?;
+    if !google_fonts::is_safe_id(&family_id) {
+        return Err(CommandError::invalid_google_font_request());
+    }
     let app_data_dir = app
         .path()
         .app_data_dir()
@@ -532,19 +546,23 @@ pub async fn prepare_google_font_preview(
 
 /// Reads the settings this application owns.
 ///
-/// Never fails: unreadable settings are recovered from rather than reported as an error, because
-/// an interface that cannot start because of a stored preference is worse than one that starts
-/// with the defaults and says so.
+/// Fails only for a window that is not `FontNest`'s own. Unreadable settings are recovered from
+/// rather than reported as an error, because an interface that cannot start because of a stored
+/// preference is worse than one that starts with the defaults and says so.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // Tauri deserializes command arguments into owned values.
-pub fn load_preferences(app: tauri::AppHandle) -> LoadedPreferences {
+pub fn load_preferences(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<LoadedPreferences, CommandError> {
+    ensure_trusted_window(&window)?;
     let Ok(app_data_dir) = app.path().app_data_dir() else {
-        return LoadedPreferences {
+        return Ok(LoadedPreferences {
             preferences: Preferences::default(),
             recovery: None,
-        };
+        });
     };
-    preferences::load(&app_data_dir)
+    Ok(preferences::load(&app_data_dir))
 }
 
 /// Writes the settings this application owns.
@@ -553,7 +571,14 @@ pub fn load_preferences(app: tauri::AppHandle) -> LoadedPreferences {
 pub fn save_preferences(
     preferences: Preferences,
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
 ) -> Result<(), CommandError> {
+    ensure_trusted_window(&window)?;
+    // The typed fields are bounded on the way to disk; the session is carried as the object it
+    // is, so its size is the one thing to check here.
+    if !preferences::session_is_within_bounds(&preferences) {
+        return Err(CommandError::preferences_unavailable());
+    }
     let app_data_dir = app
         .path()
         .app_data_dir()
@@ -841,8 +866,12 @@ pub async fn import_font_files(
 /// explain a read-only recovery mode instead of offering actions that will be refused.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)] // Tauri deserializes command arguments into owned values.
-pub fn managed_storage_status(app: tauri::AppHandle) -> ManagedStorageStatus {
-    app.state::<ManagedStorage>().status()
+pub fn managed_storage_status(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<ManagedStorageStatus, CommandError> {
+    ensure_trusted_window(&window)?;
+    Ok(app.state::<ManagedStorage>().status())
 }
 
 #[tauri::command]
@@ -1336,6 +1365,67 @@ mod tests {
         invalid = valid;
         invalid.variations[0].value = f32::NAN;
         assert!(validate_glyph_outline_request(&invalid).is_err());
+    }
+
+    /// Invariant 4: every command checks the window it came from before it does anything else.
+    /// Six commands once went without the check, and nothing noticed, because a missing check
+    /// changes nothing anyone can see. This reads the commands as they are written, so a new one
+    /// cannot ship without it, and it reads what `lib.rs` registers, so a command cannot hide
+    /// somewhere this file does not reach.
+    #[test]
+    fn every_command_checks_its_window_before_anything_else() {
+        let source = include_str!("commands.rs").replace("\r\n", "\n");
+        let registered = include_str!("lib.rs").replace("\r\n", "\n");
+
+        let mut checked = Vec::new();
+        for (index, _) in source.match_indices("#[tauri::command]\n") {
+            let declaration = &source[index..];
+            let name = declaration
+                .split_once("fn ")
+                .and_then(|(_, after)| after.split_once('('))
+                .map(|(name, _)| name.trim())
+                .expect("a command is a function");
+            let body = declaration
+                .split_once("{\n")
+                .map(|(_, body)| body)
+                .expect("a command has a body");
+            let first = body
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty() && !line.starts_with("//"))
+                .unwrap_or_default();
+            assert_eq!(
+                first, "ensure_trusted_window(&window)?;",
+                "`{name}` does something before it checks the window it came from"
+            );
+            checked.push(name);
+        }
+
+        let handler = registered
+            .split_once("generate_handler![")
+            .and_then(|(_, rest)| rest.split_once(']'))
+            .map(|(list, _)| list)
+            .expect("lib.rs registers its commands");
+        let names = handler
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .collect::<Vec<_>>();
+        assert!(!names.is_empty(), "no registered commands were found");
+        for entry in &names {
+            let name = entry.strip_prefix("commands::").unwrap_or_else(|| {
+                panic!("`{entry}` is registered from outside commands.rs, where this test cannot see it")
+            });
+            assert!(
+                checked.contains(&name),
+                "`{name}` is registered but was not found as a command in commands.rs"
+            );
+        }
+        assert_eq!(
+            names.len(),
+            checked.len(),
+            "a command is defined but not registered"
+        );
     }
 }
 

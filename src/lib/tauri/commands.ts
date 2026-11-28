@@ -140,9 +140,10 @@ export function installAppUpdate(
 }
 
 /**
- * Reads the settings FontNest owns. Never rejects: unreadable settings come back as the defaults
- * with a reason, because an interface that will not start over a stored preference is worse than
- * one that starts fresh and says so.
+ * Reads the settings FontNest owns. Unreadable settings come back as the defaults with a reason,
+ * because an interface that will not start over a stored preference is worse than one that starts
+ * fresh and says so. It rejects only for a window that is not FontNest's own, and the preferences
+ * store treats that the same way.
  */
 export function loadPreferences(): Promise<LoadedPreferences> {
 	return invoke<LoadedPreferences>('load_preferences');

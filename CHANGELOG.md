@@ -125,6 +125,12 @@ a bundled copy when you are offline.
 - The Sort button no longer looks switched on when it is set to its default order, so a
   highlighted control really does mean something is narrowing or reordering the list.
 
+### Security
+
+- Every request the window makes to FontNest is now checked to come from FontNest's own window
+  before anything happens. Reading your fonts, your settings and the Google Fonts list used to
+  skip that check.
+
 ## [0.1.5] - 2026-09-14
 
 ### Added
