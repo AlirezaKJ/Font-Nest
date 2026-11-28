@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use fontdb::Source;
+use futures_util::FutureExt;
+use futures_util::future::{BoxFuture, Shared};
 use tauri::{Manager, ipc::Channel};
 use tauri_plugin_updater::UpdaterExt;
 
@@ -40,6 +42,63 @@ const MAX_ACTIVE_PARSER_EXPORTS: usize = 8;
 #[derive(Default)]
 pub struct CatalogueState {
     store: Mutex<Option<FontCatalogueStore>>,
+}
+
+/// The one catalogue scan allowed to run at a time.
+pub type CatalogueScans = SingleFlight<Result<FontCatalogue, CommandError>>;
+
+/// A run in progress, which every request that joins it awaits and gets a copy of.
+type SharedRun<T> = Shared<BoxFuture<'static, T>>;
+
+/// Runs one piece of work at a time and hands its result to everyone who asked while it ran.
+///
+/// A scan walks every font folder and parses every face, and a rescan is easy to ask for twice:
+/// the shortcut, the rescan after an install, a mod's request and a reloaded window can all land
+/// while one is still going. Each of those now gets the running scan's result instead of starting
+/// another beside it. A request made after a run finished starts a new one.
+pub struct SingleFlight<T> {
+    running: Arc<Mutex<Option<SharedRun<T>>>>,
+}
+
+impl<T> Default for SingleFlight<T> {
+    fn default() -> Self {
+        Self {
+            running: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static> SingleFlight<T> {
+    /// Joins the run in progress, or starts one from `start` when nothing is running. `start` is
+    /// called only to begin a run, so a request that joins one costs nothing but the wait.
+    fn run<F>(&self, start: impl FnOnce() -> F) -> SharedRun<T>
+    where
+        F: Future<Output = T> + Send + 'static,
+    {
+        let mut running = self
+            .running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(run) = running.as_ref() {
+            return run.clone();
+        }
+
+        let work = start();
+        let slot = Arc::clone(&self.running);
+        let run = async move {
+            let output = work.await;
+            // Emptied before the result is handed out, so a request from here on starts a run of
+            // its own rather than joining one that has already ended.
+            *slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            output
+        }
+        .boxed()
+        .shared();
+        *running = Some(run.clone());
+        run
+    }
 }
 
 impl CatalogueState {
@@ -118,6 +177,15 @@ pub async fn scan_installed_fonts(
     window: tauri::WebviewWindow,
 ) -> Result<FontCatalogue, CommandError> {
     ensure_trusted_window(&window)?;
+    // A request that lands while a scan is running gets that scan's result; see `SingleFlight`.
+    let scan = app
+        .state::<CatalogueScans>()
+        .run(|| scan_and_publish(app.clone()));
+    scan.await
+}
+
+/// Scans the installed fonts and makes the result the catalogue every other command reads.
+async fn scan_and_publish(app: tauri::AppHandle) -> Result<FontCatalogue, CommandError> {
     // The ledger is what makes a font's ID outlive the scan that found it. A session in read-only
     // recovery must not write to it, and scans without it: the IDs are the same ones the ledger
     // would have stored, they just are not recorded for the next launch.
@@ -1174,10 +1242,45 @@ mod tests {
     use crate::dto::{FontGlyphOutlineRequest, FontGlyphVariationValue};
 
     use super::{
-        MAX_ACTIVE_PARSER_EXPORTS, ParserExports, is_trusted_app_origin, is_trusted_origin_header,
-        split_on_char_boundaries, update_version_matches, validate_export_id, validate_face_id,
-        validate_glyph_outline_request,
+        MAX_ACTIVE_PARSER_EXPORTS, ParserExports, SingleFlight, is_trusted_app_origin,
+        is_trusted_origin_header, split_on_char_boundaries, update_version_matches,
+        validate_export_id, validate_face_id, validate_glyph_outline_request,
     };
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// Starts a numbered run and counts it, so a test can tell a shared run from a second one.
+    fn numbered_run(started: &AtomicU32) -> impl Future<Output = u32> + Send + 'static {
+        let number = started.fetch_add(1, Ordering::Relaxed) + 1;
+        async move { number }
+    }
+
+    /// A rescan asked for while a scan is still running waits for that scan and gets its result,
+    /// instead of walking every font folder a second time beside it.
+    #[test]
+    fn a_scan_asked_for_while_one_runs_shares_its_result() {
+        let scans = SingleFlight::default();
+        let started = AtomicU32::new(0);
+
+        let first = scans.run(|| numbered_run(&started));
+        let second = scans.run(|| numbered_run(&started));
+        let results = tauri::async_runtime::block_on(futures_util::future::join(first, second));
+
+        assert_eq!(results, (1, 1));
+        assert_eq!(started.load(Ordering::Relaxed), 1, "only one scan ran");
+    }
+
+    /// Sharing is only for a scan that is still running. Once one has finished, the next request
+    /// scans again, because the fonts may have changed since.
+    #[test]
+    fn a_scan_asked_for_after_one_finished_runs_again() {
+        let scans = SingleFlight::default();
+        let started = AtomicU32::new(0);
+
+        let first = tauri::async_runtime::block_on(scans.run(|| numbered_run(&started)));
+        let second = tauri::async_runtime::block_on(scans.run(|| numbered_run(&started)));
+
+        assert_eq!((first, second), (1, 2));
+    }
 
     #[test]
     fn updater_installation_requires_the_version_that_was_presented() {

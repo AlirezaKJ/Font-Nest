@@ -162,6 +162,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .manage(commands::CatalogueState::default())
+        .manage(commands::CatalogueScans::default())
         .manage(commands::ParserExports::default())
         .manage(local_fonts::PreviewStore::default())
         .manage(window_state::Tracker::default())

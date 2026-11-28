@@ -171,7 +171,7 @@ Related: [[FontNest]] · [[Font Explorer Doc]] · [Product contract](PRODUCT.md)
 - [ ] **P1** Debounce watcher storms and reconcile rename pairs as one change.
 - [ ] **P1** Detect OS registration and font-cache changes in addition to directory changes.
 - [ ] **P1** Add scan generation IDs, cancel, pause/resume, retry, partial-success warnings, and manual full rebuild.
-- [ ] **P1** Prevent concurrent full scans and conflicting reconciliation with single-flight coordination.
+- [x] **P1** Prevent concurrent full scans and conflicting reconciliation with single-flight coordination. Done 2026-11-29: `CatalogueScans` in `commands.rs` lets one scan run at a time, and a request that arrives during it gets its result rather than starting a second scan. We chose sharing over queueing one more scan, so a rescan asked for mid-scan, even right after an install, can return the catalogue from before it. Reconciliation will run inside the scan once the catalogue is stored, so it is covered by the same rule.
 - [ ] **P2** Add scan history and a calm “new, changed, removed since last scan” summary.
 - [ ] **P2** Add a “why is this font here?” provenance trail.
 - [ ] **P2** Let users temporarily disconnect slow/network roots without losing their catalogue metadata.
@@ -399,7 +399,7 @@ Related: [[FontNest]] · [[Font Explorer Doc]] · [Product contract](PRODUCT.md)
 - [x] **P0** Recover interrupted install/uninstall/update/repair operations on startup. Done 2026-08-18 for install. `managed_recovery::recover_interrupted_operations` runs once the writer lock is held and the ledger is trusted, undoes every open operation, and is idempotent, so a partly recovered run is simply finished at the next launch.
 - [ ] **P0** Surface rollback failures and create a repair task rather than discarding them.
 - [ ] **P0** Add per-artifact locks and idempotency keys so concurrent operations cannot race.
-- [ ] **P0** Use unique same-directory staging, durable rename where supported, stale-stage cleanup, and exact permitted-root containment.
+- [ ] **P0** Use unique same-directory staging, durable rename where supported, stale-stage cleanup, and exact permitted-root containment. Partly done 2026-11-29: an install now stages its bytes beside the font as `.<file name>.<digest of the operation ID>.tmp`, unique per operation, and startup recovery deletes that copy after a crash mid-write, working its name out from the journal once the installed path has passed `is_managed_installation_path`. A durable rename (`MoveFileExW` with write-through) is still open, and so is cleaning up copies an earlier build named after its process ID.
 - [ ] **P0** Record immutable source/artifact ID, original and installed hash, destination root, registry mapping, licence receipt, app/schema version, and operation ID.
 - [ ] **P1** Reconcile ledger rows against filesystem and OS state at startup and after watcher events.
 - [ ] **P1** Report copy, parse, registration, broadcast/cache-refresh, ledger commit, and rollback outcomes separately.

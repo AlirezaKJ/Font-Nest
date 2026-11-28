@@ -385,9 +385,11 @@ async fn journalled_install(
     .map_err(|_| GoogleFontsError::Database)?
     .map_err(|_| GoogleFontsError::Database)?;
 
-    let outcome = tauri::async_runtime::spawn_blocking(move || install_batch(downloads, plans))
-        .await
-        .map_err(|_| GoogleFontsError::Platform)?;
+    let batch_id = operation_id.clone();
+    let outcome =
+        tauri::async_runtime::spawn_blocking(move || install_batch(downloads, plans, &batch_id))
+            .await
+            .map_err(|_| GoogleFontsError::Platform)?;
     if let Some(error) = outcome.error {
         abandon_operation(repository, &operation_id, outcome.completed).await;
         return Err(error);
@@ -768,10 +770,11 @@ async fn write_cache_file(path: PathBuf, bytes: Vec<u8>) -> Result<(), GoogleFon
 fn install_batch(
     downloads: Vec<DownloadedFont>,
     plans: Vec<PlatformInstallation>,
+    operation_id: &str,
 ) -> InstallBatchOutcome {
     let mut completed = Vec::with_capacity(downloads.len());
     for (download, plan) in downloads.into_iter().zip(plans) {
-        if let Err(error) = install_planned_user_font(&download.bytes, &plan) {
+        if let Err(error) = install_planned_user_font(&download.bytes, &plan, operation_id) {
             return InstallBatchOutcome {
                 completed,
                 error: Some(map_platform_error(&error)),
@@ -796,7 +799,8 @@ async fn abandon_operation(
     operation_id: &str,
     completed: Vec<CompletedInstallation>,
 ) {
-    let clean = tauri::async_runtime::spawn_blocking(move || roll_back(&completed))
+    let rollback_id = operation_id.to_owned();
+    let clean = tauri::async_runtime::spawn_blocking(move || roll_back(&completed, &rollback_id))
         .await
         .unwrap_or(false);
     if !clean {
@@ -820,10 +824,10 @@ async fn abandon_operation(
 
 /// Rolls back in reverse order and reports whether every step succeeded. Every installation is
 /// attempted even after one fails, because a font left registered is worse than a wasted call.
-fn roll_back(completed: &[CompletedInstallation]) -> bool {
+fn roll_back(completed: &[CompletedInstallation], operation_id: &str) -> bool {
     let mut clean = true;
     for installation in completed.iter().rev() {
-        if let Err(error) = rollback_user_font(&installation.platform) {
+        if let Err(error) = rollback_user_font(&installation.platform, operation_id) {
             log::error!(
                 "An installed font could not be taken back: {error} ({})",
                 installation.artifact.id

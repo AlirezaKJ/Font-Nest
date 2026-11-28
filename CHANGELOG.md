@@ -108,6 +108,10 @@ a bundled copy when you are offline.
   at the foot of the sidebar as well as behind the gear in the title bar. The title bar only shows
   the scan status while a scan is running.
 
+- Asking for a rescan while one is still going, with the shortcut, after an install or from a mod,
+  no longer starts a second scan beside it. You get the result of the scan that was already
+  running.
+
 ### Fixed
 
 - A font that lost its Windows registration could not be removed. FontNest refused, saying Windows
@@ -132,6 +136,9 @@ a bundled copy when you are offline.
 
 - Which release notes you have already seen is now kept in FontNest's own settings. Clearing the
   app's web storage no longer makes the next launch act like a first one.
+
+- A crash or power cut halfway through installing a font could leave a hidden temporary file in
+  your font folder. The next start now clears it away with the rest of the unfinished install.
 
 ### Security
 

@@ -131,6 +131,10 @@ a URL on the `fontnest-preview` protocol (`http://fontnest-preview.localhost/<ha
 - `catalogue.rs` scans with fontdb `load_system_fonts()` in `spawn_blocking` and groups faces into
   families. The result replaces `CatalogueState` (a `Mutex<Option<FontCatalogueStore>>`) in memory.
   The catalogue is rebuilt on every scan and not persisted yet.
+- One scan runs at a time (`CatalogueScans`, a `SingleFlight` in `commands.rs`). A
+  `scan_installed_fonts` that arrives while a scan is running gets that scan's result instead of
+  starting another; one that arrives after it finished starts a new scan. So a rescan asked for
+  mid-scan, even right after an install, can return the catalogue from before it.
 - `font_identity.rs` decides when two fonts are the same font. A face is its file identity (volume
   serial plus file index on Windows, device plus inode elsewhere) plus its face index plus its
   PostScript name, so a rename keeps the ID and a byte-identical copy elsewhere does not share it.
@@ -202,8 +206,10 @@ Every check that can refuse runs before the entry opens, so a refusal leaves not
 2. Fetch the licence, then each font from cache or download (see Network), verified.
 3. Plan the target file names and registry values, and journal the plan.
 4. For each font (`font_platform::install_planned_user_font`): refuse if the target exists, write a
-   temp file, fsync, rename into place, refuse if the registry value already names another file,
-   set it, `AddFontResourceExW`, broadcast `WM_FONTCHANGE`.
+   hidden staged copy beside it, fsync, rename into place, refuse if the registry value already
+   names another file, set it, `AddFontResourceExW`, broadcast `WM_FONTCHANGE`. The staged copy is
+   `.<file name>.<digest of the operation ID>.tmp` (`font_platform::staging_path`), so it can be
+   worked out again from the journal without the journal naming it.
 5. Commit. On failure, roll back in reverse order. The journal stays open if the rollback was not
    clean, so startup recovery finishes it.
 
@@ -260,7 +266,9 @@ row while closing the journal (`commit_discard`).
 trusted, before any command can act. It settles every open journal entry so the computer matches
 what the ledger still says:
 
-- **install**: rolled back (`rollback_user_font`).
+- **install**: rolled back (`rollback_user_font`), including a staged copy a crash mid-write left
+  behind. Its name is worked out from the journalled path and operation ID, and only when that
+  path passes `is_managed_installation_path`.
 - **uninstall**: the font is put back (`restore_uninstalled_font`).
 - **restore**: the font is unregistered if the value still names it, and moved back into the
   quarantine path the journal names, which must be empty and inside `quarantine/`
@@ -531,5 +539,6 @@ Places where the code does not yet meet the rules above. Delete a line when you 
   does check the managed name, containment, and that the ledger does not own the destination.
 - Nothing serializes managed operations inside one process; the writer lock only excludes other
   processes, and outside Windows it excludes nothing.
-- The install temp file is not journalled, so a crash mid-write can leave `.<name>.<pid>.tmp` in
-  the user font folder.
+- A staged copy left by a crash under an earlier build is named after that build's process ID
+  (`.<name>.<pid>.tmp`), which recovery cannot know, so it stays in the user font folder. It is
+  hidden and never registered.

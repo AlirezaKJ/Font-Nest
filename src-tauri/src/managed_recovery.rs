@@ -62,13 +62,17 @@ pub fn recover_interrupted_operations(
     repository: &ManagedInstallationRepository,
     app_data_dir: &Path,
 ) -> RecoveryReport {
-    recover_with(repository, |kind, step| -> Result<(), UndoError> {
-        match kind {
-            OperationKind::Install => rollback_user_font(&PlatformInstallation {
-                installed_path: PathBuf::from(&step.installed_path),
-                registry_value_name: step.registry_value_name.clone(),
-                display_name: step.display_name.clone(),
-            })?,
+    recover_with(repository, |operation, step| -> Result<(), UndoError> {
+        match operation.kind {
+            // The operation ID is what names the copy a crash mid-write left beside the font.
+            OperationKind::Install => rollback_user_font(
+                &PlatformInstallation {
+                    installed_path: PathBuf::from(&step.installed_path),
+                    registry_value_name: step.registry_value_name.clone(),
+                    display_name: step.display_name.clone(),
+                },
+                &operation.id,
+            )?,
             // An uninstall that never committed still has the font recorded as installed, so
             // putting it back is what agrees with the ledger.
             OperationKind::Uninstall => restore_uninstalled_font(&SystemEnvironment, step)?,
@@ -83,7 +87,7 @@ pub fn recover_interrupted_operations(
 
 fn recover_with<U, E>(repository: &ManagedInstallationRepository, undo: U) -> RecoveryReport
 where
-    U: Fn(OperationKind, &OperationStep) -> Result<(), E>,
+    U: Fn(&InterruptedOperation, &OperationStep) -> Result<(), E>,
     E: std::fmt::Display,
 {
     let operations = match repository.interrupted_operations() {
@@ -127,7 +131,7 @@ fn undo_operation<U, E>(
     undo: &U,
 ) -> bool
 where
-    U: Fn(OperationKind, &OperationStep) -> Result<(), E>,
+    U: Fn(&InterruptedOperation, &OperationStep) -> Result<(), E>,
     E: std::fmt::Display,
 {
     for step in &operation.steps {
@@ -159,7 +163,7 @@ where
             }
         }
 
-        if let Err(error) = undo(operation.kind, step) {
+        if let Err(error) = undo(operation, step) {
             log::error!(
                 "An interrupted {kind:?} of {artifact} could not be undone: {error}",
                 kind = operation.kind,
@@ -204,7 +208,8 @@ mod tests {
     use super::{MAX_RECOVERY_ATTEMPTS, RecoveryReport, recover_with};
     use crate::font_platform::FontPlatformError;
     use crate::managed_installations::{
-        ManagedInstallationRecord, ManagedInstallationRepository, OperationKind, OperationStep,
+        InterruptedOperation, ManagedInstallationRecord, ManagedInstallationRepository,
+        OperationKind, OperationStep,
     };
 
     const OPERATION: &str = "google-fonts:gf:inter:1723996800000000000:4242";
@@ -318,10 +323,13 @@ mod tests {
         }
         let seen = RefCell::new(Vec::new());
 
-        let report = recover_with(&repository, |kind, _| -> Result<(), FontPlatformError> {
-            seen.borrow_mut().push(kind);
-            Ok(())
-        });
+        let report = recover_with(
+            &repository,
+            |operation, _| -> Result<(), FontPlatformError> {
+                seen.borrow_mut().push(operation.kind);
+                Ok(())
+            },
+        );
 
         assert_eq!(report.recovered, 2);
         let seen = seen.into_inner();
@@ -356,7 +364,8 @@ mod tests {
     fn an_operation_that_cannot_be_undone_is_retried_then_quarantined() {
         let temp = tempfile::tempdir().expect("a temporary directory");
         let repository = interrupted(temp.path());
-        let refuse = |_: OperationKind, _: &OperationStep| Err(FontPlatformError::TargetConflict);
+        let refuse =
+            |_: &InterruptedOperation, _: &OperationStep| Err(FontPlatformError::TargetConflict);
 
         for attempt in 1..MAX_RECOVERY_ATTEMPTS {
             let report = recover_with(&repository, refuse);

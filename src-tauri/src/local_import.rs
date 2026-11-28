@@ -651,7 +651,11 @@ pub fn import(
 
     let mut records = Vec::new();
     for import in &prepared {
-        match font_platform::install_planned_user_font(&import.bytes, &import.installation) {
+        match font_platform::install_planned_user_font(
+            &import.bytes,
+            &import.installation,
+            operation_id,
+        ) {
             Ok(()) => {
                 records.push(ManagedInstallationRecord {
                     id: format!("{LOCAL_PROVIDER}:{}", import.hash),

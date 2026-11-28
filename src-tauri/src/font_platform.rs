@@ -487,6 +487,25 @@ pub fn is_managed_file_name(name: &str) -> bool {
     name.starts_with(MANAGED_FILE_PREFIX) && InstallableFormat::of_file_name(name).is_some()
 }
 
+/// Where an install writes a font before renaming it into place: beside it, hidden, and named
+/// after the operation.
+///
+/// The name comes from two things the journal already holds, the installed path and the operation
+/// ID, so recovery after a crash mid-write can work out exactly which file was left behind without
+/// the journal ever naming it. The operation ID is digested because it contains characters Windows
+/// does not allow in a file name. Returns `None` for a path with no file name to build on.
+#[must_use]
+pub fn staging_path(installed_path: &Path, operation_id: &str) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+
+    let name = installed_path.file_name()?.to_str()?;
+    let tag = Sha256::digest(operation_id.as_bytes())
+        .iter()
+        .take(8)
+        .fold(0_u64, |tag, byte| (tag << 8) | u64::from(*byte));
+    Some(installed_path.with_file_name(format!(".{name}.{tag:016x}.tmp")))
+}
+
 #[cfg(not(windows))]
 pub fn plan_user_font_installation(
     _original_file_name: &str,
@@ -496,7 +515,9 @@ pub fn plan_user_font_installation(
     Err(FontPlatformError::UnsupportedPlatform)
 }
 
-/// Carries out a plan that has already been written to the operation journal.
+/// Carries out a plan that has already been written to the operation journal under
+/// `operation_id`. The bytes go to [`staging_path`] first and are renamed into place once they are
+/// on the disk, so a crash mid-write leaves a file recovery knows how to find.
 ///
 /// # Errors
 ///
@@ -507,6 +528,7 @@ pub fn plan_user_font_installation(
 pub fn install_planned_user_font(
     bytes: &[u8],
     plan: &PlatformInstallation,
+    operation_id: &str,
 ) -> Result<(), FontPlatformError> {
     use std::fs::OpenOptions;
     use std::io::Write;
@@ -523,14 +545,7 @@ pub fn install_planned_user_font(
     if target.exists() {
         return Err(FontPlatformError::TargetConflict);
     }
-    let temp = font_dir.join(format!(
-        ".{}.{}.tmp",
-        target
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("fontnest-font"),
-        std::process::id()
-    ));
+    let temp = staging_path(&target, operation_id).ok_or(FontPlatformError::TargetConflict)?;
     let mut temp_file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -588,6 +603,7 @@ pub fn install_planned_user_font(
 pub fn install_planned_user_font(
     _bytes: &[u8],
     _plan: &PlatformInstallation,
+    _operation_id: &str,
 ) -> Result<(), FontPlatformError> {
     Err(FontPlatformError::UnsupportedPlatform)
 }
@@ -599,14 +615,32 @@ pub fn install_planned_user_font(
 /// installation created: an entry that now points somewhere else belongs to another font, and a
 /// path outside the managed naming and location is not `FontNest`'s to delete.
 ///
+/// The copy `operation_id` was still writing when the process died goes too. Its name is worked
+/// out from the installed path, which has to pass [`is_managed_installation_path`] first, so a
+/// journal entry cannot point this at any other file.
+///
 /// # Errors
 ///
 /// Returns [`FontPlatformError::TargetConflict`] when the file is no longer recognizably a managed
-/// font, and the I/O error when it exists but cannot be removed.
+/// font, and the I/O error when it or the staged copy exists but cannot be removed.
 #[cfg(windows)]
-pub fn rollback_user_font(installation: &PlatformInstallation) -> Result<(), FontPlatformError> {
+pub fn rollback_user_font(
+    installation: &PlatformInstallation,
+    operation_id: &str,
+) -> Result<(), FontPlatformError> {
     use winreg::RegKey;
     use winreg::enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE};
+
+    if is_managed_installation_path(&installation.installed_path) {
+        if let Some(staged) = staging_path(&installation.installed_path, operation_id) {
+            match std::fs::remove_file(&staged) {
+                Ok(()) => {}
+                // The write finished, or never started: nothing was left behind.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(FontPlatformError::Io(error)),
+            }
+        }
+    }
 
     unregister_font_resource(&installation.installed_path);
     let target_value = installation.installed_path.to_string_lossy().into_owned();
@@ -630,7 +664,10 @@ pub fn rollback_user_font(installation: &PlatformInstallation) -> Result<(), Fon
 }
 
 #[cfg(not(windows))]
-pub fn rollback_user_font(_installation: &PlatformInstallation) -> Result<(), FontPlatformError> {
+pub fn rollback_user_font(
+    _installation: &PlatformInstallation,
+    _operation_id: &str,
+) -> Result<(), FontPlatformError> {
     Err(FontPlatformError::UnsupportedPlatform)
 }
 
@@ -785,7 +822,9 @@ fn broadcast_font_change() {
 mod tests {
     use std::path::Path;
 
-    use super::{FontPlatformError, InstallableFormat, is_managed_file_name, managed_file_name};
+    use super::{
+        FontPlatformError, InstallableFormat, is_managed_file_name, managed_file_name, staging_path,
+    };
 
     /// Pins the assumption the Windows reveal path branches on: files inside the system
     /// font directory are not addressable as shell items, because Explorer renders that
@@ -884,6 +923,51 @@ mod tests {
         assert_eq!(
             managed_file_name("Cardo-Regular.OTF", hash).expect("an OpenType name"),
             "FontNest-047c92f6e221-Cardo-Regular.otf"
+        );
+    }
+
+    /// An install writes its bytes to a hidden copy beside the font before renaming it into place.
+    /// Recovery has to find that copy after a crash from the journal alone, so its name is worked
+    /// out again from the installed path and the operation ID, and it is one no other operation
+    /// and no installed font can share.
+    #[test]
+    fn the_staged_copy_is_named_from_what_the_journal_holds() {
+        let installed = Path::new(r"C:\Fonts\FontNest-047c92f6e221-Cardo-Regular.otf");
+        let operation = "google-fonts:gf:cardo:1723996800000000000:4242";
+
+        let staged = staging_path(installed, operation).expect("a staged path");
+        let name = staged
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("a UTF-8 name");
+
+        assert_eq!(
+            staged.parent(),
+            installed.parent(),
+            "it sits beside the font"
+        );
+        assert!(
+            name.starts_with(".FontNest-047c92f6e221-Cardo-Regular.otf."),
+            "{name}"
+        );
+        assert_eq!(staged.extension(), Some(std::ffi::OsStr::new("tmp")));
+        assert!(
+            !name.contains([':', '\\', '/', '*', '?', '"', '<', '>', '|']),
+            "{name} has to be a name Windows accepts"
+        );
+        assert!(
+            !is_managed_file_name(name),
+            "a half-written copy is never mistaken for an installed font"
+        );
+        assert_eq!(
+            staging_path(installed, operation).as_ref(),
+            Some(&staged),
+            "recovery works out the same name the install used"
+        );
+        assert_ne!(
+            staging_path(installed, "google-fonts:gf:cardo:1723996800000000001:4242").as_ref(),
+            Some(&staged),
+            "another operation writes a copy of its own"
         );
     }
 
