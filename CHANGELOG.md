@@ -82,6 +82,23 @@ a bundled copy when you are offline.
   fonts found and no conflicts found, are set in Instrument Serif. Nothing here needs a network
   connection, and neither typeface joins your catalogue or can be installed from it.
 
+- The window gives more of itself to your fonts. Your fonts and Discover each open with one
+  compact toolbar instead of four stacked bars, so the first specimen starts about half as far
+  down, and the rows between specimens are tighter. The preview text field only appears when you
+  choose Your text, and Reset all only when there is something to reset.
+
+- There is one search box now, in the title bar. It searches your fonts, or Google Fonts while
+  Discover is open, and `/` still jumps to it. The second box that used to sit under each heading
+  is gone.
+
+- Settings, Conflicts and What's new have smaller headings without the extra lines above and
+  below them, and the switches in Settings are only as wide as their labels. A family's preview
+  lists its facts on one line rather than as a row of pills.
+
+- Settings is reached from the gear in the title bar, so the sidebar no longer repeats it, and the
+  sidebar button that scans your fonts is now called Scan fonts again. The title bar only shows the
+  scan status while a scan is running.
+
 ### Fixed
 
 - A font that lost its Windows registration could not be removed. FontNest refused, saying Windows
@@ -95,6 +112,12 @@ a bundled copy when you are offline.
   the font actually was. Windows writes the same path two ways, a plain one and a longer form,
   and a font recorded the longer way never matched the file it named. They match now, whichever
   way the path was written down.
+
+- The Sort button no longer looks switched on when it is set to its default order, so a
+  highlighted control really does mean something is narrowing or reordering the list.
+
+- Below a width of about 1080 pixels the size and weight sliders each took a whole line, which
+  pushed the fonts further down. They stay side by side until the window is genuinely narrow.
 
 ## [0.1.5] - 2026-09-14
 

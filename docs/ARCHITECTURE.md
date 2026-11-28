@@ -303,6 +303,7 @@ that fails 3 launches in a row is marked quarantined and not retried; the count 
 | Preview bytes                                                                                      | Rust memory | `PreviewStore`                                                                      |
 | Library search, filters, sort, specimen, display limit                                             | Frontend    | `LibrarySettings` (`src/lib/library/settings.svelte.ts`), saved through the session |
 | Discover filters and sort                                                                          | Frontend    | local to `DiscoverView`, not saved                                                  |
+| Discover search (the title bar's box searches whichever catalogue is on screen)                    | Frontend    | `discoverSearch` in `+page.svelte`, passed to `DiscoverView`, not saved             |
 | Current view, selection, toasts, import review, inventory                                          | Frontend    | `src/routes/+page.svelte`                                                           |
 | Context menu                                                                                       | Frontend    | `src/lib/context-menu/store.svelte.ts`                                              |
 | Update state, release notes                                                                        | Frontend    | `svelte/store` writables in `app-updater.ts` and `release-notes/loader.ts`          |

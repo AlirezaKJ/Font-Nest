@@ -1,5 +1,5 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
-import { describe, expect, it } from 'vitest';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
+import { describe, expect, it, onTestFinished } from 'vitest';
 
 import Page from './+page.svelte';
 
@@ -101,5 +101,43 @@ describe('searching from the title bar', () => {
 		await fireEvent.click(clear);
 
 		await waitFor(() => expect(searchBox().value).toBe(''));
+	});
+
+	// Discover lost its own search box, so the title bar's has to search Google Fonts while Discover
+	// is open, and hand the library's query back untouched when it is not.
+	it('searches Google Fonts while Discover is open', async () => {
+		// jsdom has no IntersectionObserver, which Discover uses to load previews as rows scroll in.
+		// Only this global is put back afterwards: unstubbing all of them would take matchMedia too.
+		const original = Object.getOwnPropertyDescriptor(globalThis, 'IntersectionObserver');
+		Object.defineProperty(globalThis, 'IntersectionObserver', {
+			configurable: true,
+			writable: true,
+			value: class {
+				observe() {}
+				unobserve() {}
+				disconnect() {}
+			}
+		});
+		onTestFinished(() => {
+			if (original) Object.defineProperty(globalThis, 'IntersectionObserver', original);
+			else Reflect.deleteProperty(globalThis, 'IntersectionObserver');
+		});
+		await app();
+		await fireEvent.input(searchBox(), { target: { value: 'consolas' } });
+
+		const primary = within(screen.getByRole('navigation', { name: 'Primary' }));
+		await fireEvent.click(primary.getByRole('button', { name: /^Discover/ }));
+		await waitFor(() => expect(searchBox().placeholder).toBe('Search Google Fonts'));
+		expect(searchBox().value).toBe('');
+
+		await fireEvent.input(searchBox(), { target: { value: 'mono' } });
+		const discovered = () =>
+			[...document.querySelectorAll('.discover-view .family-line strong')].map(
+				(name) => name.textContent
+			);
+		await waitFor(() => expect(discovered()).toEqual(['JetBrains Mono']));
+
+		await fireEvent.click(primary.getByRole('button', { name: /^Library/ }));
+		await waitFor(() => expect(searchBox().value).toBe('consolas'));
 	});
 });

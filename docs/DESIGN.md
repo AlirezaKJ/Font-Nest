@@ -211,7 +211,7 @@ Bundle the required WOFF2 files with the desktop application. FontNest must not 
 ### Hierarchy
 
 - **Display** (Instrument Serif Regular, 32px, 1.05): Brand-led empty states, onboarding moments, and documentation callouts only.
-- **Headline** (Geist SemiBold, 24px, 1.2): Screen titles and major inspector headings.
+- **Headline** (Geist SemiBold, 24px, 1.2): Major inspector headings. Screen titles are smaller: see View Toolbar.
 - **Title** (Geist SemiBold, 16px, 1.3): Panel titles, dialogs, grouped settings, and font-family names.
 - **Body** (Geist Regular, 14px, 1.5): Explanations, settings copy, and standard application text. Prose is capped at 70 characters per line.
 - **Label** (Geist SemiBold, 12px, 1.35): Buttons, tabs, table headers, metadata labels, and compact navigation.
@@ -278,6 +278,16 @@ Components are compact, familiar, and quietly tactile. Every interactive control
 - **Placeholder:** Uses muted ink and meets the same 4.5:1 contrast requirement as body text.
 - **Error:** Danger-colored border plus an icon and concise inline message. Never signal error by border color alone.
 - **Disabled:** Maintain readable content; reduce surface contrast and disable pointer feedback.
+
+### View Toolbar
+
+The header every view opens with (`src/routes/view-toolbar.css`). It exists to orient and to hold the view's controls, not to introduce the view, so it stays small.
+
+- **Title:** Geist SemiBold 18px (`--text-heading-sm`), with a muted line of counts on the same baseline beside it ("207 families · 426 faces", "12 of 207 families" while a search or filter narrows the list). No eyebrow label above it and no subtitle paragraph below it.
+- **Controls:** On the title's row, 32px high. The catalogue views (Your fonts, Discover) keep the toolbar sticky as two rows: what is listed and in what order (filters, sort, active filter chips, actions), then how it is drawn (specimen text, size, weight). Other views use one row that scrolls away with the page.
+- **One search box:** Search lives only in the title bar, and it searches whichever catalogue is on screen. A view never adds a second search box.
+- **Nothing greyed out by default:** A control that could not do anything yet is not drawn until it can. The preview text field appears with Your text, and Reset all once something has changed.
+- **One way to each place:** An action belongs in one visible spot. Settings is the title bar's gear; scanning again is the sidebar's and the application menu's.
 
 ### Navigation
 

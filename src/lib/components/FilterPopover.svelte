@@ -195,7 +195,7 @@
 <style>
 	.filter-trigger {
 		display: inline-flex;
-		height: 38px;
+		height: 32px;
 		flex: none;
 		align-items: center;
 		gap: var(--space-sm);

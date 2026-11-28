@@ -184,6 +184,9 @@
 	let selectedFamilyId = $state<string | null>(null);
 	// How the library is being looked at. The route keeps it only because it persists it.
 	const library = new LibrarySettings();
+	// Discover's query lives here because the title bar's box is the only search box in the window,
+	// and it searches whichever catalogue is on screen.
+	let discoverSearch = $state('');
 	let previewText = $state(DEFAULT_PREVIEW);
 	let previewSize = $state(64);
 	let previewWeight = $state(400);
@@ -482,7 +485,7 @@
 	});
 
 	function commandApplies(command: CommandId): boolean {
-		if (command === 'library.clearSearch') return library.search.length > 0;
+		if (command === 'library.clearSearch') return titleSearch.length > 0;
 		return true;
 	}
 
@@ -495,11 +498,11 @@
 	const commandHandlers: Record<CommandId, () => void> = {
 		'palette.open': () => (paletteOpen = true),
 		'library.focusSearch': () => {
-			view = 'library';
+			if (view !== 'discover') view = 'library';
 			focusSearch();
 		},
 		'library.clearSearch': () => {
-			library.setSearch('');
+			searchFromTitleBar('');
 			focusSearch();
 		},
 		'view.library': () => navigate('library'),
@@ -781,6 +784,14 @@
 		library.setSearch(value);
 	}
 
+	/** What the title bar's box holds: Discover's query on Discover, the library's everywhere else. */
+	let titleSearch = $derived(view === 'discover' ? discoverSearch : library.search);
+
+	function searchFromTitleBar(value: string) {
+		if (view === 'discover') discoverSearch = value;
+		else updateGlobalSearch(value);
+	}
+
 	function focusSearch() {
 		requestAnimationFrame(() => {
 			document.querySelector<HTMLInputElement>('[data-font-search]')?.focus();
@@ -998,12 +1009,13 @@
 <a class="skip-link" href="#main-content">Skip to font catalogue</a>
 
 <AppTitleBar
-	search={library.search}
+	search={titleSearch}
+	searchLabel={view === 'discover' ? 'Search Google Fonts' : 'Search your fonts'}
 	{loading}
 	{theme}
 	settingsActive={view === 'settings'}
 	{sidebarCollapsed}
-	onSearch={updateGlobalSearch}
+	onSearch={searchFromTitleBar}
 	onNavigate={navigate}
 	onToggleTheme={toggleTheme}
 	onToggleSidebar={toggleSidebar}
@@ -1074,6 +1086,8 @@
 			/>
 		{:else if view === 'discover'}
 			<DiscoverView
+				search={discoverSearch}
+				onSearch={(value) => (discoverSearch = value)}
 				installedFamilyNames={catalogue?.families.map((family) => family.name) ?? []}
 				{previewText}
 				onPreviewText={setPreviewText}

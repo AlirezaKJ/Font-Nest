@@ -1,0 +1,291 @@
+/*
+ * The header every view opens with: a small title, a muted line of counts beside it, and the
+ * view's own controls on the same row.
+ *
+ * The two catalogue views (Your fonts and Discover) make it one sticky block of two rows: what is
+ * listed and in what order, then how the specimens are drawn. Searching is the title bar's job, so
+ * there is no search box here. The other views use a single row that scrolls away (.static).
+ * Every rule hangs off .view-toolbar so none of these common class names reach a component that
+ * only shares the name.
+ */
+
+.view-toolbar {
+	position: sticky;
+	top: 0;
+	z-index: var(--z-sticky);
+	width: 100%;
+	min-width: 0;
+	flex: none;
+	border-bottom: 1px solid var(--color-border);
+}
+
+.view-toolbar.static {
+	position: static;
+}
+
+.view-toolbar .toolbar-row:only-child {
+	padding-block: 12px;
+}
+
+/* A header with nothing but its title may let the line beside it wrap instead of running off. */
+.view-toolbar .toolbar-row:only-child .toolbar-title {
+	flex: 1 1 auto;
+	flex-wrap: wrap;
+	row-gap: 2px;
+}
+
+.view-toolbar .toolbar-row:only-child .catalogue-summary {
+	white-space: normal;
+}
+
+.view-toolbar .toolbar-row {
+	display: flex;
+	width: 100%;
+	min-width: 0;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: var(--space-sm) var(--space-md);
+	padding: 10px 24px 4px;
+}
+
+.view-toolbar .toolbar-row.specimen-row {
+	gap: var(--space-sm) var(--space-lg);
+	padding: 4px 24px 10px;
+}
+
+.view-toolbar .toolbar-title {
+	display: flex;
+	min-width: 0;
+	flex: none;
+	align-items: baseline;
+	gap: var(--space-md);
+	margin-right: var(--space-sm);
+}
+
+.view-toolbar .toolbar-title h1 {
+	margin: 0;
+	font-size: var(--text-heading-sm);
+	font-weight: 650;
+	line-height: 1.2;
+	letter-spacing: -0.015em;
+	white-space: nowrap;
+}
+
+.view-toolbar .catalogue-summary {
+	margin: 0;
+	color: var(--color-muted);
+	font-size: var(--text-label);
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+}
+
+.view-toolbar .filter-strip {
+	display: flex;
+	min-width: 0;
+	flex: 1 1 auto;
+	align-items: center;
+	gap: var(--space-sm);
+}
+
+.view-toolbar .filter-strip .filter-control {
+	min-width: 0;
+	flex: none;
+}
+
+/* The chips are the only place an active filter is named, since the trigger shows a count. */
+.view-toolbar .active-filter-summary {
+	display: flex;
+	min-width: 0;
+	flex: 0 1 auto;
+	align-items: center;
+	gap: 6px;
+	overflow-x: auto;
+	scrollbar-width: none;
+}
+
+/* With no chips the region still has to exist for its live announcements. */
+.view-toolbar .active-filter-summary.empty {
+	flex: 0 0 0;
+}
+
+.view-toolbar .active-filter-summary button {
+	display: inline-flex;
+	height: 24px;
+	flex: none;
+	align-items: center;
+	gap: 5px;
+	padding: 0 8px;
+	border: 1px solid var(--color-border);
+	border-radius: var(--radius-shell);
+	color: var(--color-muted);
+	background: var(--color-control);
+	font-size: var(--text-micro);
+	cursor: pointer;
+}
+
+.view-toolbar .active-filter-summary button:hover {
+	border-color: var(--color-subtle);
+	color: var(--color-text);
+}
+
+.view-toolbar .header-actions {
+	display: flex;
+	flex: none;
+	gap: var(--space-sm);
+	margin-left: auto;
+}
+
+.view-toolbar .primary-action,
+.view-toolbar .secondary-action {
+	display: inline-flex;
+	height: 32px;
+	align-items: center;
+	justify-content: center;
+	gap: 6px;
+	padding: 0 12px;
+	border: 1px solid var(--color-border);
+	border-radius: var(--radius-md);
+	color: var(--color-text);
+	background: var(--color-control);
+	font-size: var(--text-label);
+	font-weight: 650;
+	white-space: nowrap;
+	cursor: pointer;
+	transition:
+		background var(--motion-fast),
+		transform var(--motion-fast);
+}
+
+.view-toolbar .secondary-action:hover {
+	background: var(--color-hover);
+}
+
+.view-toolbar .primary-action {
+	border-color: var(--color-accent);
+	color: var(--color-accent-ink);
+	background: var(--color-accent);
+}
+
+.view-toolbar .primary-action:hover {
+	background: var(--color-accent-hover);
+}
+
+.view-toolbar .primary-action:active,
+.view-toolbar .secondary-action:active {
+	transform: translateY(1px);
+}
+
+.view-toolbar .specimen-modes {
+	display: inline-flex;
+	flex: none;
+	padding: 2px;
+	border: 1px solid var(--color-border);
+	border-radius: var(--radius-md);
+	background: var(--color-control);
+}
+
+.view-toolbar .specimen-modes button {
+	height: 26px;
+	padding: 0 10px;
+	border: 0;
+	border-radius: var(--radius-sm);
+	color: var(--color-muted);
+	background: transparent;
+	font-size: var(--text-label);
+	font-weight: 650;
+	cursor: pointer;
+}
+
+.view-toolbar .specimen-modes button:hover {
+	color: var(--color-text);
+}
+
+.view-toolbar .specimen-modes button.active {
+	color: var(--color-text);
+	background: var(--color-selected);
+}
+
+.view-toolbar .preview-text-control {
+	display: flex;
+	min-width: 160px;
+	flex: 0 1 320px;
+	border: 1px solid var(--color-border);
+	border-radius: var(--radius-md);
+	background: var(--color-control);
+}
+
+.view-toolbar .preview-text-control:focus-within {
+	border-color: var(--focus-ring-border);
+}
+
+.view-toolbar .preview-text-control:has(input:focus-visible) {
+	outline: 2px solid var(--focus-ring);
+	outline-offset: 2px;
+}
+
+.view-toolbar .preview-text-control input {
+	width: 100%;
+	height: 30px;
+	min-width: 0;
+	padding: 0 10px;
+	border: 0;
+	outline: 0;
+	color: var(--color-text);
+	background: transparent;
+	font-size: var(--text-label);
+}
+
+.view-toolbar .preview-text-control input::placeholder {
+	color: var(--color-muted);
+}
+
+/* Rendered only when there is something to put back, so it never sits there greyed out. */
+.view-toolbar .reset-action {
+	height: 32px;
+	flex: none;
+	margin-left: auto;
+	padding: 0 4px;
+	border: 0;
+	color: var(--color-muted);
+	background: transparent;
+	font-size: var(--text-label);
+	font-weight: 650;
+	cursor: pointer;
+}
+
+.view-toolbar .reset-action:hover {
+	color: var(--color-text);
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.view-toolbar .primary-action,
+	.view-toolbar .secondary-action {
+		transition: none;
+	}
+}
+
+/* Below this the sidebar is an icon rail and the row runs out of room for labelled actions.
+   They keep their names for assistive technology through aria-label. */
+@media (max-width: 900px) {
+	.view-toolbar .primary-action,
+	.view-toolbar .secondary-action {
+		width: 32px;
+		padding: 0;
+	}
+
+	.view-toolbar .primary-action span,
+	.view-toolbar .secondary-action span {
+		display: none;
+	}
+}
+
+@media (max-width: 700px) {
+	.view-toolbar .toolbar-row,
+	.view-toolbar .toolbar-row.specimen-row {
+		padding-inline: 16px;
+	}
+
+	.view-toolbar .preview-text-control {
+		flex: 1 1 200px;
+	}
+}

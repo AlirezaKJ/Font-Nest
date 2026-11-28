@@ -11,6 +11,7 @@
 
 	let {
 		search,
+		searchLabel = 'Search your fonts',
 		loading,
 		theme,
 		settingsActive,
@@ -22,7 +23,10 @@
 		onRefresh,
 		onPreview
 	}: {
+		/** The one search box in the window. It searches whichever catalogue is on screen. */
 		search: string;
+		/** What it searches right now, as a placeholder and an accessible name. */
+		searchLabel?: string;
 		loading: boolean;
 		theme: 'system' | 'light' | 'dark';
 		settingsActive: boolean;
@@ -145,28 +149,24 @@
 			<span data-tauri-drag-region>FontNest</span>
 		</div>
 
-		<button
-			type="button"
-			class:scanning={loading}
-			class="titlebar-tool catalogue-tool"
-			disabled={loading}
-			onclick={onRefresh}
-			aria-label={loading ? 'Scanning installed fonts' : 'Scan fonts again'}
-			title={loading ? 'Scanning installed fonts' : 'Scan fonts again'}
-		>
-			<span class="catalogue-dot"></span>
-			<span>{loading ? 'Scanning' : 'Catalogue ready'}</span>
-		</button>
+		<!-- A catalogue at rest says nothing; only a scan in progress is worth the space. Scanning
+		     again lives in the menu beside it and in the sidebar. -->
+		<span class="catalogue-status" role="status" data-tauri-drag-region>
+			{#if loading}
+				<span class="catalogue-dot"></span>
+				Scanning fonts…
+			{/if}
+		</span>
 	</div>
 
 	<label class="titlebar-search">
-		<span class="sr-only">Search font families</span>
+		<span class="sr-only">{searchLabel}</span>
 		<Icon name="search" size={18} />
 		<input
 			data-font-search
 			type="search"
 			value={search}
-			placeholder="Search your font library"
+			placeholder={searchLabel}
 			autocomplete="off"
 			oninput={(event) => onSearch(event.currentTarget.value)}
 		/>
@@ -240,7 +240,9 @@
 		z-index: var(--z-titlebar);
 		display: grid;
 		height: var(--titlebar-height, 48px);
-		grid-template-columns: minmax(280px, 1fr) minmax(320px, 520px) minmax(160px, 1fr);
+		/* The left holds only the menu and the name now; the right holds two tools and the three
+		   window controls, so it is the side that needs the room. */
+		grid-template-columns: minmax(160px, 1fr) minmax(320px, 520px) minmax(224px, 1fr);
 		align-items: center;
 		border-bottom: 1px solid #252620;
 		color: #f1f0ea;
@@ -481,26 +483,30 @@
 		flex: none;
 	}
 
-	.catalogue-tool {
-		width: auto;
-		grid-auto-flow: column;
+	.catalogue-status {
+		display: inline-flex;
+		flex: none;
+		align-items: center;
 		gap: 7px;
 		padding: 0 9px;
 		color: #aaa9a0;
 		font-size: var(--text-micro);
 		font-weight: 600;
+		white-space: nowrap;
 	}
 
 	.catalogue-dot {
 		width: 7px;
 		height: 7px;
 		border-radius: 50%;
-		background: #71b184;
-	}
-
-	.catalogue-tool.scanning .catalogue-dot {
 		background: #e1af59;
 		animation: catalogue-pulse 1.2s ease-in-out infinite;
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.catalogue-dot {
+			animation: none;
+		}
 	}
 
 	.window-controls {
@@ -557,7 +563,8 @@
 		}
 
 		.titlebar-brand,
-		.titlebar-tool {
+		.titlebar-tool,
+		.catalogue-status {
 			display: none;
 		}
 

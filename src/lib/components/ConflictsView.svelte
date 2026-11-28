@@ -13,17 +13,19 @@
 </script>
 
 <section class="conflicts-view" aria-labelledby="conflicts-title">
-	<header class="view-heading">
-		<div>
-			<h1 id="conflicts-title">Potential conflicts</h1>
-			<p>
-				Families are flagged when the same weight and style appear in more than one font
-				file. Nothing is changed automatically.
-			</p>
+	<header class="view-toolbar static">
+		<div class="toolbar-row">
+			<div class="toolbar-title">
+				<h1 id="conflicts-title">Conflicts</h1>
+				{#if families.length}
+					<p class="catalogue-summary">
+						{families.length}
+						{families.length === 1 ? 'family has' : 'families have'} the same style in more
+						than one file. Nothing changes until you choose.
+					</p>
+				{/if}
+			</div>
 		</div>
-		<span class="count-chip"
-			>{families.length} {families.length === 1 ? 'family' : 'families'}</span
-		>
 	</header>
 
 	{#if families.length}
@@ -94,49 +96,11 @@
 		background: var(--color-surface);
 	}
 
-	.view-heading {
-		display: flex;
-		align-items: flex-start;
-		justify-content: space-between;
-		gap: 24px;
-		padding: 24px 28px 20px;
-		border-bottom: 1px solid var(--color-border);
-	}
-
-	h1 {
-		margin: 5px 0 0;
-		font-size: var(--text-heading);
-		line-height: 1.2;
-		letter-spacing: -0.03em;
-	}
-
-	.view-heading p:last-child {
-		max-width: 66ch;
-		margin: 7px 0 0;
-		color: var(--color-muted);
-		font-size: var(--text-body-sm);
-		line-height: 1.5;
-	}
-
-	.count-chip {
-		display: inline-flex;
-		min-height: 28px;
-		align-items: center;
-		padding: 0 10px;
-		border: 1px solid var(--color-border);
-		border-radius: var(--radius-shell);
-		color: var(--color-warning);
-		background: var(--color-panel);
-		font-size: var(--text-label);
-		font-weight: 600;
-		white-space: nowrap;
-	}
-
 	.conflict-list {
 		display: grid;
 		gap: 16px;
 		max-width: 980px;
-		padding: 24px 28px 48px;
+		padding: 20px 24px 48px;
 	}
 
 	article {
@@ -275,7 +239,6 @@
 	}
 
 	@media (max-width: 700px) {
-		.view-heading,
 		.conflict-list {
 			padding-right: 18px;
 			padding-left: 18px;
@@ -299,43 +262,5 @@
 		.system-note {
 			margin-left: 18px;
 		}
-	}
-
-	.view-heading {
-		display: flex;
-		align-items: flex-start;
-		justify-content: space-between;
-		gap: 24px;
-		padding: 24px 28px 20px;
-		border-bottom: 1px solid var(--color-border);
-	}
-
-	h1 {
-		margin: 0;
-		font-size: var(--text-heading);
-		line-height: 1.2;
-		letter-spacing: -0.03em;
-	}
-
-	.view-heading p:last-child {
-		max-width: 66ch;
-		margin: 7px 0 0;
-		color: var(--color-muted);
-		font-size: var(--text-body-sm);
-		line-height: 1.5;
-	}
-
-	.count-chip {
-		display: inline-flex;
-		min-height: 28px;
-		align-items: center;
-		padding: 0 10px;
-		border: 1px solid var(--color-border);
-		border-radius: var(--radius-shell);
-		color: var(--color-warning);
-		background: var(--color-panel);
-		font-size: var(--text-label);
-		font-weight: 600;
-		white-space: nowrap;
 	}
 </style>

@@ -188,7 +188,8 @@
 		}
 	}
 
-	@media (max-width: 1080px) {
+	/* Only a window too narrow for two sliders side by side gives each one a line of its own. */
+	@media (max-width: 600px) {
 		.range-field {
 			grid-template-columns:
 				var(--range-label-width) minmax(80px, 1fr)

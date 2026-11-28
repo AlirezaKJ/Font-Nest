@@ -1,5 +1,6 @@
 @import 'tailwindcss';
 @import './fonts.css';
+@import './view-toolbar.css';
 
 :root,
 :root[data-theme='light'] {

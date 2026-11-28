@@ -140,7 +140,7 @@
 		{
 			key: 'refresh',
 			icon: 'refresh',
-			label: 'Fetch fonts',
+			label: 'Scan fonts again',
 			disabled: loading,
 			badge: false,
 			onSelect: onRefresh
@@ -152,15 +152,9 @@
 			disabled: false,
 			badge: unseenRelease,
 			onSelect: () => onNavigate('whatsNew')
-		},
-		{
-			key: 'settings',
-			icon: 'settings',
-			label: 'Settings',
-			disabled: false,
-			badge: false,
-			onSelect: () => onNavigate('settings')
 		}
+		// Settings is not here: the title bar's gear is the one way to it, and the title bar is the
+		// part of the window no layout can remove.
 	]);
 
 	// A single sliding highlight is shared by every sidebar item — primary nav, saved previews,
@@ -186,8 +180,6 @@
 				return 'nav:conflicts';
 			case 'whatsNew':
 				return 'action:whatsNew';
-			case 'settings':
-				return 'action:settings';
 			case 'preview':
 				return activeFamilyId ? `preview:${activeFamilyId}` : null;
 			default:

@@ -104,11 +104,11 @@
 </script>
 
 <section class="settings-view" aria-labelledby="settings-title">
-	<header class="view-heading">
-		<div>
-			<p class="section-label">System</p>
-			<h1 id="settings-title">Settings</h1>
-			<p>Keep the catalogue comfortable for long inspection sessions.</p>
+	<header class="view-toolbar static">
+		<div class="toolbar-row">
+			<div class="toolbar-title">
+				<h1 id="settings-title">Settings</h1>
+			</div>
 		</div>
 	</header>
 
@@ -159,7 +159,7 @@
 				<h2 id="density-title">Catalogue density</h2>
 				<p>Compact mode fits more families on screen without shrinking controls.</p>
 			</div>
-			<div class="segmented-control two-up" aria-label="Catalogue density">
+			<div class="segmented-control" aria-label="Catalogue density">
 				<button
 					type="button"
 					class:active={density === 'comfortable'}
@@ -183,11 +183,11 @@
 			<div>
 				<h2 id="accessibility-title">Focus outlines</h2>
 				<p>
-					Draw a visible outline around whatever has keyboard focus. Off by default. Turn
-					it on if you navigate with the keyboard or want a clearer focus indicator.
+					Draw an outline around whatever has keyboard focus. Useful if you move around
+					FontNest with the keyboard.
 				</p>
 			</div>
-			<div class="segmented-control two-up" aria-label="Focus outlines">
+			<div class="segmented-control" aria-label="Focus outlines">
 				<button
 					type="button"
 					class:active={!focusOutlines}
@@ -454,44 +454,16 @@
 		background: var(--color-surface);
 	}
 
-	.view-heading {
-		padding: 24px 28px 20px;
-		border-bottom: 1px solid var(--color-border);
-	}
-
-	.section-label {
-		margin: 0;
-		color: var(--color-subtle);
-		font-size: var(--text-micro);
-		font-weight: 650;
-		letter-spacing: 0.045em;
-		text-transform: uppercase;
-	}
-
-	h1 {
-		margin: 5px 0 0;
-		font-size: var(--text-heading);
-		line-height: 1.2;
-		letter-spacing: -0.03em;
-	}
-
-	.view-heading p:last-child {
-		max-width: 62ch;
-		margin: 7px 0 0;
-		color: var(--color-muted);
-		font-size: var(--text-body-sm);
-	}
-
 	.settings-content {
-		max-width: 920px;
-		padding: 0 28px 40px;
+		max-width: 880px;
+		padding: 0 24px 32px;
 	}
 
 	.setting-row {
 		display: grid;
 		grid-template-columns: minmax(220px, 0.8fr) minmax(280px, 1fr);
 		gap: 32px;
-		padding: 24px 0;
+		padding: 18px 0;
 		border-bottom: 1px solid var(--color-border);
 	}
 
@@ -510,27 +482,26 @@
 		line-height: 1.5;
 	}
 
+	/* As wide as its labels: a choice of two or three words does not need half the window. */
 	.segmented-control {
-		display: grid;
-		grid-template-columns: repeat(3, 1fr);
+		display: inline-grid;
+		grid-auto-columns: minmax(84px, auto);
+		grid-auto-flow: column;
 		align-self: start;
-		padding: 3px;
+		justify-self: start;
+		padding: 2px;
 		border: 1px solid var(--color-border);
 		border-radius: var(--radius-md);
 		background: var(--color-panel);
 	}
 
-	.segmented-control.two-up {
-		grid-template-columns: repeat(2, 1fr);
-	}
-
 	.segmented-control button {
 		display: inline-flex;
-		min-height: 36px;
+		min-height: 28px;
 		align-items: center;
 		justify-content: center;
-		gap: 7px;
-		padding: 0 10px;
+		gap: 6px;
+		padding: 0 12px;
 		border: 0;
 		border-radius: var(--radius-sm);
 		color: var(--color-muted);
@@ -887,10 +858,9 @@
 	}
 
 	@media (max-width: 700px) {
-		.view-heading,
 		.settings-content {
-			padding-right: 18px;
-			padding-left: 18px;
+			padding-right: 16px;
+			padding-left: 16px;
 		}
 
 		.setting-row {

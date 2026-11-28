@@ -15,12 +15,15 @@
 		id,
 		label,
 		value,
+		defaultValue = 'all',
 		options,
 		onChange
 	}: {
 		id: string;
 		label: string;
 		value: string;
+		/** The value that counts as nothing chosen. A sort order is never 'all', so it says which. */
+		defaultValue?: string;
 		options: DiscoverFilterOption[];
 		onChange: (value: string) => void;
 	} = $props();
@@ -122,7 +125,7 @@
 	}
 </script>
 
-<div bind:this={control} class:active={value !== 'all'} class="filter-control">
+<div bind:this={control} class:active={value !== defaultValue} class="filter-control">
 	<span id={`${id}-label`}>{label}</span>
 	<button
 		bind:this={trigger}
@@ -202,7 +205,7 @@
 	.filter-control > button {
 		display: flex;
 		min-width: 0;
-		height: 38px;
+		height: 30px;
 		align-items: center;
 		justify-content: space-between;
 		gap: var(--space-sm);

@@ -103,6 +103,16 @@ describe('the library view', () => {
 		expect(container.querySelector('.catalogue-summary')?.textContent).toContain('3 families');
 	});
 
+	// The search box is the title bar's, so this line is what tells somebody a search or a filter is
+	// hiding part of the library.
+	it('says how much of the library a search or filter is showing', () => {
+		const { container } = mount({ filteredFamilies: [FAMILIES[2]] });
+
+		expect(
+			container.querySelector('.catalogue-summary')?.textContent?.replace(/\s+/g, ' ')
+		).toContain('1 of 3 families');
+	});
+
 	// Showing nothing with no explanation is the one outcome none of these states may produce.
 	it('explains an empty catalogue and offers a way on', () => {
 		const spies = mount({ catalogue: catalogue([]), filteredFamilies: [] });
@@ -167,17 +177,15 @@ describe('the controls the library is driven by', () => {
 		return screen.getByRole('button', { name });
 	}
 
-	it('sends what is typed in its search box to the settings', async () => {
-		const { settings } = mount();
-		const box = document.querySelector<HTMLInputElement>('.search-control [data-font-search]');
-		expect(box).not.toBeNull();
+	// Two boxes that did the same thing was the clutter; the title bar's is the one that stays.
+	it('leaves searching to the title bar', () => {
+		const { container } = mount();
 
-		await fireEvent.input(box!, { target: { value: 'mono' } });
-
-		expect(settings.search).toBe('mono');
+		expect(container.querySelector('[data-font-search]')).toBeNull();
+		expect(container.querySelector('input[type="search"]')).toBeNull();
 	});
 
-	it('switches the specimen between family names and the typed text', () => {
+	it('switches the specimen between family names and the typed text', async () => {
 		const { settings } = mount();
 		expect(settings.specimenMode).toBe('names');
 
@@ -188,20 +196,36 @@ describe('the controls the library is driven by', () => {
 		expect(settings.specimenMode).toBe('names');
 	});
 
-	// Reset is the way out of a search that has gone wrong, so it has to be reachable exactly when
-	// there is something to undo and not before.
+	// A greyed-out field that cannot be typed into was most of a row, so it is only there when the
+	// text it holds is the one being drawn, and choosing that mode puts the cursor in it.
+	it('shows the preview text field only for your own text, ready to type', async () => {
+		const spies = mount();
+		expect(screen.queryByRole('textbox', { name: 'Preview text' })).toBeNull();
+
+		control('Your text').click();
+		const field = await screen.findByRole('textbox', { name: 'Preview text' });
+		await tick();
+		expect(document.activeElement).toBe(field);
+
+		await fireEvent.input(field, { target: { value: 'Hamburgefonstiv' } });
+		expect(spies.onSetPreviewText).toHaveBeenCalledWith('Hamburgefonstiv');
+	});
+
+	// Reset is the way out of a search that has gone wrong, so it has to be there exactly when
+	// there is something to undo, and not sit greyed out the rest of the time.
 	it('offers Reset all only once something has been changed', async () => {
 		const settings = new LibrarySettings();
 		mount({}, settings);
-		expect((control('Reset all') as HTMLButtonElement).disabled).toBe(true);
+		expect(screen.queryByRole('button', { name: 'Reset all' })).toBeNull();
 
 		settings.setSearch('inter');
 		await tick();
-		expect((control('Reset all') as HTMLButtonElement).disabled).toBe(false);
 
 		control('Reset all').click();
 		expect(settings.search).toBe('');
 		expect(settings.isDirty).toBe(false);
+		await tick();
+		expect(screen.queryByRole('button', { name: 'Reset all' })).toBeNull();
 	});
 
 	it('dismisses an active filter from its chip', () => {

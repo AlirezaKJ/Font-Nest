@@ -1946,7 +1946,7 @@
 	.page-inner {
 		max-width: 1200px;
 		margin: 0 auto;
-		padding: 24px clamp(20px, 3vw, 40px) 56px;
+		padding: 16px clamp(20px, 3vw, 40px) 56px;
 	}
 
 	/* Header */
@@ -2005,7 +2005,7 @@
 		align-items: flex-end;
 		justify-content: space-between;
 		gap: 24px;
-		margin-top: 14px;
+		margin-top: 8px;
 	}
 
 	.heading-copy {
@@ -2014,49 +2014,52 @@
 
 	.family-name {
 		margin: 0;
-		font-size: clamp(2.4rem, 7vw, 4.5rem);
-		line-height: 1.02;
+		font-size: clamp(2.25rem, 5vw, 3.5rem);
+		line-height: 1.05;
 		letter-spacing: -0.03em;
 		text-wrap: balance;
 		overflow-wrap: anywhere;
 		font-optical-sizing: auto;
 	}
 
+	/* One quiet line of facts, the way a library row lists them, rather than a row of pills. */
 	.fact-chips {
 		display: flex;
 		flex-wrap: wrap;
-		gap: 6px;
-		margin: 16px 0 0;
+		align-items: center;
+		gap: 4px 0;
+		margin: 10px 0 0;
 		padding: 0;
 		list-style: none;
+		color: var(--color-muted);
+		font-size: var(--text-label);
 	}
 
 	.fact-chips li {
 		display: inline-flex;
 		align-items: center;
 		gap: 5px;
-		height: 24px;
-		padding: 0 10px;
-		border: 1px solid var(--color-border);
-		border-radius: var(--radius-shell);
-		color: var(--color-muted);
-		background: var(--color-panel);
-		font-size: var(--text-micro);
-		font-weight: 600;
 		white-space: nowrap;
+	}
+
+	.fact-chips li + li::before {
+		margin: 0 9px;
+		color: var(--color-subtle);
+		content: '·';
 	}
 
 	.fact-chips .chip-strong {
 		color: var(--color-text);
+		font-weight: 650;
 	}
 
 	.fact-chips .chip-warning {
 		color: var(--color-warning);
-		border-color: color-mix(in srgb, var(--color-warning) 40%, var(--color-border));
 	}
 
 	.sidebar-action {
 		flex: none;
+		min-height: 32px;
 		padding: 0 12px;
 	}
 
@@ -2072,7 +2075,7 @@
 	.scroll-sentinel {
 		display: block;
 		height: 1px;
-		margin-top: 20px;
+		margin-top: 14px;
 	}
 
 	/* Sticky tester controls */
@@ -2232,7 +2235,7 @@
 
 	/* Hero tester */
 	.tester {
-		padding: clamp(28px, 5vw, 56px) 0 20px;
+		padding: clamp(20px, 3vw, 36px) 0 16px;
 	}
 
 	.specimen {
@@ -2261,23 +2264,19 @@
 		display: inline-flex;
 		align-items: center;
 		gap: 6px;
-		margin-top: 18px;
-		padding: 5px 10px 5px 8px;
-		border: 1px solid var(--color-border);
-		border-radius: var(--radius-shell);
+		margin-top: 12px;
+		padding: 2px 0;
+		border: 0;
 		color: var(--color-subtle);
-		background: var(--color-panel);
+		background: transparent;
 		font-size: var(--text-micro);
 		font-weight: 600;
 		cursor: text;
-		transition:
-			color var(--motion-fast),
-			border-color var(--motion-fast);
+		transition: color var(--motion-fast);
 	}
 
 	.edit-hint:hover {
 		color: var(--color-muted);
-		border-color: var(--color-subtle);
 	}
 
 	/* Section scaffolding */

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onDestroy, onMount, untrack } from 'svelte';
+	import { onDestroy, onMount, tick, untrack } from 'svelte';
 	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 
 	import { weightName } from '$lib/fonts/weights';
@@ -21,7 +21,6 @@
 		activateInstalledGoogleFont,
 		deactivateGoogleFontArtifacts
 	} from '$lib/fonts/session-fonts';
-	import { isStickySurfaceElevated } from '$lib/sticky-surface';
 	import {
 		getGoogleFontDetails,
 		installGoogleFont,
@@ -175,12 +174,17 @@
 	];
 
 	let {
+		search,
+		onSearch,
 		installedFamilyNames,
 		previewText,
 		onPreviewText,
 		onInstalled,
 		onToast
 	}: {
+		/** Typed into the title bar, which is the only search box in the window. */
+		search: string;
+		onSearch: (value: string) => void;
 		installedFamilyNames: string[];
 		previewText: string;
 		onPreviewText: (value: string) => void;
@@ -194,7 +198,6 @@
 	let details = $state<GoogleFontFamilyDetails | null>(null);
 	let selectedFamilyId = $state<string | null>(null);
 	let selectedArtifactIds = $state<string[]>([]);
-	let search = $state('');
 	let category = $state('all');
 	let subset = $state('all');
 	let technology = $state('all');
@@ -220,8 +223,10 @@
 	/** The weight the loaded file actually draws, which a static family may round off. */
 	let renderWeights = $state<Record<string, number>>({});
 	let discoverScroll = $state<HTMLElement>();
-	let discoverControls = $state<HTMLElement>();
-	let discoverControlsElevated = $state(false);
+	let toolbarElevated = $state(false);
+	let previewTextInput = $state<HTMLInputElement>();
+	/** The query the list was last loaded for, so a search reloads it once it settles. */
+	let searchedFor: string | null = null;
 	let installDialog = $state<HTMLDialogElement>();
 	let removalDialog = $state<HTMLDialogElement>();
 	let searchTimer: ReturnType<typeof setTimeout> | undefined;
@@ -313,6 +318,19 @@
 				});
 		}
 		void loadCatalogue(true);
+	});
+
+	// The query arrives from the title bar. The first run only notes it, since onMount loads the
+	// list anyway; after that a change reloads once typing pauses.
+	$effect(() => {
+		const query = search;
+		if (searchedFor === null || query === searchedFor) {
+			searchedFor = query;
+			return;
+		}
+		searchedFor = query;
+		if (searchTimer) clearTimeout(searchTimer);
+		searchTimer = setTimeout(() => void loadCatalogue(true), 220);
 	});
 
 	$effect(() => {
@@ -460,12 +478,6 @@
 		});
 	}
 
-	function updateSearch(value: string) {
-		search = value;
-		if (searchTimer) clearTimeout(searchTimer);
-		searchTimer = setTimeout(() => void loadCatalogue(true), 220);
-	}
-
 	function updateFilter(key: FilterKey, value: string) {
 		if (key === 'category') category = value;
 		if (key === 'subset') subset = value;
@@ -489,7 +501,9 @@
 
 	function resetAll() {
 		if (searchTimer) clearTimeout(searchTimer);
-		search = '';
+		// Noted first, so the search effect does not load the list a second time.
+		searchedFor = '';
+		onSearch('');
 		category = 'all';
 		subset = 'all';
 		technology = 'all';
@@ -725,13 +739,17 @@
 		return specimenMode === 'names' ? family.family : previewText.trim() || family.family;
 	}
 
+	// The toolbar is the first thing in the view, so it is lifted as soon as anything scrolls under it.
 	function handleDiscoverScroll(event: Event) {
-		const scrollContainer = event.currentTarget as HTMLElement;
-		const elevated = isStickySurfaceElevated(
-			scrollContainer.scrollTop,
-			discoverControls?.offsetTop ?? Number.POSITIVE_INFINITY
-		);
-		if (elevated !== discoverControlsElevated) discoverControlsElevated = elevated;
+		const elevated = (event.currentTarget as HTMLElement).scrollTop > 0;
+		if (elevated !== toolbarElevated) toolbarElevated = elevated;
+	}
+
+	/** The text field only exists in this mode, so choosing it is also asking to type. */
+	async function useOwnText() {
+		specimenMode = 'custom';
+		await tick();
+		previewTextInput?.focus();
 	}
 
 	function toggleArtifact(artifactId: string) {
@@ -910,53 +928,20 @@
 	aria-labelledby="discover-title"
 	onscroll={handleDiscoverScroll}
 >
-	<header class="discover-header">
-		<div>
-			<h1 id="discover-title">Discover open fonts</h1>
-			<p>
-				{page?.total.toLocaleString() ?? '—'} families from the trusted Google Fonts catalogue
-			</p>
-		</div>
-		<div class="source-status">
-			<span class:native={nativeMode}></span>
-			<div>
-				<strong>{nativeMode ? 'Secure desktop catalogue' : 'Browser fixture'}</strong>
-				<small>{page?.snapshot ?? 'Reading source snapshot'}</small>
+	<!-- One sticky block, laid out like the library's. The search box is the title bar's. -->
+	<header class:is-elevated={toolbarElevated} class="view-toolbar sticky-control-surface">
+		<div class="toolbar-row">
+			<div class="toolbar-title">
+				<h1 id="discover-title">Discover</h1>
+				<p class="catalogue-summary" aria-live="polite">
+					{#if page}
+						{page.total.toLocaleString()}
+						{page.total === 1 ? 'family' : 'families'} from Google Fonts
+					{:else}
+						Reading the Google Fonts catalogue…
+					{/if}
+				</p>
 			</div>
-		</div>
-	</header>
-
-	{#if !nativeMode}
-		<div class="desktop-notice" role="note">
-			<Icon name="alert" size={15} />
-			<span>Run <code>pnpm desktop</code> to download real previews or install fonts.</span>
-		</div>
-	{/if}
-
-	{#if recoveryNotice}
-		<div class="desktop-notice" role="note">
-			<Icon name="alert" size={15} />
-			<span>{recoveryNotice}</span>
-		</div>
-	{/if}
-
-	<section
-		bind:this={discoverControls}
-		class:is-elevated={discoverControlsElevated}
-		class="discover-controls sticky-control-surface"
-		aria-label="Discover controls"
-	>
-		<div class="primary-toolbar">
-			<label class="search-control">
-				<span class="sr-only">Search</span>
-				<Icon name="search" size={15} />
-				<input
-					type="search"
-					placeholder="Families, scripts, licences"
-					value={search}
-					oninput={(event) => updateSearch(event.currentTarget.value)}
-				/>
-			</label>
 			<div class="filter-strip">
 				<FilterPopover
 					id="discover-filters"
@@ -968,6 +953,7 @@
 					id="discover-sort"
 					label="Sort"
 					value={sort}
+					defaultValue={DEFAULT_SORT}
 					options={SORT_OPTIONS}
 					onChange={(value) => updateFilter('sort', value)}
 				/>
@@ -986,28 +972,20 @@
 						</button>
 					{/each}
 				</div>
-				<button
-					type="button"
-					class="reset-action"
-					disabled={!hasResettableState}
-					onclick={resetAll}>Reset all</button
-				>
 			</div>
+			<!-- Where the list comes from is a trust signal, so it stays; the snapshot is a hover away. -->
+			<span
+				class:native={nativeMode}
+				class="source-status"
+				title={page?.snapshot ?? 'Reading source snapshot'}
+			>
+				<span class="source-dot"></span>
+				{nativeMode ? 'Secure desktop catalogue' : 'Browser fixture'}
+			</span>
 		</div>
 
-		<div class="specimen-toolbar">
-			<label class="preview-text-control">
-				<span class="sr-only">Preview text</span>
-				<Icon name="font" size={15} />
-				<input
-					type="text"
-					value={previewText}
-					placeholder="Type a shared specimen"
-					disabled={specimenMode === 'names'}
-					oninput={(event) => onPreviewText(event.currentTarget.value)}
-				/>
-			</label>
-			<div class="specimen-modes" role="group" aria-label="Specimen text mode">
+		<div class="toolbar-row specimen-row">
+			<div class="specimen-modes" role="group" aria-label="Specimen text">
 				<button
 					type="button"
 					class:active={specimenMode === 'names'}
@@ -1018,9 +996,21 @@
 					type="button"
 					class:active={specimenMode === 'custom'}
 					aria-pressed={specimenMode === 'custom'}
-					onclick={() => (specimenMode = 'custom')}>Your text</button
+					onclick={() => void useOwnText()}>Your text</button
 				>
 			</div>
+			{#if specimenMode === 'custom'}
+				<label class="preview-text-control">
+					<span class="sr-only">Preview text</span>
+					<input
+						bind:this={previewTextInput}
+						type="text"
+						value={previewText}
+						placeholder="Type something to preview"
+						oninput={(event) => onPreviewText(event.currentTarget.value)}
+					/>
+				</label>
+			{/if}
 			<RangeSlider
 				label="Size"
 				value={specimenSize}
@@ -1044,15 +1034,27 @@
 					showWeightNotes();
 				}}
 			/>
+			{#if hasResettableState}
+				<button type="button" class="reset-action" onclick={resetAll}>Reset all</button>
+			{/if}
 		</div>
-	</section>
+	</header>
+
+	{#if !nativeMode}
+		<div class="desktop-notice" role="note">
+			<Icon name="alert" size={15} />
+			<span>Run <code>pnpm desktop</code> to download real previews or install fonts.</span>
+		</div>
+	{/if}
+
+	{#if recoveryNotice}
+		<div class="desktop-notice" role="note">
+			<Icon name="alert" size={15} />
+			<span>{recoveryNotice}</span>
+		</div>
+	{/if}
 
 	<div class="specimen-feed" style={`--specimen-size: ${specimenSize}px`}>
-		<div class="catalogue-heading">
-			<strong>{page?.total.toLocaleString() ?? 0} families</strong>
-			<span>Names render in their own typeface as they enter the window</span>
-		</div>
-
 		{#if loadingCatalogue && !families.length}
 			<div class="specimen-list" aria-label="Loading font families">
 				{#each SKELETON_ROWS as row (row)}
@@ -1103,11 +1105,9 @@
 								<span class:managed={family.installed} class="availability-label">
 									<span></span>{family.installed ? 'Managed' : 'Available'}
 								</span>
-								<span class="open-label">
-									{selectedFamilyId === family.id
-										? 'Close details'
-										: 'Open family'}
-									<Icon name="chevron" size={13} />
+								<!-- The row says it opens through aria-expanded; the chevron is the visible cue. -->
+								<span class="open-label" aria-hidden="true">
+									<Icon name="chevron" size={14} />
 								</span>
 							</span>
 
@@ -1394,81 +1394,33 @@
 		background: var(--color-surface);
 	}
 
-	.discover-header {
-		display: flex;
-		width: 100%;
-		min-width: 0;
-		flex: none;
-		align-items: center;
-		justify-content: space-between;
-		gap: var(--space-2xl);
-		padding: 18px 24px 14px;
-		border-bottom: 1px solid var(--color-border);
-		background: var(--color-surface);
-	}
-
-	.discover-header > div:first-child {
-		min-width: 0;
-	}
-
 	h1,
 	h2,
 	p {
 		margin-top: 0;
 	}
 
-	.discover-header h1 {
-		margin-bottom: 4px;
-		font-size: var(--text-heading);
-		letter-spacing: -0.03em;
-	}
-
-	.discover-header p {
-		margin-bottom: 0;
-		color: var(--color-muted);
-		font-size: var(--text-body-sm);
-	}
-
 	.source-status {
-		display: flex;
-		min-width: 210px;
+		display: inline-flex;
 		flex: none;
 		align-items: center;
-		gap: 9px;
+		gap: 7px;
+		margin-left: auto;
+		color: var(--color-muted);
+		font-size: var(--text-label);
+		white-space: nowrap;
 	}
 
-	.source-status > span {
-		width: 8px;
-		height: 8px;
+	.source-dot {
+		width: 7px;
+		height: 7px;
 		flex: none;
 		border-radius: 50%;
 		background: var(--color-warning);
 	}
 
-	.source-status > span.native {
+	.source-status.native .source-dot {
 		background: var(--color-success);
-	}
-
-	.source-status div {
-		display: grid;
-		min-width: 0;
-		gap: 2px;
-	}
-
-	.source-status strong,
-	.source-status small {
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-	}
-
-	.source-status strong {
-		font-size: var(--text-label);
-	}
-
-	.source-status small {
-		color: var(--color-subtle);
-		font-size: var(--text-micro);
 	}
 
 	.desktop-notice {
@@ -1487,194 +1439,6 @@
 		font-size: inherit;
 	}
 
-	.discover-controls {
-		position: sticky;
-		top: 0;
-		z-index: var(--z-sticky);
-		width: 100%;
-		min-width: 0;
-		flex: none;
-	}
-
-	.primary-toolbar {
-		display: flex;
-		width: 100%;
-		min-width: 0;
-		align-items: center;
-		gap: var(--space-md);
-		padding: 10px 24px;
-		border-bottom: 1px solid var(--color-border);
-	}
-
-	.search-control,
-	.preview-text-control {
-		display: grid;
-		min-width: 0;
-		grid-template-columns: auto minmax(0, 1fr);
-		align-items: center;
-		gap: var(--space-sm);
-		padding-left: 10px;
-		border: 1px solid var(--color-border);
-		border-radius: var(--radius-md);
-		color: var(--color-subtle);
-		background: var(--color-control);
-		font-size: var(--text-micro);
-	}
-
-	.search-control:focus-within,
-	.preview-text-control:focus-within {
-		border-color: var(--focus-ring-border);
-	}
-
-	.search-control:has(input:focus-visible),
-	.preview-text-control:has(input:focus-visible) {
-		outline: 2px solid var(--focus-ring);
-		outline-offset: 2px;
-	}
-
-	.search-control input,
-	.preview-text-control input {
-		width: 100%;
-		height: 38px;
-		min-width: 0;
-		border: 0;
-		outline: 0;
-		color: var(--color-text);
-		background: transparent;
-		font-size: var(--text-label);
-	}
-
-	.search-control input::placeholder,
-	.preview-text-control input::placeholder {
-		color: var(--color-muted);
-	}
-
-	.preview-text-control input:disabled {
-		color: var(--color-subtle);
-	}
-
-	.search-control {
-		flex: 0 1 380px;
-	}
-
-	.filter-strip {
-		display: flex;
-		min-width: 0;
-		flex: 1 1 auto;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: var(--space-sm);
-	}
-
-	.filter-strip :global(.filter-control) {
-		min-width: 0;
-		flex: none;
-	}
-
-	.specimen-toolbar {
-		display: flex;
-		width: 100%;
-		min-width: 0;
-		align-items: center;
-		gap: var(--space-md);
-		padding: 10px 24px;
-		border-bottom: 1px solid var(--color-border);
-	}
-
-	.preview-text-control {
-		width: min(340px, 30vw);
-		flex: none;
-	}
-
-	.specimen-modes {
-		display: inline-flex;
-		flex: none;
-		padding: 2px;
-		border: 1px solid var(--color-border);
-		border-radius: var(--radius-md);
-		background: var(--color-control);
-	}
-
-	.specimen-modes button {
-		height: 32px;
-		padding: 0 10px;
-		border: 0;
-		border-radius: var(--radius-sm);
-		color: var(--color-muted);
-		background: transparent;
-		font-size: var(--text-label);
-		font-weight: 650;
-		cursor: pointer;
-	}
-
-	.specimen-modes button:hover {
-		color: var(--color-text);
-	}
-
-	.specimen-modes button.active {
-		color: var(--color-text);
-		background: var(--color-selected);
-	}
-
-	/* The chips take their own line rather than shrink into illegibility: they are the
-	   only place an active filter is named now that the trigger just shows a count. */
-	.active-filter-summary {
-		display: flex;
-		min-width: 0;
-		flex: 1 1 260px;
-		align-items: center;
-		gap: 6px;
-		overflow-x: auto;
-		scrollbar-width: none;
-	}
-
-	/* With no chips the region still has to exist for its live announcements, but it must
-	   not claim a 260px basis and push Reset all onto a line of its own. */
-	.active-filter-summary.empty {
-		flex: 0 0 0;
-	}
-
-	.active-filter-summary button {
-		display: inline-flex;
-		height: 28px;
-		flex: none;
-		align-items: center;
-		gap: 5px;
-		padding: 0 8px;
-		border: 1px solid var(--color-border);
-		border-radius: var(--radius-shell);
-		color: var(--color-muted);
-		background: var(--color-control);
-		font-size: var(--text-micro);
-		cursor: pointer;
-	}
-
-	.active-filter-summary button:hover {
-		color: var(--color-text);
-		border-color: var(--color-subtle);
-	}
-
-	.reset-action {
-		height: 34px;
-		flex: none;
-		margin-left: auto;
-		padding: 0;
-		border: 0;
-		color: var(--color-muted);
-		background: transparent;
-		font-size: var(--text-label);
-		font-weight: 650;
-		cursor: pointer;
-	}
-
-	.reset-action:hover:not(:disabled) {
-		color: var(--color-text);
-	}
-
-	.reset-action:disabled {
-		opacity: 0.45;
-	}
-
 	.specimen-feed {
 		container-type: inline-size;
 		width: 100%;
@@ -1685,28 +1449,9 @@
 		background: var(--color-surface);
 	}
 
-	.catalogue-heading {
-		display: flex;
-		height: 40px;
-		align-items: center;
-		justify-content: space-between;
-		gap: var(--space-lg);
-		padding: 0 24px;
-		border-bottom: 1px solid var(--color-border);
-		color: var(--color-subtle);
-		background: var(--color-panel);
-		font-size: var(--text-micro);
-	}
-
-	.catalogue-heading strong {
-		color: var(--color-text);
-		font-size: var(--text-label);
-		font-variant-numeric: tabular-nums;
-	}
-
 	.specimen-entry {
 		content-visibility: auto;
-		contain-intrinsic-size: 250px;
+		contain-intrinsic-size: auto 170px;
 		border-bottom: 1px solid var(--color-border);
 		background: var(--color-surface);
 		transition: background var(--motion-fast);
@@ -1733,18 +1478,25 @@
 	}
 
 	.family-line {
-		display: grid;
-		min-height: 45px;
-		grid-template-columns: minmax(150px, 1fr) repeat(4, auto) auto auto;
+		display: flex;
+		min-height: 40px;
 		align-items: center;
-		gap: clamp(10px, 1.35vw, 22px);
+		gap: clamp(10px, 1.4vw, 22px);
 		padding: 0 24px;
+		overflow: hidden;
 		color: var(--color-subtle);
 		font-family: Geist, 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
 		font-size: var(--text-micro);
 	}
 
+	.family-line > span {
+		flex: none;
+		white-space: nowrap;
+	}
+
 	.family-line > strong {
+		min-width: 0;
+		flex: 0 1 auto;
 		overflow: hidden;
 		color: var(--color-text);
 		font-size: var(--text-label);
@@ -1778,7 +1530,7 @@
 	}
 
 	.open-label {
-		justify-self: end;
+		margin-left: auto;
 		color: var(--color-muted);
 		font-weight: 650;
 	}
@@ -1794,9 +1546,9 @@
 	.specimen-canvas {
 		position: relative;
 		display: flex;
-		min-height: calc(var(--specimen-size) * 1.2 + 56px);
+		min-height: calc(var(--specimen-size) * 1.2 + 12px);
 		align-items: center;
-		padding: 22px 64px 28px;
+		padding: 0 24px 12px;
 		overflow: hidden;
 	}
 
@@ -2197,10 +1949,6 @@
 	}
 
 	@container (max-width: 980px) {
-		.family-line {
-			grid-template-columns: minmax(140px, 1fr) repeat(3, auto) auto auto;
-		}
-
 		.family-line > span:nth-of-type(4) {
 			display: none;
 		}
@@ -2210,46 +1958,8 @@
 		}
 	}
 
-	@media (max-width: 1240px) {
-		.primary-toolbar {
-			flex-wrap: wrap;
-			gap: var(--space-sm);
-		}
-
-		.search-control {
-			flex: 1 1 100%;
-		}
-
-		.filter-strip {
-			width: 100%;
-		}
-
-		.preview-text-control {
-			width: min(310px, 32vw);
-		}
-	}
-
 	@media (max-width: 900px) {
-		.discover-header {
-			padding-inline: 18px;
-		}
-
-		.primary-toolbar,
-		.specimen-toolbar {
-			padding-inline: 18px;
-		}
-
-		.specimen-toolbar {
-			flex-wrap: wrap;
-		}
-
-		.preview-text-control {
-			width: auto;
-			flex: 1 1 260px;
-		}
-
 		.family-line {
-			grid-template-columns: minmax(140px, 1fr) auto auto auto;
 			padding-inline: 18px;
 		}
 
@@ -2260,8 +1970,7 @@
 		}
 
 		.specimen-canvas {
-			min-height: 160px;
-			padding-inline: 38px;
+			padding-inline: 18px;
 		}
 
 		.artifact-list {
@@ -2275,31 +1984,7 @@
 	}
 
 	@media (max-width: 620px) {
-		.discover-header {
-			align-items: flex-start;
-			flex-direction: column;
-			gap: var(--space-md);
-		}
-
-		.source-status {
-			width: 100%;
-		}
-
-		.primary-toolbar,
-		.specimen-toolbar {
-			padding-inline: 12px;
-		}
-
-		.catalogue-heading {
-			padding-inline: 14px;
-		}
-
-		.catalogue-heading > span {
-			display: none;
-		}
-
 		.family-line {
-			grid-template-columns: minmax(110px, 1fr) auto;
 			padding-inline: 14px;
 		}
 
@@ -2307,13 +1992,8 @@
 			display: none;
 		}
 
-		.open-label {
-			font-size: 0;
-		}
-
 		.specimen-canvas {
-			min-height: 138px;
-			padding: 18px 22px 24px;
+			padding-inline: 14px;
 		}
 
 		.specimen-text {

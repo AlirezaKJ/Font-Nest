@@ -1,9 +1,14 @@
 <script lang="ts">
+	import { tick } from 'svelte';
 	import { slide } from 'svelte/transition';
 	import { quintOut } from 'svelte/easing';
 
 	import { type LibraryFilterKey, activeFiltersFrom, formatValues } from '$lib/library/filters';
-	import { PAGE_SIZE, type LibrarySettings } from '$lib/library/settings.svelte';
+	import {
+		DEFAULT_SORT_ORDER,
+		PAGE_SIZE,
+		type LibrarySettings
+	} from '$lib/library/settings.svelte';
 	import type { FontCatalogue } from '$lib/bindings/FontCatalogue';
 	import type { FontFamilySummary } from '$lib/bindings/FontFamilySummary';
 	import type { ContextMenuRequest } from '$lib/context-menu/types';
@@ -28,7 +33,6 @@
 		substituteWeightNote as substituteWeightNoteFor,
 		weightRange
 	} from '$lib/library/specimen';
-	import { isStickySurfaceElevated } from '$lib/sticky-surface';
 	import { weightName } from '$lib/fonts/weights';
 
 	let {
@@ -148,13 +152,24 @@
 
 	// These belong to the view and go with it: the list unmounts when another view is shown, which
 	// is also what puts the sticky header back to rest.
-	let libraryControlsElement = $state<HTMLElement>();
-	let libraryControlsElevated = $state(false);
+	let toolbarElevated = $state(false);
+	let previewTextInput = $state<HTMLInputElement>();
 	let weightNotesVisible = $state(false);
 	let weightNoteTimer: ReturnType<typeof setTimeout> | undefined;
 
 	let activeFilters = $derived(activeFiltersFrom(filterGroups));
 	let renderedFamilies = $derived(filteredFamilies.slice(0, library.displayLimit));
+	// The search lives in the title bar, so this count is what says a search is narrowing the list.
+	let narrowed = $derived(
+		catalogue !== null && filteredFamilies.length !== catalogue.familyCount
+	);
+
+	/** The text field only exists in this mode, so choosing it is also asking to type. */
+	async function useOwnText() {
+		library.specimenMode = 'custom';
+		await tick();
+		previewTextInput?.focus();
+	}
 
 	function familyPreviewStyle(family: FontFamilySummary): string {
 		return familyPreviewStyleFor(family, library.specimenWeight);
@@ -182,13 +197,10 @@
 		weightNoteTimer = setTimeout(() => (weightNotesVisible = false), WEIGHT_NOTE_LINGER_MS);
 	}
 
+	// The toolbar is the first thing in the view, so it is lifted as soon as anything scrolls under it.
 	function handleLibraryScroll(event: Event) {
-		const scrollContainer = event.currentTarget as HTMLElement;
-		const elevated = isStickySurfaceElevated(
-			scrollContainer.scrollTop,
-			libraryControlsElement?.offsetTop ?? Number.POSITIVE_INFINITY
-		);
-		if (elevated !== libraryControlsElevated) libraryControlsElevated = elevated;
+		const elevated = (event.currentTarget as HTMLElement).scrollTop > 0;
+		if (elevated !== toolbarElevated) toolbarElevated = elevated;
 	}
 
 	function handleRowKeydown(event: KeyboardEvent, index: number) {
@@ -214,67 +226,32 @@
 	bind:this={libraryScrollElement}
 	onscroll={handleLibraryScroll}
 >
-	<header class="library-header">
-		<div class="header-lead">
-			<h1 id="library-title">Your fonts</h1>
-			<p class="catalogue-summary">
-				{#if catalogue}
-					{catalogue.familyCount.toLocaleString()} families · {catalogue.faceCount.toLocaleString()}
-					faces{#if catalogueMode === 'native'}
-						· scanned in {catalogue.scanDurationMs.toLocaleString()}
-						ms{/if}
-				{:else if loading}
-					Reading the installed font catalogue…
-				{:else}
-					Catalogue unavailable
-				{/if}
-			</p>
-		</div>
-		<div class="header-actions">
-			<button type="button" class="secondary-action" onclick={onImport}>
-				<Icon name="plus" size={16} />
-				<span>Import fonts</span>
-			</button>
-			<button type="button" class="primary-action" onclick={onPreviewFile}>
-				<svg
-					viewBox="0 0 24 24"
-					fill="none"
-					stroke="currentColor"
-					stroke-width="1.7"
-					stroke-linecap="round"
-					stroke-linejoin="round"
-					aria-hidden="true"
-					width="16"
-					height="16"
+	<!-- One sticky block: what is listed and how it is ordered, then how it is drawn. The search
+	     box is the title bar's; a second one here only ever repeated it. -->
+	<header class:is-elevated={toolbarElevated} class="view-toolbar sticky-control-surface">
+		<div class="toolbar-row">
+			<div class="toolbar-title">
+				<h1 id="library-title">Your fonts</h1>
+				<p
+					class="catalogue-summary"
+					aria-live="polite"
+					title={catalogue && catalogueMode === 'native'
+						? `Scanned in ${catalogue.scanDurationMs.toLocaleString()} ms`
+						: undefined}
 				>
-					<path d="M12 15.5V4.75M8.25 8.5 12 4.75l3.75 3.75" />
-					<path
-						d="M5 14.5v3.25A1.75 1.75 0 0 0 6.75 19.5h10.5A1.75 1.75 0 0 0 19 17.75V14.5"
-					/>
-				</svg>
-				<span>Preview a font</span>
-			</button>
-		</div>
-	</header>
-
-	<section
-		bind:this={libraryControlsElement}
-		class:is-elevated={libraryControlsElevated}
-		class="library-controls sticky-control-surface"
-		aria-label="Library controls"
-	>
-		<div class="primary-toolbar">
-			<label class="search-control">
-				<span class="sr-only">Search</span>
-				<Icon name="search" size={15} />
-				<input
-					data-font-search
-					type="search"
-					placeholder="Families, styles, origins"
-					value={library.search}
-					oninput={(event) => library.setSearch(event.currentTarget.value)}
-				/>
-			</label>
+					{#if catalogue && narrowed}
+						{filteredFamilies.length.toLocaleString()} of {catalogue.familyCount.toLocaleString()}
+						families
+					{:else if catalogue}
+						{catalogue.familyCount.toLocaleString()} families · {catalogue.faceCount.toLocaleString()}
+						faces
+					{:else if loading}
+						Reading installed fonts…
+					{:else}
+						Catalogue unavailable
+					{/if}
+				</p>
+			</div>
 			<div class="filter-strip">
 				<FilterPopover
 					id="library-filters"
@@ -286,6 +263,7 @@
 					id="library-sort"
 					label="Sort"
 					value={library.sortOrder}
+					defaultValue={DEFAULT_SORT_ORDER}
 					options={SORT_OPTIONS}
 					onChange={(value) => library.setFilter('sort', value)}
 				/>
@@ -304,28 +282,35 @@
 						</button>
 					{/each}
 				</div>
+			</div>
+			<div class="header-actions">
+				<!-- Importing is the quieter of the two: previewing a file changes nothing, and
+				     installing one should not be the louder invitation of the pair. -->
 				<button
 					type="button"
-					class="reset-action"
-					disabled={!library.isDirty}
-					onclick={() => library.reset()}>Reset all</button
+					class="secondary-action"
+					aria-label="Import fonts"
+					title="Import fonts"
+					onclick={onImport}
 				>
+					<Icon name="plus" size={15} />
+					<span>Import</span>
+				</button>
+				<button
+					type="button"
+					class="primary-action"
+					aria-label="Preview a font"
+					title="Preview a font without installing it"
+					onclick={onPreviewFile}
+				>
+					<Icon name="upload" size={15} />
+					<span>Preview a font</span>
+				</button>
 			</div>
 		</div>
 
-		<div class="specimen-toolbar">
-			<label class="preview-text-control">
-				<span class="sr-only">Preview text</span>
-				<Icon name="font" size={15} />
-				<input
-					type="text"
-					value={previewText}
-					placeholder="Type a shared specimen"
-					disabled={library.specimenMode === 'names'}
-					oninput={(event) => onSetPreviewText(event.currentTarget.value)}
-				/>
-			</label>
-			<div class="specimen-modes" role="group" aria-label="Specimen text mode">
+		<div class="toolbar-row specimen-row">
+			<div class="specimen-modes" role="group" aria-label="Specimen text">
 				<button
 					type="button"
 					class:active={library.specimenMode === 'names'}
@@ -336,9 +321,21 @@
 					type="button"
 					class:active={library.specimenMode === 'custom'}
 					aria-pressed={library.specimenMode === 'custom'}
-					onclick={() => (library.specimenMode = 'custom')}>Your text</button
+					onclick={() => void useOwnText()}>Your text</button
 				>
 			</div>
+			{#if library.specimenMode === 'custom'}
+				<label class="preview-text-control">
+					<span class="sr-only">Preview text</span>
+					<input
+						bind:this={previewTextInput}
+						type="text"
+						value={previewText}
+						placeholder="Type something to preview"
+						oninput={(event) => onSetPreviewText(event.currentTarget.value)}
+					/>
+				</label>
+			{/if}
 			<RangeSlider
 				label="Size"
 				value={library.specimenSize}
@@ -362,15 +359,16 @@
 					showWeightNotes();
 				}}
 			/>
+			<!-- Only there when there is something to put back. -->
+			{#if library.isDirty}
+				<button type="button" class="reset-action" onclick={() => library.reset()}
+					>Reset all</button
+				>
+			{/if}
 		</div>
-	</section>
+	</header>
 
 	<div class="specimen-feed" style={`--specimen-size: ${library.specimenSize}px`}>
-		<div class="catalogue-heading">
-			<strong>{filteredFamilies.length.toLocaleString()} families</strong>
-			<span>Rendered in the fonts installed on this computer</span>
-		</div>
-
 		{#if loading && !catalogue}
 			<div class="specimen-list" aria-label="Loading font families">
 				{#each SKELETON_ROWS as row (row)}
@@ -456,9 +454,10 @@
 										><Icon name="alert" size={12} /> Conflict</span
 									>
 								{/if}
-								<span class="open-label">
-									{selectedFamilyId === family.id ? 'Close' : 'Open family'}
-									<Icon name="chevron" size={13} />
+								<!-- The whole row opens the family and says so through aria-expanded;
+								     the chevron is the only visible cue it needs. -->
+								<span class="open-label" aria-hidden="true">
+									<Icon name="chevron" size={14} />
 								</span>
 							</span>
 							<span class="specimen-canvas" style={familyPreviewStyle(family)}>
@@ -600,293 +599,10 @@
 		background: var(--color-surface);
 	}
 
-	.library-header {
-		display: flex;
-		width: 100%;
-		min-width: 0;
-		flex: none;
-		align-items: center;
-		justify-content: space-between;
-		gap: var(--space-2xl);
-		padding: 18px 24px 14px;
-		border-bottom: 1px solid var(--color-border);
-		background: var(--color-surface);
-	}
-
-	.header-lead {
-		min-width: 0;
-	}
-
 	h1,
 	h2,
 	p {
 		margin-top: 0;
-	}
-
-	.library-header h1 {
-		margin: 3px 0 0;
-		font-size: var(--text-heading);
-		line-height: 1.15;
-		letter-spacing: -0.03em;
-		text-wrap: balance;
-	}
-
-	.catalogue-summary {
-		margin: 5px 0 0;
-		color: var(--color-muted);
-		font-size: var(--text-micro);
-		font-variant-numeric: tabular-nums;
-	}
-
-	.header-actions {
-		display: flex;
-		flex: none;
-		gap: var(--space-sm);
-	}
-
-	.primary-action {
-		display: inline-flex;
-		height: 36px;
-		align-items: center;
-		justify-content: center;
-		gap: 7px;
-		padding: 0 12px;
-		border: 1px solid var(--color-accent);
-		border-radius: var(--radius-md);
-		color: var(--color-accent-ink);
-		background: var(--color-accent);
-		font-size: var(--text-label);
-		font-weight: 650;
-		cursor: pointer;
-		transition:
-			background var(--motion-fast),
-			transform var(--motion-fast);
-	}
-
-	.primary-action:hover {
-		background: var(--color-accent-hover);
-	}
-
-	.primary-action:active {
-		transform: translateY(1px);
-	}
-
-	/* Importing is the quieter of the two: previewing a file changes nothing, and installing one
-	   should not be the louder invitation of the pair. */
-	.secondary-action {
-		display: inline-flex;
-		height: 36px;
-		align-items: center;
-		justify-content: center;
-		gap: 7px;
-		padding: 0 12px;
-		border: 1px solid var(--color-border);
-		border-radius: var(--radius-md);
-		color: var(--color-text);
-		background: var(--color-control);
-		font-size: var(--text-label);
-		font-weight: 650;
-		cursor: pointer;
-		transition:
-			background var(--motion-fast),
-			transform var(--motion-fast);
-	}
-
-	.secondary-action:hover {
-		background: var(--color-hover);
-	}
-
-	.secondary-action:active {
-		transform: translateY(1px);
-	}
-
-	/* Controls — shared vocabulary with the Discover view */
-	.library-controls {
-		position: sticky;
-		top: 0;
-		z-index: var(--z-sticky);
-		width: 100%;
-		min-width: 0;
-		flex: none;
-	}
-
-	.primary-toolbar {
-		display: flex;
-		width: 100%;
-		min-width: 0;
-		align-items: center;
-		gap: var(--space-md);
-		padding: 10px 24px;
-		border-bottom: 1px solid var(--color-border);
-	}
-
-	.search-control,
-	.preview-text-control {
-		display: grid;
-		min-width: 0;
-		grid-template-columns: auto minmax(0, 1fr);
-		align-items: center;
-		gap: var(--space-sm);
-		padding-left: 10px;
-		border: 1px solid var(--color-border);
-		border-radius: var(--radius-md);
-		color: var(--color-subtle);
-		background: var(--color-control);
-		font-size: var(--text-micro);
-	}
-
-	.search-control:focus-within,
-	.preview-text-control:focus-within {
-		border-color: var(--focus-ring-border);
-	}
-
-	.search-control:has(input:focus-visible),
-	.preview-text-control:has(input:focus-visible) {
-		outline: 2px solid var(--focus-ring);
-		outline-offset: 2px;
-	}
-
-	.search-control input,
-	.preview-text-control input {
-		width: 100%;
-		height: 38px;
-		min-width: 0;
-		border: 0;
-		outline: 0;
-		color: var(--color-text);
-		background: transparent;
-		font-size: var(--text-label);
-	}
-
-	.search-control input::placeholder,
-	.preview-text-control input::placeholder {
-		color: var(--color-muted);
-	}
-
-	.preview-text-control input:disabled {
-		color: var(--color-subtle);
-	}
-
-	.search-control {
-		flex: 0 1 380px;
-	}
-
-	.filter-strip {
-		display: flex;
-		min-width: 0;
-		flex: 1 1 auto;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: var(--space-sm);
-	}
-
-	.filter-strip :global(.filter-control) {
-		min-width: 0;
-		flex: none;
-	}
-
-	.specimen-toolbar {
-		display: flex;
-		width: 100%;
-		min-width: 0;
-		align-items: center;
-		gap: var(--space-md);
-		padding: 10px 24px;
-		border-bottom: 1px solid var(--color-border);
-	}
-
-	.preview-text-control {
-		width: min(340px, 30vw);
-		flex: none;
-	}
-
-	.specimen-modes {
-		display: inline-flex;
-		flex: none;
-		padding: 2px;
-		border: 1px solid var(--color-border);
-		border-radius: var(--radius-md);
-		background: var(--color-control);
-	}
-
-	.specimen-modes button {
-		height: 32px;
-		padding: 0 10px;
-		border: 0;
-		border-radius: var(--radius-sm);
-		color: var(--color-muted);
-		background: transparent;
-		font-size: var(--text-label);
-		font-weight: 650;
-		cursor: pointer;
-	}
-
-	.specimen-modes button:hover {
-		color: var(--color-text);
-	}
-
-	.specimen-modes button.active {
-		color: var(--color-text);
-		background: var(--color-selected);
-	}
-
-	/* The chips take their own line rather than shrink into illegibility: they are the
-	   only place an active filter is named now that the trigger just shows a count. */
-	.active-filter-summary {
-		display: flex;
-		min-width: 0;
-		flex: 1 1 260px;
-		align-items: center;
-		gap: 6px;
-		overflow-x: auto;
-		scrollbar-width: none;
-	}
-
-	/* With no chips the region still has to exist for its live announcements, but it must
-	   not claim a 260px basis and push Reset all onto a line of its own. */
-	.active-filter-summary.empty {
-		flex: 0 0 0;
-	}
-
-	.active-filter-summary button {
-		display: inline-flex;
-		height: 28px;
-		flex: none;
-		align-items: center;
-		gap: 5px;
-		padding: 0 8px;
-		border: 1px solid var(--color-border);
-		border-radius: var(--radius-shell);
-		color: var(--color-muted);
-		background: var(--color-control);
-		font-size: var(--text-micro);
-		cursor: pointer;
-	}
-
-	.active-filter-summary button:hover {
-		color: var(--color-text);
-		border-color: var(--color-subtle);
-	}
-
-	.reset-action {
-		height: 34px;
-		flex: none;
-		margin-left: auto;
-		padding: 0;
-		border: 0;
-		color: var(--color-muted);
-		background: transparent;
-		font-size: var(--text-label);
-		font-weight: 650;
-		cursor: pointer;
-	}
-
-	.reset-action:hover:not(:disabled) {
-		color: var(--color-text);
-	}
-
-	.reset-action:disabled {
-		opacity: 0.45;
 	}
 
 	/* Specimen feed */
@@ -900,29 +616,10 @@
 		background: var(--color-surface);
 	}
 
-	.catalogue-heading {
-		display: flex;
-		height: 40px;
-		align-items: center;
-		justify-content: space-between;
-		gap: var(--space-lg);
-		padding: 0 24px;
-		border-bottom: 1px solid var(--color-border);
-		color: var(--color-subtle);
-		background: var(--color-panel);
-		font-size: var(--text-micro);
-	}
-
-	.catalogue-heading strong {
-		color: var(--color-text);
-		font-size: var(--text-label);
-		font-variant-numeric: tabular-nums;
-	}
-
 	.specimen-entry {
 		position: relative;
 		content-visibility: auto;
-		contain-intrinsic-size: auto 230px;
+		contain-intrinsic-size: auto 170px;
 		border-bottom: 1px solid var(--color-border);
 		background: var(--color-surface);
 		transition: background var(--motion-fast);
@@ -950,7 +647,7 @@
 
 	.family-line {
 		display: flex;
-		min-height: 45px;
+		min-height: 40px;
 		align-items: center;
 		gap: clamp(10px, 1.4vw, 22px);
 		/* Right padding clears the save button, which sits over the row rather than
@@ -1021,11 +718,11 @@
 	   hover is unreachable by touch and easy to miss by keyboard. */
 	.row-save {
 		position: absolute;
-		top: 7px;
+		top: 5px;
 		right: 18px;
 		display: inline-flex;
-		width: 31px;
-		height: 31px;
+		width: 30px;
+		height: 30px;
 		align-items: center;
 		justify-content: center;
 		padding: 0;
@@ -1055,9 +752,9 @@
 	.specimen-canvas {
 		position: relative;
 		display: flex;
-		min-height: calc(var(--specimen-size) * 1.42 + 16px);
+		min-height: calc(var(--specimen-size) * 1.2 + 12px);
 		align-items: center;
-		padding: 14px 24px;
+		padding: 0 24px 12px;
 		overflow: hidden;
 	}
 
@@ -1105,8 +802,8 @@
 	}
 
 	.compact .specimen-canvas {
-		min-height: calc(var(--specimen-size) * 1.15 + 14px);
-		padding-block: 12px;
+		min-height: calc(var(--specimen-size) * 0.86 + 8px);
+		padding-bottom: 8px;
 	}
 
 	.compact .specimen-text {
@@ -1120,7 +817,7 @@
 
 	.loading-meta {
 		display: flex;
-		height: 45px;
+		height: 40px;
 		align-items: center;
 		gap: 16px;
 		padding: 0 24px;
@@ -1433,47 +1130,6 @@
 	}
 
 	@media (max-width: 700px) {
-		.library-header {
-			padding: 16px 16px 12px;
-		}
-
-		.primary-action {
-			width: 36px;
-			padding: 0;
-		}
-
-		.primary-action span {
-			display: none;
-		}
-
-		.primary-toolbar,
-		.specimen-toolbar {
-			padding-inline: 16px;
-		}
-
-		.primary-toolbar {
-			flex-wrap: wrap;
-			gap: var(--space-sm);
-		}
-
-		.search-control {
-			flex: 1 1 100%;
-		}
-
-		.filter-strip {
-			width: 100%;
-		}
-
-		.specimen-toolbar {
-			flex-wrap: wrap;
-		}
-
-		.preview-text-control {
-			width: auto;
-			flex: 1 1 240px;
-		}
-
-		.catalogue-heading,
 		.family-line,
 		.specimen-canvas,
 		.family-details {
@@ -1498,80 +1154,5 @@
 			grid-template-columns: 1fr;
 			gap: 4px;
 		}
-	}
-
-	@media (max-width: 520px) {
-		.catalogue-summary {
-			max-width: 32ch;
-		}
-
-		.catalogue-heading > span {
-			display: none;
-		}
-	}
-
-	.library-header {
-		display: flex;
-		width: 100%;
-		min-width: 0;
-		flex: none;
-		align-items: center;
-		justify-content: space-between;
-		gap: var(--space-2xl);
-		padding: 18px 24px 14px;
-		border-bottom: 1px solid var(--color-border);
-		background: var(--color-surface);
-	}
-
-	.header-lead {
-		min-width: 0;
-	}
-
-	.library-header h1 {
-		margin: 0;
-		font-size: var(--text-heading);
-		line-height: 1.15;
-		letter-spacing: -0.03em;
-		text-wrap: balance;
-	}
-
-	.catalogue-summary {
-		margin: 5px 0 0;
-		color: var(--color-muted);
-		font-size: var(--text-micro);
-		font-variant-numeric: tabular-nums;
-	}
-
-	.header-actions {
-		display: flex;
-		flex: none;
-		gap: var(--space-sm);
-	}
-
-	.primary-action {
-		display: inline-flex;
-		height: 36px;
-		align-items: center;
-		justify-content: center;
-		gap: 7px;
-		padding: 0 12px;
-		border: 1px solid var(--color-accent);
-		border-radius: var(--radius-md);
-		color: var(--color-accent-ink);
-		background: var(--color-accent);
-		font-size: var(--text-label);
-		font-weight: 650;
-		cursor: pointer;
-		transition:
-			background var(--motion-fast),
-			transform var(--motion-fast);
-	}
-
-	.primary-action:hover {
-		background: var(--color-accent-hover);
-	}
-
-	.primary-action:active {
-		transform: translateY(1px);
 	}
 </style>

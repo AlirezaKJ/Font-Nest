@@ -62,35 +62,31 @@
 </script>
 
 <section class="patch-notes-view" aria-labelledby="patch-notes-title">
-	<header class="view-heading">
-		<div>
-			<p class="section-label">Release notes</p>
-			<h1 id="patch-notes-title">What's new</h1>
-			<p class="lede">
-				Every change that shipped in FontNest, newest first.
-				{#if currentVersion}
-					You're running <strong>{currentVersion}</strong>.
-				{/if}
-			</p>
+	<!-- Where the notes came from used to be a band of its own under the header; it is one clause. -->
+	<header class="view-toolbar static">
+		<div class="toolbar-row">
+			<div class="toolbar-title">
+				<h1 id="patch-notes-title">What's new</h1>
+				<p class="catalogue-summary" aria-live="polite">
+					{#if currentVersion}
+						You're running <strong>{currentVersion}</strong> ·
+					{/if}
+					{$releaseNotes.source === 'remote'
+						? 'Up to date with the FontNest release feed'
+						: 'Showing the notes bundled with this build'}
+				</p>
+			</div>
+			<button
+				type="button"
+				class="recheck"
+				disabled={$releaseNotes.status === 'loading'}
+				onclick={() => void loadReleaseNotes(true)}
+			>
+				<Icon name="refresh" size={15} />
+				<span>{$releaseNotes.status === 'loading' ? 'Checking…' : 'Check again'}</span>
+			</button>
 		</div>
-		<button
-			type="button"
-			class="recheck"
-			disabled={$releaseNotes.status === 'loading'}
-			onclick={() => void loadReleaseNotes(true)}
-		>
-			<Icon name="refresh" size={15} />
-			<span>{$releaseNotes.status === 'loading' ? 'Checking…' : 'Check again'}</span>
-		</button>
 	</header>
-
-	<div class="feed-source" aria-live="polite">
-		{#if $releaseNotes.source === 'remote'}
-			<Icon name="check" size={14} /> Up to date with the FontNest release feed.
-		{:else}
-			<Icon name="library" size={14} /> Showing the notes bundled with this build.
-		{/if}
-	</div>
 
 	<div class="notes-content">
 		{#if loading}
@@ -171,47 +167,14 @@
 		background: var(--color-surface);
 	}
 
-	.view-heading {
-		display: flex;
-		align-items: flex-start;
-		justify-content: space-between;
-		gap: var(--space-xl);
-		padding: 24px 28px 20px;
-		border-bottom: 1px solid var(--color-border);
-	}
-
-	.section-label {
-		margin: 0;
-		color: var(--color-subtle);
-		font-size: var(--text-micro);
-		font-weight: 650;
-		letter-spacing: 0.045em;
-		text-transform: uppercase;
-	}
-
-	h1 {
-		margin: 5px 0 0;
-		font-size: var(--text-heading);
-		line-height: 1.2;
-		letter-spacing: -0.03em;
-	}
-
-	.lede {
-		max-width: 64ch;
-		margin: 7px 0 0;
-		color: var(--color-muted);
-		font-size: var(--text-body-sm);
-		line-height: 1.5;
-	}
-
-	.lede strong {
+	.catalogue-summary strong {
 		color: var(--color-text);
 		font-variant-numeric: tabular-nums;
 	}
 
 	.recheck {
 		display: inline-flex;
-		height: 34px;
+		height: 32px;
 		flex: none;
 		align-items: center;
 		gap: 7px;
@@ -237,20 +200,9 @@
 		opacity: 0.58;
 	}
 
-	.feed-source {
-		display: flex;
-		align-items: center;
-		gap: 7px;
-		padding: 10px 28px;
-		border-bottom: 1px solid var(--color-border);
-		color: var(--color-subtle);
-		background: var(--color-panel);
-		font-size: var(--text-micro);
-	}
-
 	.notes-content {
 		max-width: 920px;
-		padding: 8px 28px 48px;
+		padding: 8px 24px 48px;
 	}
 
 	.release-list {
@@ -484,8 +436,6 @@
 	}
 
 	@media (max-width: 700px) {
-		.view-heading,
-		.feed-source,
 		.notes-content {
 			padding-right: 18px;
 			padding-left: 18px;
