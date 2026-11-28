@@ -13,3 +13,6 @@ bun.lockb
 
 # Vendored Claude Code skills, kept byte-for-byte as upstream wrote them
 /.claude/skills/
+
+# Written by the impeccable design tool, in its own format
+/.impeccable/
