@@ -10,6 +10,10 @@ const gitignorePath = path.resolve(import.meta.dirname, '.gitignore');
 
 export default defineConfig(
 	includeIgnoreFile(gitignorePath),
+	// Vendored Claude Code skills, kept byte-for-byte as upstream wrote them. `.gitignore`
+	// shares them on purpose, so `includeIgnoreFile` above does not exclude them, and some
+	// ship prebuilt browser bundles. `.prettierignore` skips the same path.
+	{ ignores: ['.claude/skills/**'] },
 	js.configs.recommended,
 	ts.configs.recommended,
 	svelte.configs.recommended,
