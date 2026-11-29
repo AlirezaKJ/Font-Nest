@@ -11,8 +11,9 @@ bun.lockb
 # Generated from Rust by ts-rs
 /src/lib/bindings/
 
-# Vendored Claude Code skills, kept byte-for-byte as upstream wrote them
+# Vendored Claude Code skills and agents, kept byte-for-byte as upstream wrote them
 /.claude/skills/
+/.claude/agents/
 
 # Written by the impeccable design tool, in its own format
 /.impeccable/

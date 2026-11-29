@@ -1,8 +1,12 @@
 node_modules
 
-# Claude Code: local settings and worktrees stay private; project skills are shared.
+# Claude Code: the design and Rust tooling is shared, so a fresh clone has the same checks
+# this project is written against. Per-machine settings (settings.local.json) and worktrees
+# stay private.
 .claude/*
 !.claude/skills/
+!.claude/agents/
+!.claude/settings.json
 
 # Output
 .output
