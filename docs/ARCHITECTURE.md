@@ -311,7 +311,9 @@ original path to be empty and a managed name in the font folder, and refuses wit
 back, re-registers, and moves the row back while closing the journal (`commit_restore`). If
 anything fails after the file moved, `undo_restore` sets it back aside on the spot.
 `font_platform::register_user_font` refuses a value that names another file as well, so recovery
-cannot overwrite one either.
+cannot overwrite one either. A removal and a restore both record the installed path the way
+installation spells it (`managed_destination`), never the resolved one: where the font folder is
+reached through a junction or a short name the two differ, and the proof derives the first.
 
 **Discard** (`discard_quarantined_font`) is the only permanent delete: the file must not be a
 symlink and must sit inside the quarantine folder. It journals, deletes the file, then forgets the

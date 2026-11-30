@@ -130,7 +130,9 @@ a bundled copy when you are offline.
 - Some fonts could not be removed at all, with FontNest saying its record did not match where
   the font actually was. Windows writes the same path two ways, a plain one and a longer form,
   and a font recorded the longer way never matched the file it named. They match now, whichever
-  way the path was written down.
+  way the path was written down. The same goes for a font that was removed and put back on a
+  computer where Windows reaches your font folder by two different paths, for example after a
+  profile was moved to another drive.
 
 - The Sort button no longer looks switched on when it is set to its default order, so a
   highlighted control really does mean something is narrowing or reordering the list.

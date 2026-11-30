@@ -127,7 +127,7 @@ pub fn uninstall_family(
         .map(|(record, proof)| OperationStep {
             artifact_id: record.artifact_id.clone(),
             display_name: proof.display_name.clone(),
-            installed_path: proof.path.to_string_lossy().into_owned(),
+            installed_path: recorded_path(environment, proof),
             registry_value_name: proof.registry_value_name.clone(),
             quarantine_path: quarantine_path(&quarantine, proof)
                 .to_string_lossy()
@@ -169,7 +169,7 @@ pub fn uninstall_family(
             family_name: record.family_name.clone(),
             display_name: proof.display_name.clone(),
             source_hash: record.source_hash.clone(),
-            installed_path: proof.path.to_string_lossy().into_owned(),
+            installed_path: step.installed_path.clone(),
             registry_value_name: proof.registry_value_name.clone(),
             quarantine_path: step.quarantine_path.clone(),
             license: record.license.clone(),
@@ -190,6 +190,15 @@ pub fn uninstall_family(
         .map_err(|_| UninstallError::Ledger)?;
 
     Ok(outcome)
+}
+
+/// The path a removal writes down for a proven font. The proof acts on the resolved file; the record
+/// is spelled the way an installation's is, so the two can be compared.
+fn recorded_path(environment: &impl ManagedEnvironment, proof: &ProvenOwnership) -> String {
+    managed_destination(environment, &proof.path)
+        .unwrap_or_else(|| proof.path.clone())
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Puts every installation asked for to the ownership proof, and separates the ones that may be
@@ -822,10 +831,8 @@ fn return_quarantined_file(
     installed_path: &str,
     quarantine_path: &str,
 ) -> Result<PathBuf, FontPlatformError> {
-    let installed_path = PathBuf::from(installed_path);
-    if !is_managed_destination(environment, &installed_path) {
-        return Err(FontPlatformError::TargetConflict);
-    }
+    let installed_path = managed_destination(environment, Path::new(installed_path))
+        .ok_or(FontPlatformError::TargetConflict)?;
 
     let quarantined = Path::new(quarantine_path);
     if !quarantine_path.is_empty() && quarantined.is_file() && !installed_path.exists() {
@@ -837,26 +844,29 @@ fn return_quarantined_file(
     Ok(installed_path)
 }
 
-/// Whether a path is somewhere `FontNest` may put a font back: a managed name, directly inside the
-/// per-user font directory, with the directory resolved rather than taken as spelled.
+/// Whether a path is somewhere `FontNest` may put a font back.
 fn is_managed_destination(environment: &impl ManagedEnvironment, path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
+    managed_destination(environment, path).is_some()
+}
+
+/// Where `FontNest` may put a font back: a managed name, directly inside the per-user font
+/// directory, with the directory resolved rather than taken as spelled.
+///
+/// What comes back is spelled the way installation spells it, from the directory the platform
+/// names, whichever way the path that was asked about got there. One file can have two spellings (a
+/// profile that was moved and left a junction behind, a short name) and everything that checks a
+/// recorded path later derives it from the directory. A resolved spelling that went into the ledger
+/// would name a file nothing derives, and the font could never be removed again.
+fn managed_destination(environment: &impl ManagedEnvironment, path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
     if !is_managed_file_name(name) {
-        return false;
+        return None;
     }
-    let (Some(directory), Some(parent)) = (environment.user_font_directory(), path.parent()) else {
-        return false;
-    };
-    match (
-        std::fs::canonicalize(parent),
-        std::fs::canonicalize(&directory),
-    ) {
-        (Ok(parent), Ok(directory)) => parent == directory,
-        // Without both real directories there is nothing safe to compare, and nowhere to write.
-        _ => false,
-    }
+    let directory = environment.user_font_directory()?;
+    // Without both real directories there is nothing safe to compare, and nowhere to write.
+    let parent = std::fs::canonicalize(path.parent()?).ok()?;
+    let resolved = std::fs::canonicalize(&directory).ok()?;
+    (parent == resolved).then(|| directory.join(name))
 }
 
 /// Unregisters a proven font and moves it into quarantine.
@@ -2169,6 +2179,82 @@ mod tests {
 
         assert!(installed.path.exists());
         assert_eq!(open_operations(&installed.repository), 0);
+    }
+
+    /// A second way of spelling `target`: a junction to it, like the one a moved profile leaves.
+    #[cfg(windows)]
+    fn junction_to(target: &Path, link: &Path) {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("the command ran");
+        assert!(made.status.success(), "the junction was not made: {made:?}");
+    }
+
+    // The resolved path used to go into the ledger when a font was put back. Where the font folder
+    // is reached through a junction or a short name, that is not the path anything derives, and the
+    // font refused to be removed from then on.
+    #[cfg(windows)]
+    #[test]
+    fn a_font_put_back_can_be_removed_again_however_the_font_folder_is_spelled() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let real = temp.path().join("real");
+        std::fs::create_dir(&real).expect("the real profile");
+        let spelled = temp.path().join("spelled");
+        junction_to(&real, &spelled);
+        let Some(installed) = install(&spelled) else {
+            return;
+        };
+
+        for round in 1..=2 {
+            assert_eq!(remove(&installed), Removal::Removed, "round {round}");
+            let copy = the_copy(&installed.repository);
+            assert_eq!(Path::new(&copy.installed_path), installed.path);
+            assert_eq!(
+                put_back(&installed, &copy.copy_id()),
+                Ok(Restoration::Restored),
+                "round {round}"
+            );
+            let recorded = installed
+                .repository
+                .all_installations()
+                .expect("the ledger");
+            assert_eq!(Path::new(&recorded[0].installed_path), installed.path);
+        }
+    }
+
+    // A copy an earlier build set aside has the resolved path on its record. Putting it back is
+    // where that is set right.
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_recorded_under_its_resolved_path_is_put_back_under_the_usual_one() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let real = temp.path().join("real");
+        std::fs::create_dir(&real).expect("the real profile");
+        let spelled = temp.path().join("spelled");
+        junction_to(&real, &spelled);
+        let Some(installed) = install(&spelled) else {
+            return;
+        };
+        let resolved = std::fs::canonicalize(&installed.path).expect("the installed font");
+        remove(&installed);
+        let earlier = QuarantinedFont {
+            installed_path: resolved.to_string_lossy().into_owned(),
+            ..the_copy(&installed.repository)
+        };
+        installed
+            .repository
+            .commit_uninstall("earlier", &[], std::slice::from_ref(&earlier))
+            .expect("the record an earlier build wrote");
+
+        assert_eq!(
+            put_back(&installed, &earlier.copy_id()),
+            Ok(Restoration::Restored)
+        );
+
+        assert_eq!(remove(&installed), Removal::Removed);
     }
 
     #[test]
