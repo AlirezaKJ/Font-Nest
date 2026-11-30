@@ -41,6 +41,8 @@ export function refusalDetail(reason: FontRemovalRefusal): string {
 			return 'Windows protects that font.';
 		case 'unreadable':
 			return 'The font file could not be read.';
+		case 'unfinished':
+			return 'An earlier change to this font did not finish. Restart FontNest so it can put things right, then try again.';
 		default:
 			return 'FontNest could not prove that font is one it installed.';
 	}

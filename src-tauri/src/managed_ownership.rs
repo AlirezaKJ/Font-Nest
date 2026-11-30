@@ -215,6 +215,10 @@ pub enum OwnershipRefusal {
     Protected,
     #[error("the font file could not be read")]
     Unreadable,
+    /// Not a check on the file: it may well be provable. An operation that never finished is still
+    /// holding it, and the next launch is going to act on it.
+    #[error("an operation that never finished still holds the font")]
+    Unfinished,
 }
 
 /// Most bytes a self-certified font may hold. A file from this computer states no size anywhere

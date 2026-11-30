@@ -6,4 +6,4 @@
  * Each value names the check that stopped, because a font somebody replaced and a ledger somebody
  * edited need different things said about them.
  */
-export type FontRemovalRefusal = "unknownSource" | "locationUnavailable" | "recordMismatch" | "missing" | "redirected" | "outsideFontFolder" | "changed" | "notRegistered" | "protected" | "unreadable";
+export type FontRemovalRefusal = "unknownSource" | "locationUnavailable" | "recordMismatch" | "missing" | "redirected" | "outsideFontFolder" | "changed" | "notRegistered" | "protected" | "unreadable" | "unfinished";

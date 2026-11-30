@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use fontdb::Source;
@@ -10,23 +10,27 @@ use tauri_plugin_updater::UpdaterExt;
 
 use crate::catalogue::{self, CatalogueInspectionError, FontCatalogueStore};
 use crate::dto::{
-    AppUpdateEvent, AppUpdateInfo, CommandError, FontCatalogue, FontFaceInspection,
-    FontGlyphOutline, FontGlyphOutlineRequest, FontParserJsonEvent, FontParserJsonRequest,
-    FontRemovalReport, GoogleFontFamilyDetails, GoogleFontInstallResult, GoogleFontPage,
-    GoogleFontPageRequest, GoogleFontPreview, GoogleFontUninstallResult, InstallGoogleFontRequest,
-    ManagedFontInventory, ManagedFontSummary, ManagedStorageStatus, QuarantinedFontSummary,
-    RefusedFontRemoval, UninstallGoogleFontRequest, ValidatedLocalFont,
+    AppUpdateEvent, AppUpdateInfo, CommandError, FontCatalogue, FontDiscardReport,
+    FontFaceInspection, FontGlyphOutline, FontGlyphOutlineRequest, FontParserJsonEvent,
+    FontParserJsonRequest, FontRemovalReport, FontRestoreReport, GoogleFontFamilyDetails,
+    GoogleFontInstallResult, GoogleFontPage, GoogleFontPageRequest, GoogleFontPreview,
+    GoogleFontUninstallResult, InstallGoogleFontRequest, ManagedFontInventory, ManagedFontSummary,
+    ManagedStorageStatus, QuarantinedFontSummary, RefusedFontRemoval, UninstallGoogleFontRequest,
+    ValidatedLocalFont,
 };
 use crate::font_identity::{IdentityKind, is_well_formed};
 use crate::font_inspection::{self, CancelToken, FontInspectionError, ParserJsonSnapshot};
 use crate::font_platform;
-use crate::google_fonts::{self, GoogleFontsError};
+use crate::google_fonts::{self, GoogleFontsError, InstallPreparation};
 use crate::local_fonts::{self, LocalFontError};
-use crate::local_import::{self, ImportOutcome, ImportPlan};
-use crate::managed_installations::ManagedInstallationRepository;
+use crate::local_import::{self, ImportBatch, ImportError, ImportOutcome, ImportPlan};
+use crate::managed_installations::{self, ManagedInstallationRepository};
+use crate::managed_operations::OperationTurn;
 use crate::managed_ownership;
 use crate::managed_storage::ManagedStorage;
-use crate::managed_uninstall;
+use crate::managed_uninstall::{
+    self, Deletion, DiscardRefusal, Removal, Restoration, RestoreRefusal,
+};
 use crate::preferences::{self, LoadedPreferences, Preferences};
 use crate::release_notes::{self, ReleaseNotesError};
 
@@ -55,48 +59,104 @@ type SharedRun<T> = Shared<BoxFuture<'static, T>>;
 /// A scan walks every font folder and parses every face, and a rescan is easy to ask for twice:
 /// the shortcut, the rescan after an install, a mod's request and a reloaded window can all land
 /// while one is still going. Each of those now gets the running scan's result instead of starting
-/// another beside it. A request made after a run finished starts a new one.
+/// another beside it. A request made after a run finished starts a new one, and so does a request
+/// made after the running one's answer went out of date; see [`SingleFlight::expire`].
 pub struct SingleFlight<T> {
-    running: Arc<Mutex<Option<SharedRun<T>>>>,
+    flights: Arc<Mutex<Flights<T>>>,
+}
+
+struct Flights<T> {
+    /// The newest run that has not ended. At most one run is doing work: a newer one starts by
+    /// waiting for the one before it.
+    newest: Option<Flight<T>>,
+    /// Counts runs, so one that ends can tell whether it is still the newest.
+    started: u64,
+}
+
+struct Flight<T> {
+    number: u64,
+    /// Set when something changed after this run started, so what it finds may be old already.
+    expired: bool,
+    run: SharedRun<T>,
 }
 
 impl<T> Default for SingleFlight<T> {
     fn default() -> Self {
         Self {
-            running: Arc::new(Mutex::new(None)),
+            flights: Arc::new(Mutex::new(Flights {
+                newest: None,
+                started: 0,
+            })),
+        }
+    }
+}
+
+impl<T> SingleFlight<T> {
+    fn lock(flights: &Mutex<Flights<T>>) -> std::sync::MutexGuard<'_, Flights<T>> {
+        flights
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Says that what a run in progress finds is out of date. Everyone already waiting for it
+    /// still gets its result, and a request from here on gets a run that starts after it.
+    ///
+    /// Without this, a rescan asked for because a font was just installed could be handed the
+    /// result of a scan that had already been past that folder.
+    fn expire(&self) {
+        if let Some(flight) = Self::lock(&self.flights).newest.as_mut() {
+            flight.expired = true;
         }
     }
 }
 
 impl<T: Clone + Send + Sync + 'static> SingleFlight<T> {
-    /// Joins the run in progress, or starts one from `start` when nothing is running. `start` is
-    /// called only to begin a run, so a request that joins one costs nothing but the wait.
+    /// Joins the run in progress, or starts one from `start` when nothing is running or what is
+    /// running has expired. `start` is called only to begin a run, so a request that joins one
+    /// costs nothing but the wait.
     fn run<F>(&self, start: impl FnOnce() -> F) -> SharedRun<T>
     where
         F: Future<Output = T> + Send + 'static,
     {
-        let mut running = self
-            .running
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(run) = running.as_ref() {
-            return run.clone();
-        }
+        let mut flights = Self::lock(&self.flights);
+        let previous = match flights.newest.take() {
+            Some(flight) if !flight.expired => {
+                let run = flight.run.clone();
+                flights.newest = Some(flight);
+                return run;
+            }
+            expired => expired.map(|flight| flight.run),
+        };
 
+        flights.started += 1;
+        let number = flights.started;
         let work = start();
-        let slot = Arc::clone(&self.running);
+        let slot = Arc::clone(&self.flights);
         let run = async move {
+            if let Some(previous) = previous {
+                previous.await;
+            }
             let output = work.await;
             // Emptied before the result is handed out, so a request from here on starts a run of
-            // its own rather than joining one that has already ended.
-            *slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            // its own rather than joining one that has already ended. A newer run keeps its place.
+            let mut flights = Self::lock(&slot);
+            if flights
+                .newest
+                .as_ref()
+                .is_some_and(|newest| newest.number == number)
+            {
+                flights.newest = None;
+            }
+            drop(flights);
             output
         }
         .boxed()
         .shared();
-        *running = Some(run.clone());
+        flights.newest = Some(Flight {
+            number,
+            expired: false,
+            run: run.clone(),
+        });
         run
     }
 }
@@ -696,6 +756,7 @@ pub async fn managed_font_inventory(
             .map_err(|_| CommandError::managed_inventory_unavailable())?
             .into_iter()
             .map(|font| QuarantinedFontSummary {
+                copy_id: font.copy_id(),
                 id: font.id,
                 imported: font.provider == local_import::LOCAL_PROVIDER,
                 provider: font.provider,
@@ -719,150 +780,200 @@ pub async fn managed_font_inventory(
     .map_err(|_| CommandError::managed_inventory_unavailable())?
 }
 
+/// Runs one operation that changes managed fonts, on the blocking pool, when its turn comes.
+///
+/// Every command that installs, imports, removes, restores or discards goes through here. They
+/// wait for each other rather than refusing, and everything an operation decides, it decides after
+/// the wait. `failed` is what to report when the operation could not be run to an answer at all.
+async fn run_managed_operation<T: Send + 'static>(
+    app: tauri::AppHandle,
+    failed: CommandError,
+    work: impl FnOnce(&OperationTurn, &ManagedInstallationRepository, &Path) -> Result<T, CommandError>
+    + Send
+    + 'static,
+) -> Result<T, CommandError> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| CommandError::managed_storage_unavailable())?;
+
+    let operation_app = app.clone();
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        let repository = ManagedInstallationRepository::in_app_data_dir(&app_data_dir);
+        operation_app
+            .state::<ManagedStorage>()
+            .run_operation(|turn| work(turn, &repository, &app_data_dir))
+            .map_err(CommandError::managed_storage_recovery)?
+    })
+    .await;
+
+    // However it ended, the fonts may not be the ones a scan in progress has been reading.
+    app.state::<CatalogueScans>().expire();
+    outcome.map_err(|_| failed)?
+}
+
 /// Takes one font back off this computer, whatever source put it there.
 ///
 /// The identifier names a ledger row, and the ledger is a claim rather than a proof: the removal
 /// still derives everything from the file itself before it touches anything.
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)] // Tauri deserializes command arguments into owned values.
 pub async fn remove_managed_font(
     id: String,
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
 ) -> Result<FontRemovalReport, CommandError> {
     ensure_trusted_window(&window)?;
+    validate_installation_id(&id)?;
     // Fail closed: a ledger FontNest cannot read or trust cannot prove what it owns, so it must
     // not take anything off this computer.
     app.state::<ManagedStorage>()
         .ensure_writable()
         .map_err(CommandError::managed_storage_recovery)?;
-    let app_data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|_| CommandError::managed_storage_unavailable())?;
 
-    tauri::async_runtime::spawn_blocking(move || {
-        let repository = ManagedInstallationRepository::in_app_data_dir(&app_data_dir);
-        let record = repository
-            .all_installations()
-            .map_err(|_| CommandError::managed_inventory_unavailable())?
-            .into_iter()
-            .find(|record| record.id == id)
-            .ok_or_else(CommandError::managed_inventory_unavailable)?;
-
-        managed_uninstall::uninstall_family(
-            &repository,
-            &app_data_dir,
-            &record.provider,
-            &record.family_id,
-            std::slice::from_ref(&record.artifact_id),
-            &managed_ownership::SystemEnvironment,
-        )
-        .map(|outcome| FontRemovalReport {
-            removed: !outcome.removed.is_empty(),
-            refused: outcome
-                .refused
-                .into_iter()
-                .next()
-                .map(|refused| RefusedFontRemoval {
-                    artifact_id: refused.artifact_id,
-                    display_name: refused.display_name,
-                    reason: google_fonts::refusal_summary(refused.reason),
-                }),
-        })
-        .map_err(|_| CommandError::font_uninstall_failed())
-    })
+    run_managed_operation(
+        app,
+        CommandError::font_uninstall_failed(),
+        move |turn, repository, app_data_dir| {
+            let removal = managed_uninstall::remove_installation(
+                turn,
+                repository,
+                app_data_dir,
+                &id,
+                &managed_ownership::SystemEnvironment,
+            )
+            .map_err(|error| {
+                log::error!("A font could not be removed: {error}");
+                CommandError::font_uninstall_failed()
+            })?;
+            Ok(removal_report(removal))
+        },
+    )
     .await
-    .map_err(|_| CommandError::font_uninstall_failed())?
+}
+
+fn removal_report(removal: Removal) -> FontRemovalReport {
+    FontRemovalReport {
+        removed: removal == Removal::Removed,
+        already_removed: removal == Removal::AlreadyRemoved,
+        refused: match removal {
+            Removal::Refused(font) => Some(RefusedFontRemoval {
+                artifact_id: font.artifact_id,
+                display_name: font.display_name,
+                reason: google_fonts::refusal_summary(font.reason),
+            }),
+            Removal::Removed | Removal::AlreadyRemoved => None,
+        },
+    }
 }
 
 /// Puts a font a removal set aside back into service.
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)] // Tauri deserializes command arguments into owned values.
 pub async fn restore_managed_font(
     id: String,
+    copy_id: String,
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
-) -> Result<(), CommandError> {
+) -> Result<FontRestoreReport, CommandError> {
     ensure_trusted_window(&window)?;
+    validate_set_aside_copy(&id, &copy_id)?;
     app.state::<ManagedStorage>()
         .ensure_writable()
         .map_err(CommandError::managed_storage_recovery)?;
-    let app_data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|_| CommandError::managed_storage_unavailable())?;
 
-    tauri::async_runtime::spawn_blocking(move || {
-        let repository = ManagedInstallationRepository::in_app_data_dir(&app_data_dir);
-        let font = repository
-            .quarantined_font(&id)
-            .map_err(|_| CommandError::managed_inventory_unavailable())?
-            .ok_or_else(CommandError::font_restore_failed)?;
-
-        managed_uninstall::restore_quarantined_font(
-            &repository,
-            &font,
-            &app_data_dir,
-            &managed_ownership::SystemEnvironment,
-        )
-        .map_err(|refusal| {
-            log::warn!(
-                "FontNest will not put {name} back: {refusal}",
-                name = font.display_name
-            );
-            match refusal {
-                managed_uninstall::RestoreRefusal::RegistryConflict => {
-                    CommandError::font_restore_conflict()
-                }
-                _ => CommandError::font_restore_failed(),
-            }
-        })
-    })
+    run_managed_operation(
+        app,
+        CommandError::font_restore_failed(),
+        move |turn, repository, app_data_dir| {
+            managed_uninstall::restore_copy(
+                turn,
+                repository,
+                app_data_dir,
+                &id,
+                &copy_id,
+                &managed_ownership::SystemEnvironment,
+            )
+            .map(|restoration| FontRestoreReport {
+                already_restored: restoration == Restoration::AlreadyRestored,
+            })
+            .map_err(|refusal| {
+                log::warn!("FontNest will not put {id} back: {refusal}");
+                map_restore_refusal(refusal)
+            })
+        },
+    )
     .await
-    .map_err(|_| CommandError::font_restore_failed())?
+}
+
+const fn map_restore_refusal(refusal: RestoreRefusal) -> CommandError {
+    match refusal {
+        RestoreRefusal::Missing | RestoreRefusal::CopyChanged => {
+            CommandError::set_aside_copy_missing()
+        }
+        RestoreRefusal::RegistryConflict => CommandError::font_restore_conflict(),
+        RestoreRefusal::Unfinished => CommandError::font_operation_unfinished(),
+        RestoreRefusal::ContentMismatch
+        | RestoreRefusal::AlreadyInstalled
+        | RestoreRefusal::Platform
+        | RestoreRefusal::Ledger => CommandError::font_restore_failed(),
+    }
 }
 
 /// Deletes a font that was set aside, for good.
 ///
 /// The one thing in `FontNest` that does not keep what it takes, so it is the one the interface
 /// has to ask about before calling. What it frees is reported back, because the space is the
-/// reason anybody would.
+/// reason anybody would. The copy it names is the one the person was asked about, and no other
+/// copy is ever deleted in its place.
 #[tauri::command]
-#[allow(clippy::needless_pass_by_value)] // Tauri deserializes command arguments into owned values.
 pub async fn discard_managed_font(
     id: String,
+    copy_id: String,
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
-) -> Result<u32, CommandError> {
+) -> Result<FontDiscardReport, CommandError> {
     ensure_trusted_window(&window)?;
+    validate_set_aside_copy(&id, &copy_id)?;
     app.state::<ManagedStorage>()
         .ensure_writable()
         .map_err(CommandError::managed_storage_recovery)?;
-    let app_data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|_| CommandError::managed_storage_unavailable())?;
 
-    tauri::async_runtime::spawn_blocking(move || {
-        let repository = ManagedInstallationRepository::in_app_data_dir(&app_data_dir);
-        let font = repository
-            .quarantined_font(&id)
-            .map_err(|_| CommandError::managed_inventory_unavailable())?
-            .ok_or_else(CommandError::font_discard_failed)?;
-
-        managed_uninstall::discard_quarantined_font(&repository, &font, &app_data_dir)
-            .map(|freed| u32::try_from(freed).unwrap_or(u32::MAX))
-            .map_err(|refusal| {
-                log::warn!(
-                    "FontNest will not delete {name}: {refusal}",
-                    name = font.display_name
-                );
-                CommandError::font_discard_failed()
-            })
-    })
+    run_managed_operation(
+        app,
+        CommandError::font_discard_failed(),
+        move |turn, repository, app_data_dir| {
+            managed_uninstall::discard_copy(turn, repository, app_data_dir, &id, &copy_id)
+                .map(discard_report)
+                .map_err(|refusal| {
+                    log::warn!("FontNest will not delete {id}: {refusal}");
+                    map_discard_refusal(refusal)
+                })
+        },
+    )
     .await
-    .map_err(|_| CommandError::font_discard_failed())?
+}
+
+fn discard_report(deletion: Deletion) -> FontDiscardReport {
+    match deletion {
+        Deletion::Deleted { freed } => FontDiscardReport {
+            freed_bytes: saturating_u32(freed),
+            already_deleted: false,
+        },
+        Deletion::AlreadyDeleted => FontDiscardReport {
+            freed_bytes: 0,
+            already_deleted: true,
+        },
+    }
+}
+
+const fn map_discard_refusal(refusal: DiscardRefusal) -> CommandError {
+    match refusal {
+        DiscardRefusal::CopyChanged => CommandError::set_aside_copy_missing(),
+        DiscardRefusal::PutBack => CommandError::font_already_put_back(),
+        DiscardRefusal::Unfinished => CommandError::font_operation_unfinished(),
+        DiscardRefusal::OutsideQuarantine
+        | DiscardRefusal::Undeletable
+        | DiscardRefusal::Ledger => CommandError::font_discard_failed(),
+    }
 }
 
 /// Reviews font files the person chose, without changing anything.
@@ -917,17 +1028,33 @@ pub async fn import_font_files(
         .app_data_dir()
         .map_err(|_| CommandError::managed_storage_unavailable())?;
 
-    tauri::async_runtime::spawn_blocking(move || {
-        let repository = ManagedInstallationRepository::in_app_data_dir(&app_data_dir);
+    // Reading the files changes nothing, so it does not hold up whatever else is waiting.
+    let batch = tauri::async_runtime::spawn_blocking(move || {
         let chosen = paths.into_iter().map(PathBuf::from).collect::<Vec<_>>();
-        local_import::import(&chosen, &repository)
+        ImportBatch::prepare(
+            &chosen,
+            &ManagedInstallationRepository::in_app_data_dir(&app_data_dir),
+        )
     })
     .await
     .map_err(|_| CommandError::import_failed())?
-    .map_err(|error| {
-        log::warn!("FontNest could not import the chosen fonts: {error}");
-        CommandError::import_failed()
-    })
+    .map_err(|error| map_import_error(&error))?;
+
+    run_managed_operation(
+        app,
+        CommandError::import_failed(),
+        move |turn, repository, _| {
+            batch
+                .install(turn, repository)
+                .map_err(|error| map_import_error(&error))
+        },
+    )
+    .await
+}
+
+fn map_import_error(error: &ImportError) -> CommandError {
+    log::warn!("FontNest could not import the chosen fonts: {error}");
+    CommandError::import_failed()
 }
 
 /// Reports whether managed font operations are available in this session, so the interface can
@@ -962,9 +1089,25 @@ pub async fn install_google_font(
         .path()
         .app_data_dir()
         .map_err(|_| CommandError::managed_storage_unavailable())?;
-    google_fonts::install_fonts(&request, &cache_dir, &app_data_dir)
+
+    // Downloading can take minutes, so it happens before the install takes its turn.
+    let prepared = google_fonts::prepare_install(&request, &cache_dir, &app_data_dir)
         .await
-        .map_err(map_google_fonts_error)
+        .map_err(map_google_fonts_error)?;
+    let prepared = match prepared {
+        InstallPreparation::AlreadyInstalled(result) => return Ok(result),
+        InstallPreparation::Ready(prepared) => prepared,
+    };
+
+    run_managed_operation(
+        app,
+        CommandError::font_install_failed(),
+        move |turn, repository, _| {
+            google_fonts::complete_install(turn, *prepared, repository)
+                .map_err(map_google_fonts_error)
+        },
+    )
+    .await
 }
 
 /// Takes back fonts `FontNest` installed from the online catalogue.
@@ -984,16 +1127,16 @@ pub async fn uninstall_google_font(
     app.state::<ManagedStorage>()
         .ensure_writable()
         .map_err(CommandError::managed_storage_recovery)?;
-    let app_data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|_| CommandError::managed_storage_unavailable())?;
-    tauri::async_runtime::spawn_blocking(move || {
-        google_fonts::uninstall_fonts(&request, &app_data_dir)
-    })
+
+    run_managed_operation(
+        app,
+        CommandError::font_uninstall_failed(),
+        move |turn, _, app_data_dir| {
+            google_fonts::uninstall_fonts(turn, &request, app_data_dir)
+                .map_err(map_google_fonts_error)
+        },
+    )
     .await
-    .map_err(|_| CommandError::font_uninstall_failed())?
-    .map_err(map_google_fonts_error)
 }
 
 #[tauri::command]
@@ -1054,12 +1197,11 @@ pub async fn install_app_update(
     }
 
     let progress_events = on_event.clone();
-    let installing_events = on_event;
     let mut downloaded = 0_u64;
     let mut started = false;
 
-    update
-        .download_and_install(
+    let package = update
+        .download(
             move |chunk_length, content_length| {
                 if !started {
                     started = true;
@@ -1074,15 +1216,33 @@ pub async fn install_app_update(
                     total: content_length.map(saturating_u32),
                 });
             },
-            move || {
-                let _ = installing_events.send(AppUpdateEvent::Installing);
-            },
+            || {},
         )
         .await
         .map_err(|error| {
-            log::error!("Application update installation failed: {error}");
+            log::error!("Application update download failed: {error}");
             CommandError::update_install_failed()
+        })?;
+
+    // Installing ends this process on Windows, and ending it partway through a font operation
+    // leaves that for the next launch to undo. So the update waits its turn like one, and holds
+    // the turn so that nothing new starts in the meantime.
+    tauri::async_runtime::spawn_blocking(move || {
+        let storage = app.state::<ManagedStorage>();
+        if storage.is_operation_running() {
+            let _ = on_event.send(AppUpdateEvent::WaitingForFonts);
+        }
+        storage.run_between_operations(|| {
+            let _ = on_event.send(AppUpdateEvent::Installing);
+            update.install(package)
         })
+    })
+    .await
+    .map_err(|_| CommandError::update_install_failed())?
+    .map_err(|error| {
+        log::error!("Application update installation failed: {error}");
+        CommandError::update_install_failed()
+    })
 }
 
 fn update_version_matches(expected: &str, announced: &str) -> bool {
@@ -1146,6 +1306,24 @@ fn validate_face_id(face_id: &str) -> Result<(), CommandError> {
         Ok(())
     } else {
         Err(CommandError::font_face_unavailable())
+    }
+}
+
+fn validate_installation_id(id: &str) -> Result<(), CommandError> {
+    if managed_installations::is_installation_id(id) {
+        Ok(())
+    } else {
+        Err(CommandError::invalid_managed_font_request())
+    }
+}
+
+/// A set-aside font is named twice: the font, and which copy of it.
+fn validate_set_aside_copy(id: &str, copy_id: &str) -> Result<(), CommandError> {
+    validate_installation_id(id)?;
+    if managed_installations::is_copy_id(copy_id) {
+        Ok(())
+    } else {
+        Err(CommandError::invalid_managed_font_request())
     }
 }
 
@@ -1231,6 +1409,7 @@ fn map_google_fonts_error(error: GoogleFontsError) -> CommandError {
             CommandError::font_validation_failed()
         }
         GoogleFontsError::Database => CommandError::managed_storage_unavailable(),
+        GoogleFontsError::Unfinished => CommandError::font_operation_unfinished(),
         GoogleFontsError::Platform => CommandError::font_install_failed(),
         #[cfg(not(windows))]
         GoogleFontsError::UnsupportedPlatform => CommandError::font_platform_unsupported(),
@@ -1245,7 +1424,9 @@ mod tests {
         MAX_ACTIVE_PARSER_EXPORTS, ParserExports, SingleFlight, is_trusted_app_origin,
         is_trusted_origin_header, split_on_char_boundaries, update_version_matches,
         validate_export_id, validate_face_id, validate_glyph_outline_request,
+        validate_installation_id, validate_set_aside_copy,
     };
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     /// Starts a numbered run and counts it, so a test can tell a shared run from a second one.
@@ -1280,6 +1461,92 @@ mod tests {
         let second = tauri::async_runtime::block_on(scans.run(|| numbered_run(&started)));
 
         assert_eq!((first, second), (1, 2));
+    }
+
+    /// A font was installed while a scan was running. The scan may already have been past that
+    /// folder, so the rescan asked for because of the install must not be handed its result.
+    #[test]
+    fn a_scan_asked_for_after_the_fonts_changed_does_not_share_an_older_one() {
+        let scans = SingleFlight::default();
+        let started = AtomicU32::new(0);
+
+        let before = scans.run(|| numbered_run(&started));
+        scans.expire();
+        let after = scans.run(|| numbered_run(&started));
+        let shared = scans.run(|| numbered_run(&started));
+        let results =
+            tauri::async_runtime::block_on(futures_util::future::join3(before, after, shared));
+
+        assert_eq!(results, (1, 2, 2), "the two later requests share one scan");
+        assert_eq!(started.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_newer_scan_starts_only_after_the_expired_one_has_ended() {
+        let scans = SingleFlight::default();
+        let ended = Arc::new(AtomicU32::new(0));
+        let (finish, finished) =
+            futures_util::future::abortable(futures_util::future::pending::<()>());
+        let first_ended = Arc::clone(&ended);
+
+        let first = scans.run(|| async move {
+            let _ = finish.await;
+            first_ended.store(1, Ordering::SeqCst);
+            0
+        });
+        scans.expire();
+        let seen = Arc::clone(&ended);
+        let second = scans.run(|| async move { seen.load(Ordering::SeqCst) });
+
+        // Asked for first and on its own, so the second run has to bring the first one to its end.
+        let ((), second) = tauri::async_runtime::block_on(futures_util::future::join(
+            async { finished.abort() },
+            second,
+        ));
+        assert_eq!(second, 1, "the first scan had ended");
+        assert_eq!(tauri::async_runtime::block_on(first), 0);
+    }
+
+    /// The older run ends while the newer one is still going, and must not clear its place.
+    #[test]
+    fn an_expired_scan_that_ends_leaves_the_newer_one_to_be_shared() {
+        let scans = SingleFlight::default();
+        let started = AtomicU32::new(0);
+
+        let before = scans.run(|| numbered_run(&started));
+        scans.expire();
+        let after = scans.run(|| numbered_run(&started));
+        assert_eq!(tauri::async_runtime::block_on(before), 1);
+        let shared = scans.run(|| numbered_run(&started));
+
+        let results = tauri::async_runtime::block_on(futures_util::future::join(after, shared));
+        assert_eq!(results, (2, 2));
+    }
+
+    #[test]
+    fn expiring_when_no_scan_is_running_changes_nothing() {
+        let scans = SingleFlight::default();
+        let started = AtomicU32::new(0);
+
+        scans.expire();
+
+        assert_eq!(
+            tauri::async_runtime::block_on(scans.run(|| numbered_run(&started))),
+            1
+        );
+    }
+
+    #[test]
+    fn set_aside_fonts_are_named_by_font_and_by_copy() {
+        let id = "google-fonts:gf:inter:regular";
+        let copy = "copy:0123456789abcdef0123456789abcdef";
+
+        assert!(validate_set_aside_copy(id, copy).is_ok());
+        assert!(validate_set_aside_copy(id, "").is_err());
+        assert!(validate_set_aside_copy(id, id).is_err());
+        assert!(validate_set_aside_copy("C:\\Windows\\Fonts\\arial.ttf", copy).is_err());
+        assert!(validate_installation_id("local:30d74d258442c7c65512eafab474568dd706c430").is_ok());
+        assert!(validate_installation_id("../../fontnest.sqlite3").is_err());
     }
 
     #[test]
@@ -1528,6 +1795,48 @@ mod tests {
             names.len(),
             checked.len(),
             "a command is defined but not registered"
+        );
+    }
+
+    /// Invariants 5 and 6: a command that changes managed fonts refuses in a read-only session and
+    /// waits for its turn. The journal cannot be opened without a turn, so what this adds is that
+    /// the turn is taken the one way that also makes a scan in progress out of date.
+    #[test]
+    fn every_command_that_changes_managed_fonts_waits_for_its_turn() {
+        let source = include_str!("commands.rs").replace("\r\n", "\n");
+
+        let mut waiting = Vec::new();
+        for (index, _) in source.match_indices("#[tauri::command]\n") {
+            let command = source[index..]
+                .split_once("\n}\n")
+                .map(|(command, _)| command)
+                .expect("a command ends");
+            let name = command
+                .split_once("fn ")
+                .and_then(|(_, after)| after.split_once('('))
+                .map(|(name, _)| name.trim())
+                .expect("a command is a function");
+            assert_eq!(
+                command.contains(".ensure_writable()"),
+                command.contains("run_managed_operation("),
+                "`{name}` has to check the session is writable and take a turn, or do neither"
+            );
+            if command.contains("run_managed_operation(") {
+                waiting.push(name);
+            }
+        }
+
+        waiting.sort_unstable();
+        assert_eq!(
+            waiting,
+            [
+                "discard_managed_font",
+                "import_font_files",
+                "install_google_font",
+                "remove_managed_font",
+                "restore_managed_font",
+                "uninstall_google_font",
+            ]
         );
     }
 }

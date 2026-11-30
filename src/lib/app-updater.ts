@@ -10,6 +10,7 @@ export type AppUpdaterStatus =
 	| 'current'
 	| 'available'
 	| 'downloading'
+	| 'waiting'
 	| 'installing'
 	| 'error'
 	| 'unsupported';
@@ -38,9 +39,7 @@ export function resetAppUpdater() {
 
 export async function checkForUpdates(): Promise<AppUpdateInfo | null> {
 	const current = get(appUpdater);
-	if (current.status === 'downloading' || current.status === 'installing') {
-		return current.update;
-	}
+	if (updateInProgress(current.status)) return current.update;
 
 	if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
 		appUpdater.set({ ...initialState, status: 'unsupported' });
@@ -90,6 +89,11 @@ export async function installAvailableUpdate(): Promise<void> {
 	}
 }
 
+/** Whether an update has been started and has not ended: it must not be started or checked again. */
+export function updateInProgress(status: AppUpdaterStatus): boolean {
+	return status === 'downloading' || status === 'waiting' || status === 'installing';
+}
+
 export function progressPercent(downloaded: number, total: number | null): number | null {
 	if (!total || total <= 0) return null;
 	return Math.min(100, Math.max(0, Math.round((downloaded / total) * 100)));
@@ -110,6 +114,8 @@ function handleProgressEvent(event: AppUpdateEvent) {
 			downloaded: event.data.downloaded,
 			total: event.data.total
 		}));
+	} else if (event.event === 'waitingForFonts') {
+		appUpdater.update((state) => ({ ...state, status: 'waiting' }));
 	} else {
 		appUpdater.update((state) => ({ ...state, status: 'installing' }));
 	}

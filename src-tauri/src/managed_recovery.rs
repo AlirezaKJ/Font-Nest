@@ -211,6 +211,7 @@ mod tests {
         InterruptedOperation, ManagedInstallationRecord, ManagedInstallationRepository,
         OperationKind, OperationStep,
     };
+    use crate::managed_operations::OperationTurn;
 
     const OPERATION: &str = "google-fonts:gf:inter:1723996800000000000:4242";
     const INSTALLED_PATH: &str = "C:\\Fonts\\FontNest-30d74d258442-Inter-Regular.ttf";
@@ -248,7 +249,13 @@ mod tests {
         let repository = ManagedInstallationRepository::in_app_data_dir(directory);
         repository.initialize().expect("the first migration");
         repository
-            .begin_operation(OPERATION, OperationKind::Install, "google-fonts", &[step()])
+            .begin_operation(
+                &OperationTurn::for_test(),
+                OPERATION,
+                OperationKind::Install,
+                "google-fonts",
+                &[step()],
+            )
             .expect("the journal write");
         repository
     }
@@ -290,6 +297,7 @@ mod tests {
         repository.initialize().expect("the migrations");
         repository
             .begin_operation(
+                &OperationTurn::for_test(),
                 "restore:gf:inter:1",
                 OperationKind::Restore,
                 "google-fonts",
@@ -318,7 +326,13 @@ mod tests {
             ("discard:gf:inter:2", OperationKind::Discard),
         ] {
             repository
-                .begin_operation(id, kind, "google-fonts", &[step()])
+                .begin_operation(
+                    &OperationTurn::for_test(),
+                    id,
+                    kind,
+                    "google-fonts",
+                    &[step()],
+                )
                 .expect("the journal write");
         }
         let seen = RefCell::new(Vec::new());

@@ -18,7 +18,8 @@ const REFUSAL_NOTES: Record<FontRemovalRefusal, string> = {
 	changed: 'the file has changed since FontNest installed it',
 	notRegistered: 'Windows no longer has it registered to that file',
 	protected: 'Windows protects it',
-	unreadable: 'the file could not be read'
+	unreadable: 'the file could not be read',
+	unfinished: 'an earlier change did not finish and FontNest has to restart first'
 };
 
 /**

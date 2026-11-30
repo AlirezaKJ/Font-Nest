@@ -27,6 +27,7 @@ use crate::managed_installations::{
 };
 // The same digest the ownership proof verifies against, so a font FontNest imports is one it can
 // still prove is its own afterwards.
+use crate::managed_operations::OperationTurn;
 use crate::managed_ownership::content_hash;
 
 /// Largest single file `FontNest` will read for an import. Desktop fonts are far smaller; this is
@@ -577,141 +578,239 @@ fn new_operation_id() -> String {
 /// ownership proof for these fonts is derived differently. See `managed_ownership`.
 pub const LOCAL_PROVIDER: &str = "local";
 
-/// Imports the fonts the person chose, and reports what happened to every one of them.
-///
-/// The whole intent is written to the operation journal before anything is copied or registered,
-/// so a process that dies partway through leaves a record the next launch undoes. Files are
-/// independent of each other on purpose: one font that will not install does not undo the ones
-/// that did, because importing twenty fonts and losing nineteen to the twentieth is not a
-/// service to anybody. What did and did not happen comes back per file.
-///
-/// # Errors
-///
-/// Returns [`ImportError::Database`] when the ledger cannot be read or the journal cannot be
-/// written, and [`ImportError::Platform`] when the per-user font directory is unavailable.
-pub fn import(
-    paths: &[PathBuf],
-    repository: &ManagedInstallationRepository,
-) -> Result<Vec<ImportOutcome>, ImportError> {
-    let operation_id = new_operation_id();
-    let operation_id = operation_id.as_str();
-    let already_installed = repository
-        .installed_source_hashes(LOCAL_PROVIDER)
-        .map_err(|_| ImportError::Database)?;
+/// What an import tells somebody about a font an earlier operation never finished with.
+const UNFINISHED: &str =
+    "an earlier change to this font did not finish. Restart FontNest, then try again";
 
-    let (paths, _) = collect_candidates(paths);
-    let mut seen_hashes = HashSet::new();
-    let mut prepared = Vec::new();
-    let mut outcomes = Vec::new();
+/// The fonts a person chose, read and decided on, waiting for a turn to be installed.
+pub struct ImportBatch {
+    prepared: Vec<PreparedImport>,
+    /// What is already known about the files that will not be installed.
+    outcomes: Vec<ImportOutcome>,
+}
 
-    // Everything is resolved before the computer changes, so the journal can describe the whole
-    // operation up front rather than learn it as the work proceeds.
-    for path in &paths {
-        let file_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default()
-            .to_owned();
-        match prepare(path, &already_installed, &mut seen_hashes) {
-            Ok(import) => prepared.push(import),
-            Err(refusal) => outcomes.push(ImportOutcome {
-                source_path: path.to_string_lossy().into_owned(),
-                file_name,
-                installed: false,
-                display_name: None,
-                refusal: Some(refusal),
-                failure: None,
-            }),
+impl ImportBatch {
+    /// Reads and decides on everything the person chose.
+    ///
+    /// This is the slow part, and none of it changes anything, so it happens before the import
+    /// takes its turn rather than while everything behind it waits. The bytes are kept, so what is
+    /// installed is what was read here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImportError::Database`] when the ledger cannot be read.
+    pub fn prepare(
+        chosen: &[PathBuf],
+        repository: &ManagedInstallationRepository,
+    ) -> Result<Self, ImportError> {
+        let already_installed = repository
+            .installed_source_hashes(LOCAL_PROVIDER)
+            .map_err(|_| ImportError::Database)?;
+
+        let (paths, _) = collect_candidates(chosen);
+        let mut seen_hashes = HashSet::new();
+        let mut batch = Self {
+            prepared: Vec::new(),
+            outcomes: Vec::new(),
+        };
+        for path in &paths {
+            let file_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_owned();
+            match prepare(path, &already_installed, &mut seen_hashes) {
+                Ok(import) => batch.prepared.push(import),
+                Err(refusal) => batch.outcomes.push(ImportOutcome {
+                    source_path: path.to_string_lossy().into_owned(),
+                    file_name,
+                    installed: false,
+                    display_name: None,
+                    refusal: Some(refusal),
+                    failure: None,
+                }),
+            }
         }
+        Ok(batch)
     }
 
-    if prepared.is_empty() {
-        return Ok(outcomes);
-    }
+    /// Installs the batch, and reports what happened to every file in it.
+    ///
+    /// Waiting for a turn means other operations may have run since the batch was prepared, so
+    /// what the ledger holds is asked again first: a font another import installed meanwhile is
+    /// reported as already there. A font an unfinished operation still holds is left out on its
+    /// own, like any other file that cannot be installed.
+    ///
+    /// The whole intent is written to the operation journal before anything is copied or
+    /// registered, so a process that dies partway through leaves a record the next launch undoes.
+    /// Files are independent of each other on purpose: one font that will not install does not
+    /// undo the ones that did, because importing twenty fonts and losing nineteen to the twentieth
+    /// is not a service to anybody. What did and did not happen comes back per file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImportError::Database`] when the ledger cannot be read or the journal cannot be
+    /// written.
+    pub fn install(
+        self,
+        turn: &OperationTurn,
+        repository: &ManagedInstallationRepository,
+    ) -> Result<Vec<ImportOutcome>, ImportError> {
+        let Self {
+            prepared,
+            mut outcomes,
+        } = self;
+        let already_installed = repository
+            .installed_source_hashes(LOCAL_PROVIDER)
+            .map_err(|_| ImportError::Database)?;
+        let unfinished = repository
+            .unfinished_claims(turn)
+            .map_err(|_| ImportError::Database)?;
 
-    let steps = prepared
-        .iter()
-        .map(|import| OperationStep {
-            artifact_id: import.hash.clone(),
-            display_name: import.display_name.clone(),
-            installed_path: import
+        let mut ready = Vec::with_capacity(prepared.len());
+        for import in prepared {
+            let step = import.step();
+            if already_installed.contains(&import.hash) {
+                outcomes.push(import.refused(ImportVerdict::AlreadyInstalled));
+            } else if unfinished.hold_step(OperationKind::Install, &step) {
+                outcomes.push(import.failed(UNFINISHED));
+            } else {
+                ready.push((import, step));
+            }
+        }
+        if ready.is_empty() {
+            return Ok(outcomes);
+        }
+
+        // Everything is resolved before the computer changes, so the journal can describe the
+        // whole operation up front rather than learn it as the work proceeds.
+        let operation_id = new_operation_id();
+        let steps = ready
+            .iter()
+            .map(|(_, step)| step.clone())
+            .collect::<Vec<_>>();
+        repository
+            .begin_operation(
+                turn,
+                &operation_id,
+                OperationKind::Install,
+                LOCAL_PROVIDER,
+                &steps,
+            )
+            .map_err(|_| ImportError::Database)?;
+
+        let mut records = Vec::with_capacity(ready.len());
+        for (import, _) in &ready {
+            match font_platform::install_planned_user_font(
+                &import.bytes,
+                &import.installation,
+                &operation_id,
+            ) {
+                Ok(()) => {
+                    records.push(import.record(&operation_id));
+                    outcomes.push(import.installed());
+                }
+                Err(error) => outcomes.push(import.failed(&error.to_string())),
+            }
+        }
+
+        // Closing the journal records what succeeded and drops the intent in one transaction, so
+        // the ledger never claims a font that is not there and never forgets one that is.
+        repository
+            .commit_operation(&operation_id, &records)
+            .map_err(|_| ImportError::Database)?;
+
+        Ok(outcomes)
+    }
+}
+
+impl PreparedImport {
+    /// What the journal writes down about this font before anything changes.
+    fn step(&self) -> OperationStep {
+        OperationStep {
+            artifact_id: self.hash.clone(),
+            display_name: self.display_name.clone(),
+            installed_path: self
                 .installation
                 .installed_path
                 .to_string_lossy()
                 .into_owned(),
-            registry_value_name: import.installation.registry_value_name.clone(),
+            registry_value_name: self.installation.registry_value_name.clone(),
             // An installation has nothing to set aside: undoing it removes what it wrote.
             quarantine_path: String::new(),
-        })
-        .collect::<Vec<_>>();
-
-    repository
-        .begin_operation(operation_id, OperationKind::Install, LOCAL_PROVIDER, &steps)
-        .map_err(|_| ImportError::Database)?;
-
-    let mut records = Vec::new();
-    for import in &prepared {
-        match font_platform::install_planned_user_font(
-            &import.bytes,
-            &import.installation,
-            operation_id,
-        ) {
-            Ok(()) => {
-                records.push(ManagedInstallationRecord {
-                    id: format!("{LOCAL_PROVIDER}:{}", import.hash),
-                    provider: LOCAL_PROVIDER.to_owned(),
-                    family_id: import.family_name.clone(),
-                    artifact_id: import.hash.clone(),
-                    family_name: import.family_name.clone(),
-                    display_name: import.display_name.clone(),
-                    // There is no upstream revision behind a file from this computer, and
-                    // recording the path it came from would only invite trusting it later.
-                    source_commit: String::new(),
-                    source_hash: import.hash.clone(),
-                    installed_path: import
-                        .installation
-                        .installed_path
-                        .to_string_lossy()
-                        .into_owned(),
-                    registry_value_name: import.installation.registry_value_name.clone(),
-                    // A font from this computer carries whatever licence it states inside itself;
-                    // FontNest has no separate licence file to preserve beside it.
-                    license: String::new(),
-                    license_path: String::new(),
-                    operation_id: operation_id.to_owned(),
-                });
-                outcomes.push(ImportOutcome {
-                    source_path: import.path.to_string_lossy().into_owned(),
-                    file_name: import.file_name.clone(),
-                    installed: true,
-                    display_name: Some(import.display_name.clone()),
-                    refusal: None,
-                    failure: None,
-                });
-            }
-            Err(error) => outcomes.push(ImportOutcome {
-                source_path: import.path.to_string_lossy().into_owned(),
-                file_name: import.file_name.clone(),
-                installed: false,
-                display_name: None,
-                refusal: None,
-                failure: Some(error.to_string()),
-            }),
         }
     }
 
-    // Closing the journal records what succeeded and drops the intent in one transaction, so the
-    // ledger never claims a font that is not there and never forgets one that is.
-    repository
-        .commit_operation(operation_id, &records)
-        .map_err(|_| ImportError::Database)?;
+    /// What the ledger records once the font is installed.
+    fn record(&self, operation_id: &str) -> ManagedInstallationRecord {
+        ManagedInstallationRecord {
+            id: format!("{LOCAL_PROVIDER}:{}", self.hash),
+            provider: LOCAL_PROVIDER.to_owned(),
+            family_id: self.family_name.clone(),
+            artifact_id: self.hash.clone(),
+            family_name: self.family_name.clone(),
+            display_name: self.display_name.clone(),
+            // There is no upstream revision behind a file from this computer, and recording the
+            // path it came from would only invite trusting it later.
+            source_commit: String::new(),
+            source_hash: self.hash.clone(),
+            installed_path: self
+                .installation
+                .installed_path
+                .to_string_lossy()
+                .into_owned(),
+            registry_value_name: self.installation.registry_value_name.clone(),
+            // A font from this computer carries whatever licence it states inside itself; FontNest
+            // has no separate licence file to preserve beside it.
+            license: String::new(),
+            license_path: String::new(),
+            operation_id: operation_id.to_owned(),
+        }
+    }
 
-    Ok(outcomes)
+    fn installed(&self) -> ImportOutcome {
+        ImportOutcome {
+            installed: true,
+            display_name: Some(self.display_name.clone()),
+            ..self.not_installed()
+        }
+    }
+
+    fn refused(&self, verdict: ImportVerdict) -> ImportOutcome {
+        ImportOutcome {
+            refusal: Some(verdict),
+            ..self.not_installed()
+        }
+    }
+
+    fn failed(&self, failure: &str) -> ImportOutcome {
+        ImportOutcome {
+            failure: Some(failure.to_owned()),
+            ..self.not_installed()
+        }
+    }
+
+    fn not_installed(&self) -> ImportOutcome {
+        ImportOutcome {
+            source_path: self.path.to_string_lossy().into_owned(),
+            file_name: self.file_name.clone(),
+            installed: false,
+            display_name: None,
+            refusal: None,
+            failure: None,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{EmbeddingPermission, ImportVerdict, collect_candidates, review, review_bytes};
+    #[cfg(windows)]
+    use super::{ImportBatch, UNFINISHED};
+    #[cfg(windows)]
+    use crate::managed_installations::{ManagedInstallationRepository, OperationKind};
+    #[cfg(windows)]
+    use crate::managed_operations::OperationTurn;
     use crate::managed_ownership::content_hash;
     use std::collections::HashSet;
     use std::fs;
@@ -924,6 +1023,81 @@ mod tests {
         assert_eq!(
             plan.installable_bytes,
             u32::try_from(font.len()).expect("a font that fits")
+        );
+    }
+
+    /// A batch holding one real font, read and waiting for its turn.
+    ///
+    /// Neither test that uses it lets the font get as far as being installed, and neither may reach
+    /// this computer if that ever stops being true. So the font is aimed at a file that is already
+    /// there, in the test's own folder: an install that goes ahead is refused before it has written
+    /// or registered anything.
+    #[cfg(windows)]
+    fn a_waiting_batch(root: &std::path::Path) -> (ManagedInstallationRepository, ImportBatch) {
+        let file = root.join("Waiting.ttf");
+        fs::write(&file, a_real_font()).expect("the chosen file");
+        let repository = ManagedInstallationRepository::in_app_data_dir(&root.join("data"));
+        repository.initialize().expect("the migrations");
+        let mut batch = ImportBatch::prepare(&[file], &repository).expect("the ledger reads");
+        assert_eq!(batch.prepared.len(), 1, "the font is ready to install");
+
+        let occupied = root.join("occupied.ttf");
+        fs::write(&occupied, b"already here").expect("the occupied target");
+        batch.prepared[0].installation.installed_path = occupied;
+        (repository, batch)
+    }
+
+    // Two imports of one file can be read before either has its turn. The second finds out when
+    // its turn comes, from the ledger as it is then.
+    #[cfg(windows)]
+    #[test]
+    fn a_font_imported_while_this_one_waited_is_already_installed() {
+        let temp = tempdir().expect("a temporary directory");
+        let (repository, batch) = a_waiting_batch(temp.path());
+        let record = batch.prepared[0].record("local:earlier");
+        repository
+            .commit_operation("local:earlier", &[record])
+            .expect("the other import");
+
+        let outcomes = batch
+            .install(&OperationTurn::for_test(), &repository)
+            .expect("the import ran");
+
+        assert_eq!(outcomes.len(), 1);
+        assert!(!outcomes[0].installed);
+        assert_eq!(outcomes[0].refusal, Some(ImportVerdict::AlreadyInstalled));
+        assert_eq!(outcomes[0].failure, None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_font_an_unfinished_operation_holds_is_left_out_of_an_import() {
+        let temp = tempdir().expect("a temporary directory");
+        let (repository, batch) = a_waiting_batch(temp.path());
+        repository
+            .begin_operation(
+                &OperationTurn::for_test(),
+                "earlier:operation",
+                OperationKind::Uninstall,
+                "google-fonts",
+                &[batch.prepared[0].step()],
+            )
+            .expect("the journal entry");
+
+        let outcomes = batch
+            .install(&OperationTurn::for_test(), &repository)
+            .expect("the import ran");
+
+        assert_eq!(outcomes.len(), 1);
+        assert!(!outcomes[0].installed);
+        assert_eq!(outcomes[0].failure.as_deref(), Some(UNFINISHED));
+        assert_eq!(
+            repository
+                .interrupted_operations()
+                .expect("the journal")
+                .len(),
+            1,
+            "nothing was started"
         );
     }
 }

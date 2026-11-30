@@ -8,10 +8,13 @@
 		appUpdater,
 		checkForUpdates,
 		installAvailableUpdate,
-		progressPercent
+		progressPercent,
+		updateInProgress
 	} from '$lib/app-updater';
 
 	import type { ManagedFontInventory } from '$lib/bindings/ManagedFontInventory';
+	import type { ManagedFontSummary } from '$lib/bindings/ManagedFontSummary';
+	import type { QuarantinedFontSummary } from '$lib/bindings/QuarantinedFontSummary';
 	import {
 		byFamily,
 		formatBytes,
@@ -20,6 +23,7 @@
 		setAsideBytes,
 		sourceLabel
 	} from '$lib/fonts/managed';
+	import type { ManagedAction } from '$lib/fonts/managed-operations.svelte';
 
 	import type { KeyBinding } from '$lib/bindings/KeyBinding';
 	import { COMMANDS } from '$lib/customize/command-titles';
@@ -40,7 +44,8 @@
 		onPreviewText,
 		onViewReleaseNotes,
 		inventory,
-		busyId,
+		pending,
+		problems,
 		onRemove,
 		onRestore,
 		onDiscard,
@@ -58,11 +63,13 @@
 		onPreviewText: (value: string) => void;
 		onViewReleaseNotes: () => void;
 		inventory: ManagedFontInventory;
-		/** The font a removal or a restore is working on, so only its own button says so. */
-		busyId: string | null;
-		onRemove: (id: string) => void;
-		onRestore: (id: string) => void;
-		onDiscard: (id: string) => void;
+		/** What is happening to each busy font, so its own buttons say so and the rest stay live. */
+		pending: ReadonlyMap<string, ManagedAction>;
+		/** Why the last thing asked for a font did not happen. */
+		problems: ReadonlyMap<string, string>;
+		onRemove: (font: ManagedFontSummary) => void;
+		onRestore: (font: QuarantinedFontSummary) => void;
+		onDiscard: (font: QuarantinedFontSummary) => void;
 		customization: Customization;
 		bindings: KeyBinding[];
 		onToast: (message: string, tone: 'success' | 'error') => void;
@@ -76,9 +83,7 @@
 
 	let updatePercent = $derived(progressPercent($appUpdater.downloaded, $appUpdater.total));
 	let updateBusy = $derived(
-		$appUpdater.status === 'checking' ||
-			$appUpdater.status === 'downloading' ||
-			$appUpdater.status === 'installing'
+		$appUpdater.status === 'checking' || updateInProgress($appUpdater.status)
 	);
 
 	function updateStatusText(): string {
@@ -92,6 +97,9 @@
 				? 'Downloading the verified update…'
 				: `Downloading the verified update… ${updatePercent}%`;
 		}
+		if ($appUpdater.status === 'waiting') {
+			return 'Waiting for a font change to finish. FontNest will close after that.';
+		}
 		if ($appUpdater.status === 'installing') {
 			return 'Installing the update. FontNest will close shortly.';
 		}
@@ -102,6 +110,16 @@
 		return 'Updates are checked automatically after FontNest starts.';
 	}
 </script>
+
+{#snippet problem(id: string)}
+	{@const reason = problems.get(id)}
+	{#if reason}
+		<p class="problem">
+			<Icon name="alert" size={15} />
+			<span>{reason}</span>
+		</p>
+	{/if}
+{/snippet}
 
 <section class="settings-view" aria-labelledby="settings-title">
 	<header class="view-toolbar">
@@ -260,11 +278,14 @@
 											<span class="font-source">{sourceLabel(font)}</span>
 											<button
 												type="button"
-												disabled={busyId === font.id}
-												onclick={() => onRemove(font.id)}
+												disabled={pending.has(font.id)}
+												onclick={() => onRemove(font)}
 											>
-												{busyId === font.id ? 'Removing…' : 'Remove'}
+												{pending.get(font.id) === 'remove'
+													? 'Removing…'
+													: 'Remove'}
 											</button>
+											{@render problem(font.id)}
 										</li>
 									{/each}
 								</ul>
@@ -291,22 +312,31 @@
 										</span>
 										<button
 											type="button"
-											disabled={busyId === font.id}
-											onclick={() => onRestore(font.id)}
+											disabled={pending.has(font.id)}
+											onclick={() => {
+												confirmingId = null;
+												onRestore(font);
+											}}
 										>
-											{busyId === font.id ? 'Working…' : 'Put back'}
+											{pending.get(font.id) === 'restore'
+												? 'Putting back…'
+												: 'Put back'}
 										</button>
 										<button
 											type="button"
 											class="discard"
-											disabled={busyId === font.id}
+											disabled={pending.has(font.id)}
 											onclick={() =>
 												(confirmingId =
 													confirmingId === font.id ? null : font.id)}
 										>
-											Delete
+											{pending.get(font.id) === 'discard'
+												? 'Deleting…'
+												: 'Delete'}
 										</button>
 									</div>
+
+									{@render problem(font.id)}
 
 									{#if confirmingId === font.id}
 										<div
@@ -332,7 +362,7 @@
 													class="discard"
 													onclick={() => {
 														confirmingId = null;
-														onDiscard(font.id);
+														onDiscard(font);
 													}}
 												>
 													Delete permanently
@@ -573,9 +603,10 @@
 
 	.managed-font {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: baseline;
 		justify-content: space-between;
-		gap: var(--space-md);
+		gap: var(--space-xs) var(--space-md);
 		padding: var(--space-xs) var(--space-sm);
 		border: 1px solid var(--color-border);
 		border-radius: var(--radius-sm);
@@ -618,15 +649,49 @@
 
 	.set-aside-font {
 		flex-direction: column;
+		flex-wrap: nowrap;
 		align-items: stretch;
 		gap: var(--space-sm);
 	}
 
 	.set-aside-row {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: baseline;
 		justify-content: space-between;
-		gap: var(--space-md);
+		gap: var(--space-xs) var(--space-md);
+	}
+
+	/* Two buttons and where it came from leave a name very little room, so it takes a line of its
+	   own rather than breaking in the middle of a word. */
+	.set-aside-row .font-name {
+		flex-basis: 12rem;
+	}
+
+	/* Keeps the two buttons together at the end when they wrap onto a line of their own. */
+	.set-aside-row button:first-of-type {
+		margin-left: auto;
+	}
+
+	.managed-font .problem {
+		display: flex;
+		max-width: 62ch;
+		flex-basis: 100%;
+		align-items: flex-start;
+		gap: var(--space-xs);
+		margin: 0;
+		color: var(--color-danger);
+		line-height: 1.45;
+	}
+
+	/* Optically centered on the first line of the reason. */
+	.problem :global(svg) {
+		flex: none;
+		margin-top: 2px;
+	}
+
+	.problem span {
+		color: var(--color-text);
 	}
 
 	.managed-font button.discard {

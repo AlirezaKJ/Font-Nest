@@ -71,6 +71,12 @@ code does not meet them yet.
     Settings. Every theme passes the WCAG 2.2 AA check in `customize_theme.rs` before it applies.
 20. Every customization document carries `"version"` and refuses unknown keys. A document that
     fails never takes effect: the last good version stays and the reason goes in `<file>.error`.
+21. Managed operations run one at a time. Every command that changes managed fonts goes through
+    `run_managed_operation`, which lends it an `OperationTurn`; `begin_operation` needs one. Decide
+    everything after the turn is taken, and download or read files before it. The journal refuses
+    an entry that names a file, registration or set-aside copy an open entry still holds. A request
+    made twice is not an error, and Put back and Delete act only on the exact copy they name
+    (`copyId`).
 
 ## Where things are written down
 

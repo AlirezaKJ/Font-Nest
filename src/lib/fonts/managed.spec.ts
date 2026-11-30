@@ -25,7 +25,8 @@ const REFUSALS: FontRemovalRefusal[] = [
 	'changed',
 	'notRegistered',
 	'protected',
-	'unreadable'
+	'unreadable',
+	'unfinished'
 ];
 
 function installed(
@@ -49,6 +50,7 @@ function setAside(
 ): QuarantinedFontSummary {
 	return {
 		id: `google-fonts:${displayName}`,
+		copyId: 'copy:0123456789abcdef0123456789abcdef',
 		provider: 'google-fonts',
 		familyName: 'Inter',
 		displayName,

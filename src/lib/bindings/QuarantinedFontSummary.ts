@@ -3,7 +3,12 @@
 /**
  * One font a removal set aside, and has not been asked to put back.
  */
-export type QuarantinedFontSummary = { id: string, provider: string, familyName: string, displayName: string, imported: boolean, 
+export type QuarantinedFontSummary = { id: string, 
+/**
+ * Which copy of the font this is. Putting one back or deleting it names the copy as well as
+ * the font, so a request made about this one can never reach another.
+ */
+copyId: string, provider: string, familyName: string, displayName: string, imported: boolean, 
 /**
  * Seconds since the Unix epoch, so the interface can say how long ago.
  *

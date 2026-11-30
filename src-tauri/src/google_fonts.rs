@@ -20,8 +20,10 @@ use crate::font_platform::{
 };
 use crate::local_fonts::{PreviewStore, preview_url};
 use crate::managed_installations::{
-    ManagedInstallationRecord, ManagedInstallationRepository, OperationKind, OperationStep,
+    BeginError, ManagedInstallationRecord, ManagedInstallationRepository, OperationKind,
+    OperationStep,
 };
+use crate::managed_operations::OperationTurn;
 // Artifacts are published as Git blobs, so the digest that verifies a download is the same one
 // that later proves an installed file still holds the bytes it was installed with.
 use crate::managed_ownership::{
@@ -54,11 +56,22 @@ pub enum GoogleFontsError {
     FontValidation,
     #[error("the managed installation ledger is unavailable")]
     Database,
+    #[error("an operation that never finished still holds one of the fonts")]
+    Unfinished,
     #[error("the operating system rejected the font installation")]
     Platform,
     #[cfg(not(windows))]
     #[error("font installation is unsupported on this platform")]
     UnsupportedPlatform,
+}
+
+impl From<BeginError> for GoogleFontsError {
+    fn from(error: BeginError) -> Self {
+        match error {
+            BeginError::Unfinished => Self::Unfinished,
+            BeginError::Storage(_) => Self::Database,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -262,11 +275,39 @@ pub async fn prepare_preview(
     })
 }
 
-pub async fn install_fonts(
+/// What an install is waiting to do once everything it needs is on this computer.
+#[derive(Debug)]
+pub enum InstallPreparation {
+    /// The ledger already has everything that was asked for, so there is nothing to wait for.
+    AlreadyInstalled(GoogleFontInstallResult),
+    Ready(Box<PreparedInstall>),
+}
+
+/// Verified fonts and their licence, waiting for a turn to be installed.
+#[derive(Debug)]
+pub struct PreparedInstall {
+    family: GoogleFontFamily,
+    source_commit: String,
+    license_path: PathBuf,
+    downloads: Vec<DownloadedFont>,
+}
+
+/// Checks an install request and fetches everything it needs.
+///
+/// This is the part that depends on the network and can take minutes, so it happens before the
+/// install takes its turn. It changes nothing that is managed: only the download cache and the
+/// preserved licence.
+///
+/// # Errors
+///
+/// Returns [`GoogleFontsError::InvalidRequest`] for a selection this build does not have or that
+/// is too large, [`GoogleFontsError::Database`] when the ledger cannot be read, and the download,
+/// integrity or validation error when a font or its licence cannot be fetched as published.
+pub async fn prepare_install(
     request: &InstallGoogleFontRequest,
     cache_dir: &Path,
     app_data_dir: &Path,
-) -> Result<GoogleFontInstallResult, GoogleFontsError> {
+) -> Result<InstallPreparation, GoogleFontsError> {
     let manifest = bundled_manifest()?;
     let family = manifest
         .families
@@ -283,10 +324,9 @@ pub async fn install_fonts(
         return Err(GoogleFontsError::InvalidRequest);
     }
     let repository = installation_repository(app_data_dir);
-    let repository_for_read = repository.clone();
     let family_id = family.id.clone();
     let already_installed = tauri::async_runtime::spawn_blocking(move || {
-        repository_for_read
+        repository
             .installed_artifact_ids(PROVIDER_ID, &family_id)
             .map_err(|_| GoogleFontsError::Database)
     })
@@ -299,12 +339,14 @@ pub async fn install_fonts(
         .collect::<Vec<_>>();
 
     if pending.is_empty() {
-        return Ok(GoogleFontInstallResult {
-            family_id: family.id,
-            family_name: family.family,
-            installed_artifact_ids: Vec::new(),
-            already_installed_artifact_ids: already_installed,
-        });
+        return Ok(InstallPreparation::AlreadyInstalled(
+            GoogleFontInstallResult {
+                family_id: family.id,
+                family_name: family.family,
+                installed_artifact_ids: Vec::new(),
+                already_installed_artifact_ids: already_installed,
+            },
+        ));
     }
 
     let license_path = preserve_license(&family, app_data_dir).await?;
@@ -313,21 +355,60 @@ pub async fn install_fonts(
         downloads.push(cached_font(&artifact, cache_dir).await?);
     }
 
-    let completed = journalled_install(
-        &repository,
-        &family,
-        &manifest.source_commit,
-        &license_path,
+    Ok(InstallPreparation::Ready(Box::new(PreparedInstall {
+        family,
+        source_commit: manifest.source_commit.clone(),
+        license_path,
         downloads,
-    )
-    .await?;
+    })))
+}
+
+/// Installs what [`prepare_install`] fetched, once it is this install's turn.
+///
+/// What the ledger holds is asked again here. The same fonts may have been installed by a request
+/// that was ahead in line, and those are reported as already there rather than installed twice.
+///
+/// # Errors
+///
+/// Returns [`GoogleFontsError::Unfinished`] when an operation that never finished still holds one
+/// of the fonts, [`GoogleFontsError::Database`] when the ledger cannot be read or written, and
+/// [`GoogleFontsError::Platform`] when a font could not be installed. Nothing is left half
+/// installed in any of those cases.
+pub fn complete_install(
+    turn: &OperationTurn,
+    prepared: PreparedInstall,
+    repository: &ManagedInstallationRepository,
+) -> Result<GoogleFontInstallResult, GoogleFontsError> {
+    let PreparedInstall {
+        family,
+        source_commit,
+        license_path,
+        mut downloads,
+    } = prepared;
+    let already_installed = repository
+        .installed_artifact_ids(PROVIDER_ID, &family.id)
+        .map_err(|_| GoogleFontsError::Database)?;
+    downloads.retain(|download| !already_installed.contains(&download.artifact.id));
+
+    let completed = if downloads.is_empty() {
+        Vec::new()
+    } else {
+        journalled_install(
+            turn,
+            repository,
+            &family,
+            &source_commit,
+            &license_path,
+            downloads,
+        )?
+    };
 
     Ok(GoogleFontInstallResult {
         family_id: family.id,
         family_name: family.family,
         installed_artifact_ids: completed
-            .iter()
-            .map(|installation| installation.artifact.id.clone())
+            .into_iter()
+            .map(|installation| installation.artifact.id)
             .collect(),
         already_installed_artifact_ids: already_installed,
     })
@@ -340,7 +421,8 @@ pub async fn install_fonts(
 /// then record the installations and close the intent record in one transaction. Failing anywhere
 /// after the intent record exists leaves either a clean computer or a journal entry the next
 /// launch cleans up.
-async fn journalled_install(
+fn journalled_install(
+    turn: &OperationTurn,
     repository: &ManagedInstallationRepository,
     family: &GoogleFontFamily,
     source_commit: &str,
@@ -376,25 +458,19 @@ async fn journalled_install(
             quarantine_path: String::new(),
         })
         .collect::<Vec<_>>();
-    let journal = repository.clone();
-    let journal_id = operation_id.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        journal.begin_operation(&journal_id, OperationKind::Install, PROVIDER_ID, &steps)
-    })
-    .await
-    .map_err(|_| GoogleFontsError::Database)?
-    .map_err(|_| GoogleFontsError::Database)?;
+    repository.begin_operation(
+        turn,
+        &operation_id,
+        OperationKind::Install,
+        PROVIDER_ID,
+        &steps,
+    )?;
 
-    let batch_id = operation_id.clone();
-    let outcome =
-        tauri::async_runtime::spawn_blocking(move || install_batch(downloads, plans, &batch_id))
-            .await
-            .map_err(|_| GoogleFontsError::Platform)?;
-    if let Some(error) = outcome.error {
-        abandon_operation(repository, &operation_id, outcome.completed).await;
+    let InstallBatchOutcome { completed, error } = install_batch(downloads, plans, &operation_id);
+    if let Some(error) = error {
+        abandon_operation(repository, &operation_id, &completed);
         return Err(error);
     }
-    let completed = outcome.completed;
 
     let records = completed
         .iter()
@@ -418,15 +494,11 @@ async fn journalled_install(
             operation_id: operation_id.clone(),
         })
         .collect::<Vec<_>>();
-    let ledger = repository.clone();
-    let ledger_id = operation_id.clone();
     // Recording the installations and closing the journal entry is one transaction: FontNest only
     // ever claims a font it can prove it placed.
-    let committed =
-        tauri::async_runtime::spawn_blocking(move || ledger.commit_operation(&ledger_id, &records))
-            .await;
-    if !matches!(committed, Ok(Ok(()))) {
-        abandon_operation(repository, &operation_id, completed).await;
+    if let Err(error) = repository.commit_operation(&operation_id, &records) {
+        log::error!("Installed fonts could not be recorded, so they are being taken back: {error}");
+        abandon_operation(repository, &operation_id, &completed);
         return Err(GoogleFontsError::Database);
     }
 
@@ -452,6 +524,7 @@ fn bundled_manifest() -> Result<&'static GoogleFontsManifest, GoogleFontsError> 
 /// [`GoogleFontsError::Database`] when the ledger cannot be read or written, and
 /// [`GoogleFontsError::Platform`] when a proven font could not be taken out of service.
 pub fn uninstall_fonts(
+    turn: &OperationTurn,
     request: &UninstallGoogleFontRequest,
     app_data_dir: &Path,
 ) -> Result<GoogleFontUninstallResult, GoogleFontsError> {
@@ -468,6 +541,7 @@ pub fn uninstall_fonts(
         .ok_or(GoogleFontsError::InvalidRequest)?;
 
     let outcome = uninstall_family(
+        turn,
         &installation_repository(app_data_dir),
         app_data_dir,
         PROVIDER_ID,
@@ -518,6 +592,7 @@ pub(crate) const fn refusal_summary(refusal: OwnershipRefusal) -> FontRemovalRef
         OwnershipRefusal::RegistryMismatch => FontRemovalRefusal::NotRegistered,
         OwnershipRefusal::Protected => FontRemovalRefusal::Protected,
         OwnershipRefusal::Unreadable => FontRemovalRefusal::Unreadable,
+        OwnershipRefusal::Unfinished => FontRemovalRefusal::Unfinished,
     }
 }
 
@@ -794,30 +869,20 @@ fn install_batch(
 /// Takes back everything a failed operation installed and, only when the computer really is clean
 /// again, closes its journal entry. Anything that survives the rollback keeps the entry open on
 /// purpose, so the next launch finishes the job instead of leaving fonts nothing accounts for.
-async fn abandon_operation(
+fn abandon_operation(
     repository: &ManagedInstallationRepository,
     operation_id: &str,
-    completed: Vec<CompletedInstallation>,
+    completed: &[CompletedInstallation],
 ) {
-    let rollback_id = operation_id.to_owned();
-    let clean = tauri::async_runtime::spawn_blocking(move || roll_back(&completed, &rollback_id))
-        .await
-        .unwrap_or(false);
-    if !clean {
+    if !roll_back(completed, operation_id) {
         log::error!(
             "A failed font installation could not be fully undone. FontNest will finish undoing it at the next launch."
         );
         return;
     }
-
-    let repository = repository.clone();
-    let operation_id = operation_id.to_owned();
-    let closed =
-        tauri::async_runtime::spawn_blocking(move || repository.discard_operation(&operation_id))
-            .await;
-    if !matches!(closed, Ok(Ok(()))) {
+    if let Err(error) = repository.discard_operation(operation_id) {
         log::error!(
-            "An undone font operation stayed in the journal. The next launch closes it; nothing is left on the computer."
+            "An undone font operation stayed in the journal: {error}. The next launch closes it; nothing is left on the computer."
         );
     }
 }
@@ -1131,8 +1196,14 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{
-        GoogleFontPageRequest, catalogue_page, git_blob_sha, parse_manifest, selected_artifacts,
+        DownloadedFont, GoogleFontPageRequest, PROVIDER_ID, PreparedInstall, catalogue_page,
+        complete_install, git_blob_sha, parse_manifest, selected_artifacts,
     };
+    use crate::font_platform::{ValidatedFontMetadata, plan_user_font_installation};
+    use crate::managed_installations::{
+        ManagedInstallationRecord, ManagedInstallationRepository, OperationKind, OperationStep,
+    };
+    use crate::managed_operations::OperationTurn;
 
     const MANIFEST: &str = r#"
     {
@@ -1195,6 +1266,100 @@ mod tests {
       ]
     }
     "#;
+
+    /// Inter, downloaded and waiting for its turn.
+    fn a_waiting_install() -> PreparedInstall {
+        let manifest = parse_manifest(MANIFEST).expect("a trusted manifest");
+        let family = manifest.families[0].clone();
+        PreparedInstall {
+            downloads: vec![DownloadedFont {
+                artifact: family.artifacts[0].clone(),
+                bytes: b"font".to_vec(),
+                metadata: ValidatedFontMetadata {
+                    family_name: "Inter".to_owned(),
+                    full_name: "Inter Regular".to_owned(),
+                },
+            }],
+            family,
+            source_commit: manifest.source_commit,
+            license_path: std::path::PathBuf::from("inter-OFL.txt"),
+        }
+    }
+
+    /// Makes the journal refuse this install, so a test that expects it never to start cannot reach
+    /// this computer if that ever stops being true.
+    fn hold(repository: &ManagedInstallationRepository, waiting: &PreparedInstall) {
+        for download in &waiting.downloads {
+            let Ok(plan) = plan_user_font_installation(
+                &download.artifact.file_name,
+                &download.artifact.git_blob_sha,
+                &download.metadata,
+            ) else {
+                return; // A platform that installs nothing has nothing to hold.
+            };
+            repository
+                .begin_operation(
+                    &OperationTurn::for_test(),
+                    "earlier:operation",
+                    OperationKind::Uninstall,
+                    PROVIDER_ID,
+                    &[OperationStep {
+                        artifact_id: download.artifact.id.clone(),
+                        display_name: plan.display_name,
+                        installed_path: plan.installed_path.to_string_lossy().into_owned(),
+                        registry_value_name: plan.registry_value_name,
+                        quarantine_path: String::new(),
+                    }],
+                )
+                .expect("the journal entry");
+        }
+    }
+
+    fn a_ledger(root: &std::path::Path) -> ManagedInstallationRepository {
+        let repository = ManagedInstallationRepository::in_app_data_dir(root);
+        repository.initialize().expect("the migrations");
+        repository
+    }
+
+    // Two installs of one family can be downloaded before either has its turn. The second finds
+    // out when its turn comes, from the ledger as it is then, and installs nothing twice.
+    #[test]
+    fn a_family_installed_while_this_one_waited_is_already_installed() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let repository = a_ledger(temp.path());
+        repository
+            .commit_operation(
+                "google-fonts:earlier",
+                &[ManagedInstallationRecord {
+                    id: "google-fonts:gf:inter:regular".to_owned(),
+                    provider: PROVIDER_ID.to_owned(),
+                    family_id: "gf:inter".to_owned(),
+                    artifact_id: "gf:inter:regular".to_owned(),
+                    family_name: "Inter".to_owned(),
+                    display_name: "Inter Regular".to_owned(),
+                    source_commit: String::new(),
+                    source_hash: "4c20c9e8d7c89c5f0f6f7b4ea989b7e7f4e6c8b2".to_owned(),
+                    installed_path: "FontNest-4c20c9e8d7c8-Inter.ttf".to_owned(),
+                    registry_value_name: "Inter Regular (TrueType)".to_owned(),
+                    license: "OFL-1.1".to_owned(),
+                    license_path: String::new(),
+                    operation_id: "google-fonts:earlier".to_owned(),
+                }],
+            )
+            .expect("the other install");
+
+        let waiting = a_waiting_install();
+        hold(&repository, &waiting);
+
+        let result = complete_install(&OperationTurn::for_test(), waiting, &repository)
+            .expect("there is nothing left to do");
+
+        assert!(result.installed_artifact_ids.is_empty());
+        assert_eq!(
+            result.already_installed_artifact_ids,
+            vec!["gf:inter:regular"]
+        );
+    }
 
     #[test]
     fn bundled_manifest_is_validated_before_use() {

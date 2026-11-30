@@ -5,6 +5,7 @@ import type { AppUpdateInfo } from '$lib/bindings/AppUpdateInfo';
 import type { CustomizationSnapshot } from '$lib/bindings/CustomizationSnapshot';
 import type { CustomizeOutcome } from '$lib/bindings/CustomizeOutcome';
 import type { FontCatalogue } from '$lib/bindings/FontCatalogue';
+import type { FontDiscardReport } from '$lib/bindings/FontDiscardReport';
 import type { FontFaceInspection } from '$lib/bindings/FontFaceInspection';
 import type { FontGlyphOutline } from '$lib/bindings/FontGlyphOutline';
 import type { FontGlyphOutlineRequest } from '$lib/bindings/FontGlyphOutlineRequest';
@@ -19,6 +20,7 @@ import type { GoogleFontUninstallResult } from '$lib/bindings/GoogleFontUninstal
 import type { ImportOutcome } from '$lib/bindings/ImportOutcome';
 import type { ImportPlan } from '$lib/bindings/ImportPlan';
 import type { FontRemovalReport } from '$lib/bindings/FontRemovalReport';
+import type { FontRestoreReport } from '$lib/bindings/FontRestoreReport';
 import type { ManagedFontInventory } from '$lib/bindings/ManagedFontInventory';
 import type { LoadedPreferences } from '$lib/bindings/LoadedPreferences';
 import type { ManagedStorageStatus } from '$lib/bindings/ManagedStorageStatus';
@@ -182,13 +184,17 @@ export function removeManagedFont(id: string): Promise<FontRemovalReport> {
 	return invoke<FontRemovalReport>('remove_managed_font', { id });
 }
 
-export function restoreManagedFont(id: string): Promise<void> {
-	return invoke<void>('restore_managed_font', { id });
+/** Puts one set-aside copy of a font back. The copy is named as well as the font. */
+export function restoreManagedFont(id: string, copyId: string): Promise<FontRestoreReport> {
+	return invoke<FontRestoreReport>('restore_managed_font', { id, copyId });
 }
 
-/** Deletes a set-aside font for good, and reports the bytes that frees. */
-export function discardManagedFont(id: string): Promise<number> {
-	return invoke<number>('discard_managed_font', { id });
+/**
+ * Deletes one set-aside copy of a font for good, and reports the bytes that frees. It deletes the
+ * copy named or nothing: a copy set aside after the person was asked is never deleted in its place.
+ */
+export function discardManagedFont(id: string, copyId: string): Promise<FontDiscardReport> {
+	return invoke<FontDiscardReport>('discard_managed_font', { id, copyId });
 }
 
 // Customization. Rust reads and checks every theme, layout, key binding, template and mod; the

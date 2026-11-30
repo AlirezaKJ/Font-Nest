@@ -10,6 +10,10 @@ export type FontRemovalReport = {
  */
 removed: boolean, 
 /**
+ * True when an earlier request had already removed it, so there was nothing left to do.
+ */
+alreadyRemoved: boolean, 
+/**
  * Set when `FontNest` would not remove it, with the check that stopped. The font is still
  * installed and still registered.
  */

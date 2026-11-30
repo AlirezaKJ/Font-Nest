@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::font_identity::IdentityKey;
+use crate::managed_operations::{JournalClaim, JournalClaims, OperationTurn};
 
 /// File name of the managed-installation ledger inside the application data directory.
 pub const LEDGER_FILE_NAME: &str = "fontnest.sqlite3";
@@ -198,6 +199,65 @@ pub struct QuarantinedFont {
     pub license_path: String,
     /// Seconds since the Unix epoch.
     pub removed_at: i64,
+}
+
+impl QuarantinedFont {
+    /// Which copy this is, as a name the interface can hold.
+    ///
+    /// A font's own identifier does not say. It stays the same when a font is put back and removed
+    /// again, and by then it names a different file: a request made about the first copy would
+    /// reach the second. Each copy is kept somewhere no other ever was, so where it is kept is
+    /// what tells them apart, digested because the interface is never given a path.
+    #[must_use]
+    pub fn copy_id(&self) -> String {
+        use std::fmt::Write as _;
+
+        use sha2::{Digest, Sha256};
+
+        Sha256::digest(self.quarantine_path.as_bytes())
+            .iter()
+            .take(COPY_ID_BYTES)
+            .fold(COPY_ID_PREFIX.to_owned(), |mut id, byte| {
+                let _ = write!(id, "{byte:02x}");
+                id
+            })
+    }
+}
+
+/// What every set-aside copy's identifier starts with.
+const COPY_ID_PREFIX: &str = "copy:";
+
+/// How much of the digest a copy's identifier carries. As much as a face or family identifier.
+const COPY_ID_BYTES: usize = 16;
+
+/// Whether a string has the shape of a set-aside copy's identifier.
+#[must_use]
+pub fn is_copy_id(value: &str) -> bool {
+    value.strip_prefix(COPY_ID_PREFIX).is_some_and(|digest| {
+        digest.len() == COPY_ID_BYTES * 2 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
+/// Whether a string has the shape of a managed installation's identifier: the source that put the
+/// font here, then what that source calls it.
+#[must_use]
+pub fn is_installation_id(value: &str) -> bool {
+    use crate::google_fonts::is_safe_id;
+
+    value
+        .split_once(':')
+        .is_some_and(|(provider, artifact)| is_safe_id(provider) && is_safe_id(artifact))
+}
+
+/// Why the journal would not open an entry.
+#[derive(Debug, thiserror::Error)]
+pub enum BeginError {
+    #[error("the font operation journal could not be written")]
+    Storage(#[from] rusqlite::Error),
+    /// Nothing was written. An operation that never finished still holds one of these fonts, and
+    /// the next launch is going to act on it.
+    #[error("an operation that never finished still holds one of these fonts")]
+    Unfinished,
 }
 
 /// What an interrupted operation was in the middle of doing. Update and repair join these when
@@ -584,19 +644,30 @@ impl ManagedInstallationRepository {
     /// and registry values are resolved up front rather than discovered as the work proceeds, so
     /// recovery never has to guess where a half-finished install left its files.
     ///
+    /// The turn is what lets a caller in: whatever the steps were decided from is still true, because
+    /// no other operation can have changed it since. What the turn cannot rule out is an operation
+    /// that failed earlier and is still open, so the entry is refused while one of those holds
+    /// anything it names. The check and the entry are one transaction.
+    ///
     /// # Errors
     ///
-    /// Returns the `SQLite` error when the journal cannot be written. The caller must abandon the
+    /// Returns [`BeginError::Unfinished`] when an open operation holds one of these fonts, and
+    /// [`BeginError::Storage`] when the journal cannot be written. The caller must abandon the
     /// operation rather than proceed, because nothing would be able to undo it.
     pub fn begin_operation(
         &self,
+        _turn: &OperationTurn,
         id: &str,
         kind: OperationKind,
         provider: &str,
         steps: &[OperationStep],
-    ) -> Result<(), rusqlite::Error> {
+    ) -> Result<(), BeginError> {
         let mut connection = self.open()?;
         let transaction = connection.transaction()?;
+        let claims = open_claims(&transaction)?;
+        if steps.iter().any(|step| claims.hold_step(kind, step)) {
+            return Err(BeginError::Unfinished);
+        }
         let now = unix_seconds();
 
         transaction.execute(
@@ -625,7 +696,23 @@ impl ManagedInstallationRepository {
             }
         }
 
-        transaction.commit()
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// What the operations still open in the journal hold, for a caller that would rather leave
+    /// those fonts out than have the whole entry refused.
+    ///
+    /// Asked for with the turn held, so the answer stays true until the caller opens its entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns the `SQLite` error when the journal cannot be read.
+    pub fn unfinished_claims(
+        &self,
+        _turn: &OperationTurn,
+    ) -> Result<JournalClaims, rusqlite::Error> {
+        open_claims(&self.open()?)
     }
 
     /// Records what an operation installed and closes its journal entry in the same transaction.
@@ -903,6 +990,27 @@ impl ManagedInstallationRepository {
     }
 }
 
+/// What every open journal entry holds. An entry recovery has given up on is not open: nothing is
+/// going to act on it again, so it holds nothing, and a font it names can be managed once more.
+fn open_claims(connection: &Connection) -> Result<JournalClaims, rusqlite::Error> {
+    let mut statement = connection.prepare(
+        "SELECT operations.kind, steps.installed_path, steps.registry_value_name,
+                steps.quarantine_path
+         FROM managed_operations AS operations
+         JOIN managed_operation_steps AS steps ON steps.operation_id = operations.id
+         WHERE operations.state = ?1",
+    )?;
+    let rows = statement.query_map(params![OPERATION_OPEN], |row| {
+        Ok(JournalClaim {
+            kind: OperationKind::parse(&row.get::<_, String>(0)?),
+            installed_path: row.get(1)?,
+            registry_value_name: row.get(2)?,
+            quarantine_path: row.get(3)?,
+        })
+    })?;
+    Ok(JournalClaims::new(rows.collect::<Result<_, _>>()?))
+}
+
 fn insert_records(
     transaction: &rusqlite::Transaction<'_>,
     records: &[ManagedInstallationRecord],
@@ -959,11 +1067,12 @@ fn schema_version(connection: &Connection) -> Result<i64, rusqlite::Error> {
 #[cfg(test)]
 mod tests {
     use super::{
-        InterruptedOperation, LedgerError, MIGRATIONS, ManagedInstallationRecord,
+        BeginError, InterruptedOperation, LedgerError, MIGRATIONS, ManagedInstallationRecord,
         ManagedInstallationRepository, OperationKind, OperationStep, QuarantinedFont,
-        SCHEMA_VERSION, schema_version,
+        SCHEMA_VERSION, is_copy_id, is_installation_id, schema_version,
     };
     use crate::font_identity::{FileIdentity, face_identity_key, family_identity_key};
+    use crate::managed_operations::OperationTurn;
     use rusqlite::{Connection, TransactionBehavior};
     use std::path::Path;
     use std::time::Duration;
@@ -1004,6 +1113,7 @@ mod tests {
     fn begin(repository: &ManagedInstallationRepository) {
         repository
             .begin_operation(
+                &OperationTurn::for_test(),
                 OPERATION,
                 OperationKind::Install,
                 "google-fonts",
@@ -1034,6 +1144,153 @@ mod tests {
     fn only(operations: &[InterruptedOperation]) -> &InterruptedOperation {
         assert_eq!(operations.len(), 1, "exactly one open operation");
         &operations[0]
+    }
+
+    // An operation that failed earlier is still open, and the next launch is going to act on what
+    // it names. Nothing new may start on any of it before then.
+    #[test]
+    fn the_journal_refuses_a_font_an_open_operation_still_holds() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let repository = ready_repository(temp.path());
+        begin(&repository);
+
+        let refused = repository.begin_operation(
+            &OperationTurn::for_test(),
+            "uninstall:gf:inter:2:4242",
+            OperationKind::Uninstall,
+            "google-fonts",
+            &[sample_step()],
+        );
+
+        assert!(matches!(refused, Err(BeginError::Unfinished)));
+        let open = repository.interrupted_operations().expect("the journal");
+        assert_eq!(only(&open).id, OPERATION, "nothing was written for it");
+    }
+
+    #[test]
+    fn one_held_font_refuses_the_whole_entry() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let repository = ready_repository(temp.path());
+        begin(&repository);
+        let free = OperationStep {
+            installed_path: "C:\\Fonts\\FontNest-bbbbbbbbbbbb-Other.ttf".to_owned(),
+            registry_value_name: "Other Regular (TrueType)".to_owned(),
+            ..sample_step()
+        };
+
+        let refused = repository.begin_operation(
+            &OperationTurn::for_test(),
+            "install:2",
+            OperationKind::Install,
+            "local",
+            &[free, sample_step()],
+        );
+
+        assert!(matches!(refused, Err(BeginError::Unfinished)));
+        assert_eq!(
+            repository
+                .interrupted_operations()
+                .expect("the journal")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_font_is_free_again_once_its_operation_is_closed() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let repository = ready_repository(temp.path());
+
+        begin(&repository);
+        repository.discard_operation(OPERATION).expect("undone");
+        begin(&repository);
+        repository
+            .commit_operation(OPERATION, &[sample_record()])
+            .expect("the ledger write");
+        begin(&repository);
+
+        assert_eq!(
+            repository
+                .interrupted_operations()
+                .expect("the journal")
+                .len(),
+            1
+        );
+    }
+
+    // Recovery gave up on it, so nothing is going to act on it again. Holding its fonts as well
+    // would leave them unmanageable for good.
+    #[test]
+    fn an_operation_recovery_gave_up_on_holds_nothing() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let repository = ready_repository(temp.path());
+        begin(&repository);
+        repository
+            .quarantine_operation(OPERATION)
+            .expect("given up");
+
+        let claims = repository
+            .unfinished_claims(&OperationTurn::for_test())
+            .expect("the journal");
+
+        assert!(!claims.hold_step(OperationKind::Install, &sample_step()));
+    }
+
+    #[test]
+    fn an_open_operation_of_an_unknown_kind_still_holds_its_fonts() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let repository = ready_repository(temp.path());
+        begin(&repository);
+        Connection::open(&repository.path)
+            .expect("the ledger opens")
+            .execute("UPDATE managed_operations SET kind = 'repair'", [])
+            .expect("a kind from a newer build");
+
+        let claims = repository
+            .unfinished_claims(&OperationTurn::for_test())
+            .expect("the journal");
+
+        assert!(claims.hold_step(OperationKind::Install, &sample_step()));
+    }
+
+    #[test]
+    fn each_set_aside_copy_of_one_font_has_its_own_name() {
+        let first = sample_quarantined();
+        let second = QuarantinedFont {
+            quarantine_path: "C:\\FontNest\\quarantine\\another\\Inter.ttf".to_owned(),
+            ..sample_quarantined()
+        };
+
+        assert_eq!(first.id, second.id, "they are copies of one font");
+        assert_ne!(first.copy_id(), second.copy_id());
+        assert_eq!(first.copy_id(), sample_quarantined().copy_id());
+    }
+
+    #[test]
+    fn a_copys_name_gives_away_no_path() {
+        let id = sample_quarantined().copy_id();
+
+        assert!(is_copy_id(&id), "{id}");
+        assert!(!id.to_lowercase().contains("quarantine"));
+        assert!(!id.contains('\\') && !id.contains('/'));
+    }
+
+    #[test]
+    fn only_identifiers_of_the_right_shape_are_looked_up() {
+        assert!(is_installation_id("google-fonts:gf:inter:regular"));
+        assert!(is_installation_id(
+            "local:30d74d258442c7c65512eafab474568dd706c430"
+        ));
+        assert!(!is_installation_id(""));
+        assert!(!is_installation_id("google-fonts"));
+        assert!(!is_installation_id("local:"));
+        assert!(!is_installation_id("local:C:\\Windows\\Fonts\\arial.ttf"));
+        assert!(!is_installation_id(&format!("local:{}", "a".repeat(500))));
+
+        assert!(is_copy_id("copy:0123456789abcdef0123456789abcdef"));
+        assert!(!is_copy_id("copy:0123"));
+        assert!(!is_copy_id("0123456789abcdef0123456789abcdef"));
+        assert!(!is_copy_id("copy:..\\..\\0123456789abcdef0123456789"));
     }
 
     /// A font meets the ledger under the ID its own identity derives, so a session that cannot
@@ -1509,6 +1766,7 @@ mod tests {
         let restore = "restore:gf:inter:1";
         repository
             .begin_operation(
+                &OperationTurn::for_test(),
                 restore,
                 OperationKind::Restore,
                 "google-fonts",
@@ -1551,6 +1809,7 @@ mod tests {
         let discard = "discard:gf:inter:1";
         repository
             .begin_operation(
+                &OperationTurn::for_test(),
                 discard,
                 OperationKind::Discard,
                 "google-fonts",
@@ -1620,6 +1879,7 @@ mod tests {
         ] {
             repository
                 .begin_operation(
+                    &OperationTurn::for_test(),
                     id,
                     kind,
                     "google-fonts",

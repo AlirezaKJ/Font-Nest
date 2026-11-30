@@ -49,7 +49,8 @@
 	import { nearestWeight } from '$lib/fonts/weights';
 	import { type LibrarySortOrder, filterFamilies } from '$lib/library/filters';
 	import { LibrarySettings } from '$lib/library/settings.svelte';
-	import { EMPTY_INVENTORY, formatBytes, refusalDetail } from '$lib/fonts/managed';
+	import { EMPTY_INVENTORY } from '$lib/fonts/managed';
+	import { ManagedOperations } from '$lib/fonts/managed-operations.svelte';
 	import { importLocalFontPreview, releaseLocalFontPreview } from '$lib/fonts/local-fonts';
 	import {
 		currentVersion,
@@ -66,12 +67,7 @@
 		type Session
 	} from '$lib/session';
 	import * as preferencesStore from '$lib/preferences/store';
-	import {
-		discardManagedFont,
-		managedFontInventory,
-		removeManagedFont,
-		restoreManagedFont
-	} from '$lib/tauri/commands';
+	import { managedFontInventory } from '$lib/tauri/commands';
 	import {
 		dispatchModEvent,
 		fontFaceFilePath,
@@ -119,7 +115,9 @@
 	// Settings is the only place that shows the inventory, so it is read when Settings opens
 	// rather than kept up to date in the background.
 	$effect(() => {
-		if (view === 'settings') void refreshManagedInventory();
+		if (view !== 'settings') return;
+		untrack(() => managedOperations.forgetProblems());
+		void refreshManagedInventory();
 	});
 
 	// Everything the session holds, written back through the same debounced path the specimen
@@ -216,9 +214,14 @@
 	let importPlan = $state<ImportPlan | null>(null);
 	let importOutcomes = $state<ImportOutcome[] | null>(null);
 	let importRunning = $state(false);
-	// What FontNest is looking after, and which row is mid-operation so only its own button says so.
+	// What FontNest is looking after, and the fonts in it with something happening to them.
 	let managedInventory = $state(EMPTY_INVENTORY);
-	let managedBusyId = $state<string | null>(null);
+	let managedInventoryReads = 0;
+	const managedOperations = new ManagedOperations({
+		toast: (message, tone) => showToast(message, tone),
+		refreshInventory: () => refreshManagedInventory(),
+		refreshCatalogue: () => refreshCatalogue()
+	});
 	let prefersReducedMotion = $state(false);
 	let toastTimer: ReturnType<typeof setTimeout> | undefined;
 	let updateCheckTimer: ReturnType<typeof setTimeout> | undefined;
@@ -891,59 +894,14 @@
 	 */
 	async function refreshManagedInventory() {
 		if (catalogueMode !== 'native') return;
+		// Operations end close together, so reads of the list overlap. Only the newest one shows:
+		// an older read can come back later than it and list a font that has gone since.
+		const read = ++managedInventoryReads;
 		try {
-			managedInventory = await managedFontInventory();
+			const inventory = await managedFontInventory();
+			if (read === managedInventoryReads) managedInventory = inventory;
 		} catch (error) {
 			showToast(commandErrorMessage(error), 'error');
-		}
-	}
-
-	async function removeManagedFontById(id: string) {
-		if (managedBusyId) return;
-		managedBusyId = id;
-		try {
-			const report = await removeManagedFont(id);
-			if (report.refused) {
-				showToast(refusalDetail(report.refused.reason), 'error');
-			} else if (report.removed) {
-				showToast('Font removed and set aside.', 'success');
-			}
-			await refreshManagedInventory();
-			// The font is out of service, so the catalogue should stop listing it.
-			if (report.removed) await refreshCatalogue();
-		} catch (error) {
-			showToast(commandErrorMessage(error), 'error');
-		} finally {
-			managedBusyId = null;
-		}
-	}
-
-	async function restoreManagedFontById(id: string) {
-		if (managedBusyId) return;
-		managedBusyId = id;
-		try {
-			await restoreManagedFont(id);
-			showToast('Font put back.', 'success');
-			await refreshManagedInventory();
-			await refreshCatalogue();
-		} catch (error) {
-			showToast(commandErrorMessage(error), 'error');
-		} finally {
-			managedBusyId = null;
-		}
-	}
-
-	async function discardManagedFontById(id: string) {
-		if (managedBusyId) return;
-		managedBusyId = id;
-		try {
-			const freed = await discardManagedFont(id);
-			showToast(`Deleted for good. ${formatBytes(freed)} freed.`, 'success');
-			await refreshManagedInventory();
-		} catch (error) {
-			showToast(commandErrorMessage(error), 'error');
-		} finally {
-			managedBusyId = null;
 		}
 	}
 
@@ -1167,10 +1125,11 @@
 				onPreviewText={setPreviewText}
 				onViewReleaseNotes={() => navigate('whatsNew')}
 				inventory={managedInventory}
-				busyId={managedBusyId}
-				onRemove={removeManagedFontById}
-				onRestore={restoreManagedFontById}
-				onDiscard={discardManagedFontById}
+				pending={managedOperations.pending}
+				problems={managedOperations.problems}
+				onRemove={(font) => void managedOperations.remove(font)}
+				onRestore={(font) => void managedOperations.restore(font)}
+				onDiscard={(font) => void managedOperations.discard(font)}
 				{customization}
 				bindings={customization.snapshot.keys.bindings}
 				onToast={showToast}

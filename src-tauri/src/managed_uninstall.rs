@@ -23,9 +23,10 @@ use std::path::{Path, PathBuf};
 
 use crate::font_platform::{FontPlatformError, is_managed_file_name};
 use crate::managed_installations::{
-    ManagedInstallationRecord, ManagedInstallationRepository, OperationKind, OperationStep,
-    QuarantinedFont,
+    BeginError, ManagedInstallationRecord, ManagedInstallationRepository, OperationKind,
+    OperationStep, QuarantinedFont,
 };
+use crate::managed_operations::{JournalClaims, OperationTurn};
 use crate::managed_ownership::{
     ManagedEnvironment, OwnershipRefusal, ProvenOwnership, UninstallClaim, authorize_uninstall,
     content_hash, registers_the_same_file, registration_names, still_the_proven_file,
@@ -76,7 +77,8 @@ pub enum UninstallError {
 ///
 /// Passing no artifact IDs means the whole family. Anything named that the ledger does not have a
 /// row for is ignored: this only ever acts on what was recorded, and then only on what can be
-/// proven.
+/// proven. A font an unfinished operation still holds is refused like one that cannot be proven,
+/// and the rest of the family goes ahead without it.
 ///
 /// # Errors
 ///
@@ -85,6 +87,7 @@ pub enum UninstallError {
 /// In every failure case the journal entry stays open, so the next launch puts back whatever this
 /// run had already taken.
 pub fn uninstall_family(
+    turn: &OperationTurn,
     repository: &ManagedInstallationRepository,
     app_data_dir: &Path,
     provider: &str,
@@ -99,32 +102,15 @@ pub fn uninstall_family(
         .into_iter()
         .filter(|record| artifact_ids.is_empty() || artifact_ids.contains(&record.artifact_id));
 
-    let mut outcome = UninstallOutcome::default();
-    let mut proven: Vec<(ManagedInstallationRecord, ProvenOwnership)> = Vec::new();
-    for record in requested {
-        let claim = UninstallClaim {
-            provider: &record.provider,
-            artifact_id: &record.artifact_id,
-            installed_path: &record.installed_path,
-            registry_value_name: &record.registry_value_name,
-            source_hash: &record.source_hash,
-        };
-        match authorize_uninstall(&claim, environment) {
-            Ok(proof) => proven.push((record, proof)),
-            Err(reason) => {
-                log::warn!(
-                    "FontNest will not remove {artifact}: {reason}",
-                    artifact = record.artifact_id,
-                );
-                outcome.refused.push(RefusedFont {
-                    artifact_id: record.artifact_id,
-                    display_name: record.display_name,
-                    reason,
-                });
-            }
-        }
-    }
+    let unfinished = repository
+        .unfinished_claims(turn)
+        .map_err(|_| UninstallError::Ledger)?;
 
+    let (proven, refused) = authorize_each(requested, &unfinished, environment);
+    let mut outcome = UninstallOutcome {
+        removed: Vec::with_capacity(proven.len()),
+        refused,
+    };
     if proven.is_empty() {
         return Ok(outcome);
     }
@@ -149,7 +135,13 @@ pub fn uninstall_family(
         })
         .collect::<Vec<_>>();
     repository
-        .begin_operation(&operation_id, OperationKind::Uninstall, provider, &steps)
+        .begin_operation(
+            turn,
+            &operation_id,
+            OperationKind::Uninstall,
+            provider,
+            &steps,
+        )
         .map_err(|_| UninstallError::Ledger)?;
 
     let removed_at = seconds_since_epoch();
@@ -200,6 +192,209 @@ pub fn uninstall_family(
     Ok(outcome)
 }
 
+/// Puts every installation asked for to the ownership proof, and separates the ones that may be
+/// removed from the ones that are left completely alone.
+fn authorize_each(
+    requested: impl Iterator<Item = ManagedInstallationRecord>,
+    unfinished: &JournalClaims,
+    environment: &impl ManagedEnvironment,
+) -> (
+    Vec<(ManagedInstallationRecord, ProvenOwnership)>,
+    Vec<RefusedFont>,
+) {
+    let mut proven = Vec::new();
+    let mut refused = Vec::new();
+    for record in requested {
+        let claim = UninstallClaim {
+            provider: &record.provider,
+            artifact_id: &record.artifact_id,
+            installed_path: &record.installed_path,
+            registry_value_name: &record.registry_value_name,
+            source_hash: &record.source_hash,
+        };
+        match authorize_free(&claim, unfinished, environment) {
+            Ok(proof) => proven.push((record, proof)),
+            Err(reason) => {
+                log::warn!(
+                    "FontNest will not remove {artifact}: {reason}",
+                    artifact = record.artifact_id,
+                );
+                refused.push(RefusedFont {
+                    artifact_id: record.artifact_id,
+                    display_name: record.display_name,
+                    reason,
+                });
+            }
+        }
+    }
+    (proven, refused)
+}
+
+/// Proves ownership of a font that nothing unfinished is holding.
+///
+/// What the ledger names is asked about first, because an unfinished removal may already have moved
+/// the file: such a font is waiting to be put back, and calling it missing would be wrong. A ledger
+/// somebody edited can only bring about a refusal this way. What the file itself proves is asked
+/// about after, because that is what a removal would act on.
+fn authorize_free(
+    claim: &UninstallClaim<'_>,
+    unfinished: &JournalClaims,
+    environment: &impl ManagedEnvironment,
+) -> Result<ProvenOwnership, OwnershipRefusal> {
+    if unfinished.hold_font(claim.installed_path, claim.registry_value_name) {
+        return Err(OwnershipRefusal::Unfinished);
+    }
+    let proof = authorize_uninstall(claim, environment)?;
+    if unfinished.hold_font(&proof.path.to_string_lossy(), &proof.registry_value_name) {
+        return Err(OwnershipRefusal::Unfinished);
+    }
+    Ok(proof)
+}
+
+/// What removing one font by its identifier came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Removal {
+    Removed,
+    /// The ledger has no installation under that identifier any more, so the request was made
+    /// about a font an earlier one had already removed. What was asked for is already the case.
+    AlreadyRemoved,
+    Refused(RefusedFont),
+}
+
+/// Takes one installation back, named by its identifier.
+///
+/// Asking twice is not an error. Two requests can be made from one list before either of them has
+/// run, and the second finds nothing left to do.
+///
+/// # Errors
+///
+/// Returns what [`uninstall_family`] does.
+pub fn remove_installation(
+    turn: &OperationTurn,
+    repository: &ManagedInstallationRepository,
+    app_data_dir: &Path,
+    id: &str,
+    environment: &impl ManagedEnvironment,
+) -> Result<Removal, UninstallError> {
+    let installed = repository
+        .all_installations()
+        .map_err(|_| UninstallError::Ledger)?
+        .into_iter()
+        .find(|record| record.id == id);
+    let Some(record) = installed else {
+        return Ok(Removal::AlreadyRemoved);
+    };
+
+    let outcome = uninstall_family(
+        turn,
+        repository,
+        app_data_dir,
+        &record.provider,
+        &record.family_id,
+        std::slice::from_ref(&record.artifact_id),
+        environment,
+    )?;
+    Ok(outcome
+        .refused
+        .into_iter()
+        .next()
+        .map_or(Removal::Removed, Removal::Refused))
+}
+
+/// What a request to put one set-aside copy back came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Restoration {
+    Restored,
+    /// The font is installed and nothing is set aside, so an earlier request already did this.
+    AlreadyRestored,
+}
+
+/// Puts back the exact copy somebody asked about.
+///
+/// # Errors
+///
+/// Returns [`RestoreRefusal::CopyChanged`] when a different copy of the font is set aside now, and
+/// [`RestoreRefusal::Missing`] when none is and the font is not installed either. Otherwise what
+/// [`restore_quarantined_font`] returns.
+pub fn restore_copy(
+    turn: &OperationTurn,
+    repository: &ManagedInstallationRepository,
+    app_data_dir: &Path,
+    id: &str,
+    copy_id: &str,
+    environment: &impl ManagedEnvironment,
+) -> Result<Restoration, RestoreRefusal> {
+    let set_aside = repository
+        .quarantined_font(id)
+        .map_err(|_| RestoreRefusal::Ledger)?;
+    match set_aside {
+        Some(font) if font.copy_id() == copy_id => {
+            restore_quarantined_font(turn, repository, &font, app_data_dir, environment)
+                .map(|()| Restoration::Restored)
+        }
+        Some(_) => Err(RestoreRefusal::CopyChanged),
+        None if is_installed(repository, id).map_err(|_| RestoreRefusal::Ledger)? => {
+            Ok(Restoration::AlreadyRestored)
+        }
+        None => Err(RestoreRefusal::Missing),
+    }
+}
+
+/// What a request to delete one set-aside copy came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deletion {
+    Deleted {
+        freed: u64,
+    },
+    /// Nothing is set aside and the font is not installed, so an earlier request already did this.
+    AlreadyDeleted,
+}
+
+/// Deletes the exact copy somebody confirmed, for good.
+///
+/// Deleting is the one thing that cannot be undone, so it never falls back to whichever copy the
+/// font happens to have now. One that was set aside after the person was asked is not the one they
+/// agreed to lose.
+///
+/// # Errors
+///
+/// Returns [`DiscardRefusal::CopyChanged`] when a different copy of the font is set aside now, and
+/// [`DiscardRefusal::PutBack`] when the font is installed again. Otherwise what
+/// [`discard_quarantined_font`] returns.
+pub fn discard_copy(
+    turn: &OperationTurn,
+    repository: &ManagedInstallationRepository,
+    app_data_dir: &Path,
+    id: &str,
+    copy_id: &str,
+) -> Result<Deletion, DiscardRefusal> {
+    let set_aside = repository
+        .quarantined_font(id)
+        .map_err(|_| DiscardRefusal::Ledger)?;
+    match set_aside {
+        Some(font) if font.copy_id() == copy_id => {
+            discard_quarantined_font(turn, repository, &font, app_data_dir)
+                .map(|freed| Deletion::Deleted { freed })
+        }
+        Some(_) => Err(DiscardRefusal::CopyChanged),
+        None if is_installed(repository, id).map_err(|_| DiscardRefusal::Ledger)? => {
+            Err(DiscardRefusal::PutBack)
+        }
+        None => Ok(Deletion::AlreadyDeleted),
+    }
+}
+
+/// Whether the ledger records an installation under this identifier.
+fn is_installed(
+    repository: &ManagedInstallationRepository,
+    id: &str,
+) -> Result<bool, rusqlite::Error> {
+    Ok(repository
+        .all_installations()?
+        .iter()
+        .any(|record| record.id == id))
+}
+
 /// Why a font a removal set aside could not be put back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum RestoreRefusal {
@@ -211,10 +406,23 @@ pub enum RestoreRefusal {
     AlreadyInstalled,
     #[error("another font is registered under the name this one would go back under")]
     RegistryConflict,
+    #[error("a different copy of the font is set aside now")]
+    CopyChanged,
+    #[error("an operation that never finished still holds the font")]
+    Unfinished,
     #[error("the font could not be put back where it was")]
     Platform,
     #[error("the managed installation ledger is unavailable")]
     Ledger,
+}
+
+impl From<BeginError> for RestoreRefusal {
+    fn from(error: BeginError) -> Self {
+        match error {
+            BeginError::Unfinished => Self::Unfinished,
+            BeginError::Storage(_) => Self::Ledger,
+        }
+    }
 }
 
 /// Puts a font a removal set aside back into service.
@@ -234,14 +442,23 @@ pub enum RestoreRefusal {
 ///
 /// # Errors
 ///
-/// Returns the [`RestoreRefusal`] naming the check that stopped. A refusal leaves the quarantined
-/// file exactly where it is, and a failure after the file moved puts it back there.
+/// Returns the [`RestoreRefusal`] naming the check that stopped, which is
+/// [`RestoreRefusal::Unfinished`] while an operation that failed earlier still holds the font. A
+/// refusal leaves the quarantined file exactly where it is, and a failure after the file moved puts
+/// it back there.
 pub fn restore_quarantined_font(
+    turn: &OperationTurn,
     repository: &ManagedInstallationRepository,
     font: &QuarantinedFont,
     app_data_dir: &Path,
     environment: &impl ManagedEnvironment,
 ) -> Result<(), RestoreRefusal> {
+    let step = set_aside_step(font);
+    if is_held(turn, repository, OperationKind::Restore, &step)
+        .map_err(|_| RestoreRefusal::Ledger)?
+    {
+        return Err(RestoreRefusal::Unfinished);
+    }
     let quarantined = Path::new(&font.quarantine_path);
     let bytes = std::fs::read(quarantined).map_err(|_| RestoreRefusal::Missing)?;
     if !content_hash(&bytes).eq_ignore_ascii_case(&font.source_hash) {
@@ -262,21 +479,13 @@ pub fn restore_quarantined_font(
     }
 
     let operation_id = new_operation_id("restore", &font.family_id);
-    let step = OperationStep {
-        artifact_id: font.artifact_id.clone(),
-        display_name: font.display_name.clone(),
-        installed_path: font.installed_path.clone(),
-        registry_value_name: font.registry_value_name.clone(),
-        quarantine_path: font.quarantine_path.clone(),
-    };
-    repository
-        .begin_operation(
-            &operation_id,
-            OperationKind::Restore,
-            &font.provider,
-            std::slice::from_ref(&step),
-        )
-        .map_err(|_| RestoreRefusal::Ledger)?;
+    repository.begin_operation(
+        turn,
+        &operation_id,
+        OperationKind::Restore,
+        &font.provider,
+        std::slice::from_ref(&step),
+    )?;
 
     let outcome = put_back(environment, font).and_then(|installed_path| {
         repository
@@ -299,6 +508,31 @@ pub fn restore_quarantined_font(
         }
     }
     outcome
+}
+
+/// What the journal writes down about a set-aside font before a restore or a discard touches it.
+fn set_aside_step(font: &QuarantinedFont) -> OperationStep {
+    OperationStep {
+        artifact_id: font.artifact_id.clone(),
+        display_name: font.display_name.clone(),
+        installed_path: font.installed_path.clone(),
+        registry_value_name: font.registry_value_name.clone(),
+        quarantine_path: font.quarantine_path.clone(),
+    }
+}
+
+/// Whether an unfinished operation holds what this step would change.
+///
+/// The journal refuses such an entry anyway. Asking before the other checks is what makes the
+/// answer the true one: whatever the unfinished operation left behind fails some of them too, and
+/// would be reported as that instead.
+fn is_held(
+    turn: &OperationTurn,
+    repository: &ManagedInstallationRepository,
+    kind: OperationKind,
+    step: &OperationStep,
+) -> Result<bool, rusqlite::Error> {
+    Ok(repository.unfinished_claims(turn)?.hold_step(kind, step))
 }
 
 /// Moves a checked font back into the font folder and registers it, reporting where it went.
@@ -419,8 +653,23 @@ pub enum DiscardRefusal {
     OutsideQuarantine,
     #[error("the quarantined file could not be deleted")]
     Undeletable,
+    #[error("a different copy of the font is set aside now")]
+    CopyChanged,
+    #[error("the font is installed again, so there is no set-aside copy to delete")]
+    PutBack,
+    #[error("an operation that never finished still holds the set-aside copy")]
+    Unfinished,
     #[error("the managed installation ledger is unavailable")]
     Ledger,
+}
+
+impl From<BeginError> for DiscardRefusal {
+    fn from(error: BeginError) -> Self {
+        match error {
+            BeginError::Unfinished => Self::Unfinished,
+            BeginError::Storage(_) => Self::Ledger,
+        }
+    }
 }
 
 /// Deletes a font that was set aside, for good, and reports the bytes that frees.
@@ -441,10 +690,17 @@ pub enum DiscardRefusal {
 /// Returns the [`DiscardRefusal`] naming the check that stopped. A refusal leaves both the file
 /// and the record exactly as they were.
 pub fn discard_quarantined_font(
+    turn: &OperationTurn,
     repository: &ManagedInstallationRepository,
     font: &QuarantinedFont,
     app_data_dir: &Path,
 ) -> Result<u64, DiscardRefusal> {
+    let step = set_aside_step(font);
+    if is_held(turn, repository, OperationKind::Discard, &step)
+        .map_err(|_| DiscardRefusal::Ledger)?
+    {
+        return Err(DiscardRefusal::Unfinished);
+    }
     let quarantine_root = std::fs::canonicalize(app_data_dir.join(QUARANTINE_DIRECTORY))
         .map_err(|_| DiscardRefusal::OutsideQuarantine)?;
     let path = Path::new(&font.quarantine_path);
@@ -462,21 +718,13 @@ pub fn discard_quarantined_font(
     let freed = metadata.len();
 
     let operation_id = new_operation_id("discard", &font.family_id);
-    let step = OperationStep {
-        artifact_id: font.artifact_id.clone(),
-        display_name: font.display_name.clone(),
-        installed_path: font.installed_path.clone(),
-        registry_value_name: font.registry_value_name.clone(),
-        quarantine_path: font.quarantine_path.clone(),
-    };
-    repository
-        .begin_operation(
-            &operation_id,
-            OperationKind::Discard,
-            &font.provider,
-            std::slice::from_ref(&step),
-        )
-        .map_err(|_| DiscardRefusal::Ledger)?;
+    repository.begin_operation(
+        turn,
+        &operation_id,
+        OperationKind::Discard,
+        &font.provider,
+        std::slice::from_ref(&step),
+    )?;
 
     if std::fs::remove_file(&resolved).is_err() {
         // Nothing changed, so there is nothing for the next launch to settle.
@@ -704,18 +952,21 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        DiscardRefusal, QUARANTINE_DIRECTORY, RestoreRefusal, UninstallOutcome,
-        discard_quarantined_font, finish_interrupted_discard, restore_quarantined_font,
-        restore_uninstalled_font, undo_restore, uninstall_family,
+        Deletion, DiscardRefusal, QUARANTINE_DIRECTORY, Removal, Restoration, RestoreRefusal,
+        UninstallOutcome, discard_copy, discard_quarantined_font, finish_interrupted_discard,
+        remove_installation, restore_copy, restore_quarantined_font, restore_uninstalled_font,
+        undo_restore, uninstall_family,
     };
     use crate::font_platform::{FontPlatformError, managed_file_name, validate_font};
     use crate::managed_installations::{
         ManagedInstallationRecord, ManagedInstallationRepository, OperationKind, OperationStep,
         QuarantinedFont,
     };
+    use crate::managed_operations::{OperationQueue, OperationTurn};
     use crate::managed_ownership::{
         ManagedEnvironment, OwnershipRefusal, ProviderArtifact, content_hash,
     };
+    use std::sync::Barrier;
 
     /// The same stand-in the authorization tests use: a font Windows ships, so the checks run on
     /// real bytes without the repository having to carry a font it would need to license.
@@ -725,6 +976,7 @@ mod tests {
     const ARTIFACT: &str = "gf:test:regular";
 
     /// A computer a test controls, which also records every registration change asked of it.
+    #[derive(Clone)]
     struct FakeEnvironment {
         font_directory: PathBuf,
         artifacts: HashMap<String, ProviderArtifact>,
@@ -913,6 +1165,7 @@ mod tests {
         let (_temp, installed) = installed!(temp);
 
         let outcome = uninstall_family(
+            &OperationTurn::for_test(),
             &installed.repository,
             &installed.app_data_dir,
             PROVIDER,
@@ -962,6 +1215,7 @@ mod tests {
         rewrite_installed_path(&installed, &victim.to_string_lossy());
 
         let outcome = uninstall_family(
+            &OperationTurn::for_test(),
             &installed.repository,
             &installed.app_data_dir,
             PROVIDER,
@@ -1001,6 +1255,7 @@ mod tests {
         std::fs::write(&installed.path, &replaced).expect("the replaced font");
 
         let outcome = uninstall_family(
+            &OperationTurn::for_test(),
             &installed.repository,
             &installed.app_data_dir,
             PROVIDER,
@@ -1035,6 +1290,7 @@ mod tests {
         let (_temp, installed) = installed!(temp);
 
         let outcome = uninstall_family(
+            &OperationTurn::for_test(),
             &installed.repository,
             &installed.app_data_dir,
             PROVIDER,
@@ -1142,6 +1398,7 @@ mod tests {
         };
         repository
             .begin_operation(
+                &OperationTurn::for_test(),
                 "uninstall:test",
                 OperationKind::Uninstall,
                 PROVIDER,
@@ -1165,6 +1422,7 @@ mod tests {
     fn a_font_set_aside_can_be_put_back() {
         let (_temp, installed) = installed!(temp);
         uninstall_family(
+            &OperationTurn::for_test(),
             &installed.repository,
             &installed.app_data_dir,
             PROVIDER,
@@ -1184,6 +1442,7 @@ mod tests {
             .expect("the removal recorded what it set aside");
 
         restore_quarantined_font(
+            &OperationTurn::for_test(),
             &installed.repository,
             &set_aside,
             &installed.app_data_dir,
@@ -1227,6 +1486,7 @@ mod tests {
     fn a_quarantined_file_somebody_swapped_is_not_put_back() {
         let (_temp, installed) = installed!(temp);
         uninstall_family(
+            &OperationTurn::for_test(),
             &installed.repository,
             &installed.app_data_dir,
             PROVIDER,
@@ -1250,6 +1510,7 @@ mod tests {
         .expect("the swap");
 
         let refusal = restore_quarantined_font(
+            &OperationTurn::for_test(),
             &installed.repository,
             &set_aside,
             &installed.app_data_dir,
@@ -1277,6 +1538,7 @@ mod tests {
     fn a_font_already_installed_again_is_not_put_back_over_itself() {
         let (_temp, installed) = installed!(temp);
         uninstall_family(
+            &OperationTurn::for_test(),
             &installed.repository,
             &installed.app_data_dir,
             PROVIDER,
@@ -1295,6 +1557,7 @@ mod tests {
         std::fs::write(&installed.path, &installed.bytes).expect("the font is back by other means");
 
         let refusal = restore_quarantined_font(
+            &OperationTurn::for_test(),
             &installed.repository,
             &set_aside,
             &installed.app_data_dir,
@@ -1314,6 +1577,7 @@ mod tests {
         installed.environment.registry.borrow_mut().clear();
 
         let outcome = uninstall_family(
+            &OperationTurn::for_test(),
             &installed.repository,
             &installed.app_data_dir,
             PROVIDER,
@@ -1340,6 +1604,7 @@ mod tests {
     fn discarding_a_set_aside_font_frees_its_space_and_forgets_it() {
         let (_temp, installed) = installed!(temp);
         uninstall_family(
+            &OperationTurn::for_test(),
             &installed.repository,
             &installed.app_data_dir,
             PROVIDER,
@@ -1357,9 +1622,13 @@ mod tests {
             .expect("one set aside");
         let quarantined = PathBuf::from(&set_aside.quarantine_path);
 
-        let freed =
-            discard_quarantined_font(&installed.repository, &set_aside, &installed.app_data_dir)
-                .expect("a file FontNest set aside is one it may delete");
+        let freed = discard_quarantined_font(
+            &OperationTurn::for_test(),
+            &installed.repository,
+            &set_aside,
+            &installed.app_data_dir,
+        )
+        .expect("a file FontNest set aside is one it may delete");
 
         assert_eq!(freed, installed.bytes.len() as u64);
         assert!(!quarantined.exists(), "the file is gone");
@@ -1383,6 +1652,7 @@ mod tests {
     fn a_record_naming_a_file_outside_the_quarantine_deletes_nothing() {
         let (_temp, installed) = installed!(temp);
         uninstall_family(
+            &OperationTurn::for_test(),
             &installed.repository,
             &installed.app_data_dir,
             PROVIDER,
@@ -1402,6 +1672,7 @@ mod tests {
         std::fs::write(&bystander, b"somebody else's file").expect("the bystander");
 
         let refusal = discard_quarantined_font(
+            &OperationTurn::for_test(),
             &installed.repository,
             &QuarantinedFont {
                 quarantine_path: bystander.to_string_lossy().into_owned(),
@@ -1509,6 +1780,7 @@ mod tests {
         let fixture = set_aside(temp.path());
 
         restore_quarantined_font(
+            &OperationTurn::for_test(),
             &fixture.repository,
             &fixture.font,
             &fixture.app_data_dir,
@@ -1555,6 +1827,7 @@ mod tests {
         );
 
         let refusal = restore_quarantined_font(
+            &OperationTurn::for_test(),
             &fixture.repository,
             &fixture.font,
             &fixture.app_data_dir,
@@ -1596,6 +1869,7 @@ mod tests {
         );
 
         restore_quarantined_font(
+            &OperationTurn::for_test(),
             &fixture.repository,
             &fixture.font,
             &fixture.app_data_dir,
@@ -1613,6 +1887,7 @@ mod tests {
         fixture.environment.registration_fails = true;
 
         let refusal = restore_quarantined_font(
+            &OperationTurn::for_test(),
             &fixture.repository,
             &fixture.font,
             &fixture.app_data_dir,
@@ -1701,9 +1976,13 @@ mod tests {
         let temp = tempfile::tempdir().expect("a temporary directory");
         let fixture = set_aside(temp.path());
 
-        let freed =
-            discard_quarantined_font(&fixture.repository, &fixture.font, &fixture.app_data_dir)
-                .expect("a file FontNest set aside is one it may delete");
+        let freed = discard_quarantined_font(
+            &OperationTurn::for_test(),
+            &fixture.repository,
+            &fixture.font,
+            &fixture.app_data_dir,
+        )
+        .expect("a file FontNest set aside is one it may delete");
 
         assert_eq!(freed, fixture.bytes.len() as u64);
         assert!(!Path::new(&fixture.font.quarantine_path).exists());
@@ -1746,5 +2025,280 @@ mod tests {
                 .is_empty(),
             "so the record goes too"
         );
+    }
+
+    fn remove(installed: &Installation) -> Removal {
+        remove_installation(
+            &OperationTurn::for_test(),
+            &installed.repository,
+            &installed.app_data_dir,
+            &installation_id(),
+            &installed.environment,
+        )
+        .expect("the removal ran")
+    }
+
+    fn installation_id() -> String {
+        format!("{PROVIDER}:{ARTIFACT}")
+    }
+
+    /// The copy of the font that is set aside now.
+    fn the_copy(repository: &ManagedInstallationRepository) -> QuarantinedFont {
+        repository
+            .quarantined_font(&installation_id())
+            .expect("the quarantine")
+            .expect("a set-aside copy")
+    }
+
+    fn put_back(installed: &Installation, copy_id: &str) -> Result<Restoration, RestoreRefusal> {
+        restore_copy(
+            &OperationTurn::for_test(),
+            &installed.repository,
+            &installed.app_data_dir,
+            &installation_id(),
+            copy_id,
+            &installed.environment,
+        )
+    }
+
+    fn delete(installed: &Installation, copy_id: &str) -> Result<Deletion, DiscardRefusal> {
+        discard_copy(
+            &OperationTurn::for_test(),
+            &installed.repository,
+            &installed.app_data_dir,
+            &installation_id(),
+            copy_id,
+        )
+    }
+
+    /// Leaves an operation open on this font, the way one that failed and could not be settled does.
+    fn leave_unfinished(
+        repository: &ManagedInstallationRepository,
+        kind: OperationKind,
+        step: &OperationStep,
+    ) {
+        repository
+            .begin_operation(
+                &OperationTurn::for_test(),
+                "earlier:operation",
+                kind,
+                PROVIDER,
+                std::slice::from_ref(step),
+            )
+            .expect("the journal entry");
+    }
+
+    #[test]
+    fn removing_a_font_twice_is_not_an_error() {
+        let (_temp, installed) = installed!(temp);
+
+        assert_eq!(remove(&installed), Removal::Removed);
+        assert_eq!(remove(&installed), Removal::AlreadyRemoved);
+
+        assert_eq!(
+            installed
+                .repository
+                .quarantined_fonts()
+                .expect("the quarantine")
+                .len(),
+            1
+        );
+        assert_eq!(open_operations(&installed.repository), 0);
+    }
+
+    // The one this whole arrangement is for. Each thread has a computer of its own to register
+    // fonts with, but they share the font folder, the ledger and the queue, like commands do.
+    #[test]
+    fn one_removal_asked_for_many_times_at_once_happens_once() {
+        const REQUESTS: usize = 6;
+
+        let (_temp, installed) = installed!(temp);
+        let queue = OperationQueue::default();
+        let together = Barrier::new(REQUESTS);
+
+        let removals = std::thread::scope(|scope| {
+            let requests = (0..REQUESTS)
+                .map(|_| {
+                    let environment = installed.environment.clone();
+                    let (queue, together) = (&queue, &together);
+                    let (repository, app_data_dir) =
+                        (&installed.repository, &installed.app_data_dir);
+                    scope.spawn(move || {
+                        together.wait();
+                        queue.with_turn(|turn| {
+                            remove_installation(
+                                turn,
+                                repository,
+                                app_data_dir,
+                                &installation_id(),
+                                &environment,
+                            )
+                            .expect("the removal ran")
+                        })
+                    })
+                })
+                .collect::<Vec<_>>();
+            requests
+                .into_iter()
+                .map(|request| request.join().expect("a request that ended"))
+                .collect::<Vec<_>>()
+        });
+
+        let count = |wanted: &Removal| removals.iter().filter(|found| *found == wanted).count();
+        assert_eq!(count(&Removal::Removed), 1);
+        assert_eq!(count(&Removal::AlreadyRemoved), REQUESTS - 1);
+        assert_eq!(open_operations(&installed.repository), 0);
+        assert_eq!(
+            std::fs::read(&the_copy(&installed.repository).quarantine_path)
+                .expect("the set-aside file"),
+            installed.bytes
+        );
+    }
+
+    #[test]
+    fn putting_a_font_back_twice_is_not_an_error() {
+        let (_temp, installed) = installed!(temp);
+        remove(&installed);
+        let copy = the_copy(&installed.repository).copy_id();
+
+        assert_eq!(put_back(&installed, &copy), Ok(Restoration::Restored));
+        assert_eq!(
+            put_back(&installed, &copy),
+            Ok(Restoration::AlreadyRestored)
+        );
+
+        assert!(installed.path.exists());
+        assert_eq!(open_operations(&installed.repository), 0);
+    }
+
+    #[test]
+    fn deleting_a_copy_twice_is_not_an_error() {
+        let (_temp, installed) = installed!(temp);
+        remove(&installed);
+        let copy = the_copy(&installed.repository).copy_id();
+
+        assert_eq!(
+            delete(&installed, &copy),
+            Ok(Deletion::Deleted {
+                freed: u64::try_from(installed.bytes.len()).expect("a font that fits")
+            })
+        );
+        assert_eq!(delete(&installed, &copy), Ok(Deletion::AlreadyDeleted));
+    }
+
+    // Deleting is for good. The copy somebody agreed to lose went back into service, and the one
+    // set aside since is not theirs to lose by having agreed to that.
+    #[test]
+    fn a_delete_never_reaches_a_copy_set_aside_after_it_was_asked_for() {
+        let (_temp, installed) = installed!(temp);
+        remove(&installed);
+        let first = the_copy(&installed.repository);
+        put_back(&installed, &first.copy_id()).expect("the first copy goes back");
+        remove(&installed);
+        let second = the_copy(&installed.repository);
+
+        assert_eq!(
+            delete(&installed, &first.copy_id()),
+            Err(DiscardRefusal::CopyChanged)
+        );
+        assert_eq!(
+            put_back(&installed, &first.copy_id()),
+            Err(RestoreRefusal::CopyChanged)
+        );
+
+        assert_eq!(
+            std::fs::read(&second.quarantine_path).expect("the second copy is untouched"),
+            installed.bytes
+        );
+        assert_eq!(the_copy(&installed.repository), second);
+        assert_eq!(open_operations(&installed.repository), 0);
+    }
+
+    #[test]
+    fn deleting_a_font_that_was_put_back_says_so_and_leaves_it_installed() {
+        let (_temp, installed) = installed!(temp);
+        remove(&installed);
+        let copy = the_copy(&installed.repository).copy_id();
+        put_back(&installed, &copy).expect("the font goes back");
+
+        assert_eq!(delete(&installed, &copy), Err(DiscardRefusal::PutBack));
+
+        assert!(installed.path.exists());
+    }
+
+    #[test]
+    fn putting_back_a_copy_that_was_deleted_says_it_is_gone() {
+        let (_temp, installed) = installed!(temp);
+        remove(&installed);
+        let copy = the_copy(&installed.repository).copy_id();
+        delete(&installed, &copy).expect("the copy is deleted");
+
+        assert_eq!(put_back(&installed, &copy), Err(RestoreRefusal::Missing));
+    }
+
+    // An earlier removal failed partway and has to wait for the next launch. Until then the font
+    // has left the font folder but is not gone, so it is not missing: it is unfinished.
+    #[test]
+    fn a_font_an_unfinished_removal_holds_is_left_for_the_next_launch() {
+        let (_temp, installed) = installed!(temp);
+        let aside = installed.app_data_dir.join("set-aside.ttf");
+        leave_unfinished(
+            &installed.repository,
+            OperationKind::Uninstall,
+            &OperationStep {
+                artifact_id: ARTIFACT.to_owned(),
+                display_name: "Test Regular".to_owned(),
+                installed_path: installed.path.to_string_lossy().into_owned(),
+                registry_value_name: installed.registry_value_name.clone(),
+                quarantine_path: aside.to_string_lossy().into_owned(),
+            },
+        );
+        std::fs::rename(&installed.path, &aside).expect("the file had already moved");
+
+        let Removal::Refused(refused) = remove(&installed) else {
+            panic!("a font an unfinished operation holds was removed");
+        };
+
+        assert_eq!(refused.reason, OwnershipRefusal::Unfinished);
+        assert!(aside.exists());
+        assert!(installed.environment.unregistered.borrow().is_empty());
+        assert_eq!(
+            open_operations(&installed.repository),
+            1,
+            "only the earlier operation, still waiting"
+        );
+    }
+
+    #[test]
+    fn a_copy_an_unfinished_operation_holds_is_neither_put_back_nor_deleted() {
+        for kind in [OperationKind::Restore, OperationKind::Discard] {
+            let temp = tempfile::tempdir().expect("a temporary directory");
+            let fixture = set_aside(temp.path());
+            leave_unfinished(&fixture.repository, kind, &the_step(&fixture.font));
+
+            let restored = restore_copy(
+                &OperationTurn::for_test(),
+                &fixture.repository,
+                &fixture.app_data_dir,
+                &fixture.font.id,
+                &fixture.font.copy_id(),
+                &fixture.environment,
+            );
+            let deleted = discard_copy(
+                &OperationTurn::for_test(),
+                &fixture.repository,
+                &fixture.app_data_dir,
+                &fixture.font.id,
+                &fixture.font.copy_id(),
+            );
+
+            assert_eq!(restored, Err(RestoreRefusal::Unfinished), "{kind:?}");
+            assert_eq!(deleted, Err(DiscardRefusal::Unfinished), "{kind:?}");
+            assert_eq!(
+                std::fs::read(&fixture.font.quarantine_path).expect("still set aside"),
+                fixture.bytes
+            );
+            assert!(!Path::new(&fixture.font.installed_path).exists());
+        }
     }
 }

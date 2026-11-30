@@ -15,8 +15,15 @@ pub struct AppUpdateInfo {
 #[serde(tag = "event", content = "data", rename_all = "camelCase")]
 #[ts(export, export_to = "../../src/lib/bindings/")]
 pub enum AppUpdateEvent {
-    DownloadStarted { total: Option<u32> },
-    DownloadProgress { downloaded: u32, total: Option<u32> },
+    DownloadStarted {
+        total: Option<u32>,
+    },
+    DownloadProgress {
+        downloaded: u32,
+        total: Option<u32>,
+    },
+    /// Downloaded and verified, and waiting for a font operation to finish first.
+    WaitingForFonts,
     Installing,
 }
 
@@ -414,6 +421,8 @@ pub enum FontRemovalRefusal {
     Protected,
     /// The font file could not be read.
     Unreadable,
+    /// An earlier operation on the font never finished, and the next launch settles it.
+    Unfinished,
 }
 
 /// One font a removal left alone, and why.
@@ -433,6 +442,8 @@ pub struct RefusedFontRemoval {
 pub struct FontRemovalReport {
     /// True when the font was taken out of service and set aside.
     pub removed: bool,
+    /// True when an earlier request had already removed it, so there was nothing left to do.
+    pub already_removed: bool,
     /// Set when `FontNest` would not remove it, with the check that stopped. The font is still
     /// installed and still registered.
     pub refused: Option<RefusedFontRemoval>,
@@ -529,6 +540,9 @@ pub struct ManagedFontSummary {
 #[ts(export, export_to = "../../src/lib/bindings/")]
 pub struct QuarantinedFontSummary {
     pub id: String,
+    /// Which copy of the font this is. Putting one back or deleting it names the copy as well as
+    /// the font, so a request made about this one can never reach another.
+    pub copy_id: String,
     pub provider: String,
     pub family_name: String,
     pub display_name: String,
@@ -542,6 +556,26 @@ pub struct QuarantinedFontSummary {
     /// What the set-aside file is holding, so the space can be named before it is reclaimed.
     /// Zero when the file is no longer there to measure.
     pub size_bytes: u32,
+}
+
+/// What putting one set-aside font back did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/bindings/")]
+pub struct FontRestoreReport {
+    /// True when an earlier request had already put it back, so there was nothing left to do.
+    pub already_restored: bool,
+}
+
+/// What deleting one set-aside font did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/bindings/")]
+pub struct FontDiscardReport {
+    /// The space it freed. Zero when there was nothing left to delete.
+    pub freed_bytes: u32,
+    /// True when an earlier request had already deleted it.
+    pub already_deleted: bool,
 }
 
 /// Everything `FontNest` is looking after: what is installed, and what it has set aside.
@@ -592,6 +626,36 @@ impl CommandError {
         Self {
             code: "font_discard_failed",
             message: "FontNest could not delete that set-aside font. It is still there.",
+        }
+    }
+
+    /// Putting back or deleting a copy that is not set aside any more.
+    pub const fn set_aside_copy_missing() -> Self {
+        Self {
+            code: "set_aside_copy_missing",
+            message: "That set-aside copy is no longer there, so FontNest left everything as it is.",
+        }
+    }
+
+    pub const fn font_already_put_back() -> Self {
+        Self {
+            code: "font_already_put_back",
+            message: "That font has been put back, so there was nothing to delete.",
+        }
+    }
+
+    /// An operation on this font failed earlier and is waiting for the next launch to settle it.
+    pub const fn font_operation_unfinished() -> Self {
+        Self {
+            code: "font_operation_unfinished",
+            message: "An earlier change to this font did not finish. Restart FontNest so it can put things right, then try again.",
+        }
+    }
+
+    pub const fn invalid_managed_font_request() -> Self {
+        Self {
+            code: "invalid_managed_font_request",
+            message: "That is not a font FontNest has a record of.",
         }
     }
 

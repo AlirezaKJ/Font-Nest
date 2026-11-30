@@ -9,7 +9,8 @@ Keep it current. If you change something fundamental, update this file and the I
 the same change (see `CLAUDE.md`). If you find it disagreeing with the code, fix whichever is
 wrong.
 
-Last checked against the code: 2026-11-27 (v0.1.5, with customization).
+Last checked against the code: 2026-11-30 for managed fonts and the catalogue scan, 2026-11-27 for
+the rest (v0.1.5, with customization).
 
 ## The shape
 
@@ -45,8 +46,11 @@ Two halves with one boundary between them:
 1. Implement it in `commands.rs`. Start with `ensure_trusted_window(&window)?`, then validate
    every argument (`validate_face_id`, `validate_export_id`, `google_fonts::is_safe_id`,
    `google_fonts::is_valid_page_request`, `preferences::session_is_within_bounds`, and so on).
-   If it mutates managed fonts, call `ManagedStorage::ensure_writable()` next. A command that
-   cannot otherwise fail still returns `Result` so the window check can refuse it.
+   If it mutates managed fonts, call `ManagedStorage::ensure_writable()` next and do the work
+   through `run_managed_operation`, which waits for the command's turn (see One operation at a
+   time). The test `every_command_that_changes_managed_fonts_waits_for_its_turn` lists the commands
+   that do. A command that cannot otherwise fail still returns `Result` so the window check can
+   refuse it.
 2. Register it in `lib.rs`. The test `every_command_checks_its_window_before_anything_else` in
    `commands.rs` reads both files: it fails for a command whose first statement is not the window
    check, and for a registered command it cannot find in `commands.rs`.
@@ -84,7 +88,8 @@ The web view names things by opaque ID, never by path:
 | `face:<32 hex>`            | `font_identity.rs`                               | the in-memory catalogue only |
 | `family:<32 hex>`          | `font_identity.rs`                               | the in-memory catalogue only |
 | Google family/artifact IDs | must pass `is_safe_id` and exist in the manifest | the bundled manifest         |
-| Managed record IDs         | ledger row IDs                                   | a lookup in the ledger       |
+| Managed record IDs         | `<provider>:<artifact>`, `is_installation_id`    | a lookup in the ledger       |
+| `copy:<32 hex>`            | `QuarantinedFont::copy_id`, a path digest        | compared to the row's own    |
 | Export IDs                 | alphanumeric or `-`, at most 64 chars            | never touch the filesystem   |
 
 Paths cross in exactly these places:
@@ -133,8 +138,11 @@ a URL on the `fontnest-preview` protocol (`http://fontnest-preview.localhost/<ha
   The catalogue is rebuilt on every scan and not persisted yet.
 - One scan runs at a time (`CatalogueScans`, a `SingleFlight` in `commands.rs`). A
   `scan_installed_fonts` that arrives while a scan is running gets that scan's result instead of
-  starting another; one that arrives after it finished starts a new scan. So a rescan asked for
-  mid-scan, even right after an install, can return the catalogue from before it.
+  starting another; one that arrives after it finished starts a new scan. `run_managed_operation`
+  expires the running scan when an operation ends: whoever is already waiting still gets its
+  result, and the next request gets one scan that starts after it, shared by everyone who asks
+  meanwhile. So a rescan asked for because of an operation never returns the catalogue from before
+  it. Changes made outside FontNest during a scan are still only seen by the next one.
 - `font_identity.rs` decides when two fonts are the same font. A face is its file identity (volume
   serial plus file index on Windows, device plus inode elsewhere) plus its face index plus its
   PostScript name, so a rename keeps the ID and a byte-identical copy elsewhere does not share it.
@@ -186,6 +194,52 @@ ledger. If the folder, the lock, or the migration fails, the whole session is re
 import then refuse via `ensure_writable()`. `managed_storage_status` tells the interface why, so it
 can explain instead of offering actions that will be refused.
 
+### One operation at a time
+
+The writer lock keeps other processes out. Inside this one, `managed_operations.rs` keeps the
+operations from overlapping each other, in two parts.
+
+**The queue.** `OperationQueue` lets one operation change the computer at a time, in the order they
+asked. It covers the whole computer rather than one font, because fonts are not independent: two
+different fonts can want one registration name, and one file imported from disk and installed from
+Google Fonts wants one path. The only way in is `ManagedStorage::run_operation`, which checks the
+session is writable first and lends the work an `OperationTurn`. `begin_operation` needs that turn
+and nothing else can make one, so an operation cannot skip the queue.
+
+- In `commands.rs`, `run_managed_operation` does this on the blocking pool for all six commands:
+  `install_google_font`, `uninstall_google_font`, `import_font_files`, `remove_managed_font`,
+  `restore_managed_font`, `discard_managed_font`. Waiting is all they do about each other; none
+  refuses because another is running.
+- Everything an operation decides is decided after the wait. What can be slow and changes nothing
+  comes before it: `google_fonts::prepare_install` downloads and `ImportBatch::prepare` reads files,
+  and `complete_install` and `ImportBatch::install` ask the ledger again once they have the turn.
+- The work runs to the end on its thread, so a reloaded window cannot lose the turn halfway. An
+  operation that panics gives it up; its journal entry stays open.
+- The application update takes a turn too (`run_between_operations`), after downloading and before
+  installing, because installing ends the process on Windows. It holds the turn, so nothing starts
+  behind it, and it works in a read-only session. While it waits the web view gets
+  `waitingForFonts`.
+
+**The claims.** An operation that failed and could not be undone leaves its journal entry open, and
+the next launch acts on it. Until then `begin_operation` refuses (`BeginError::Unfinished`) an entry
+that names anything an open one holds: an installed path, a registration name, or a set-aside copy.
+A discard holds only the copy. An entry of a kind this build does not know holds everything it
+names. An entry recovery has given up on (`quarantined`) holds nothing. The check and the entry are
+one transaction.
+
+- An import and a family removal leave out the fonts that are held and go ahead with the rest. A
+  Google Fonts install is refused whole. Each says the font is unfinished and that FontNest has to
+  restart.
+- Removal, restore and discard ask before their other checks, because what an unfinished operation
+  left behind fails some of those and would be reported as that instead.
+
+**Asking twice.** A request is recognized by what it is about, not by a stored key. A removal, a
+restore or a discard that finds its work already done says so (`alreadyRemoved`, `alreadyRestored`,
+`alreadyDeleted`) instead of failing. A font ID cannot tell one set-aside copy of a font from a
+later one, so restore and discard take the copy's ID as well (`restore_copy`, `discard_copy`) and
+refuse with `CopyChanged` when a different copy is set aside now. A discard never falls back to
+another copy, and refuses with `PutBack` when the font is installed again.
+
 ### The journal
 
 A managed operation resolves every target path and registry value up front, writes that plan with
@@ -199,12 +253,14 @@ Every check that can refuse runs before the entry opens, so a refusal leaves not
 
 ### Install (Google Fonts)
 
-`google_fonts::install_fonts`:
+`google_fonts::prepare_install`, then `google_fonts::complete_install`:
 
 1. Check the request against the bundled manifest (at most 32 files, 128 MiB). Skip what the
    ledger already has.
-2. Fetch the licence, then each font from cache or download (see Network), verified.
-3. Plan the target file names and registry values, and journal the plan.
+2. Fetch the licence, then each font from cache or download (see Network), verified. Everything up
+   to here is `prepare_install`, before the turn; the rest is `complete_install`, with it.
+3. Skip what the ledger has by now. Plan the target file names and registry values, and journal the
+   plan.
 4. For each font (`font_platform::install_planned_user_font`): refuse if the target exists, write a
    hidden staged copy beside it, fsync, rename into place, refuse if the registry value already
    names another file, set it, `AddFontResourceExW`, broadcast `WM_FONTCHANGE`. The staged copy is
@@ -225,8 +281,9 @@ The licence is kept at `<app data>/licenses/google-fonts/`.
 - Folder walks skip symlinks, go at most 4 deep, and stop at 500 candidates. System font folders
   are refused. Collections (`.ttc`/`.otc`) are preview only. Files over 64 MiB are refused.
   Duplicates are detected by content hash.
-- `import` reviews every file again, then installs each one independently; each file's outcome is
-  reported.
+- `ImportBatch::prepare` reviews every file again and keeps the bytes it decided from.
+  `ImportBatch::install` then installs each one independently, leaving out what the ledger has by
+  now; each file's outcome is reported.
 
 ### Removal
 
@@ -326,6 +383,8 @@ that fails 3 launches in a row is marked quarantined and not retried; the count 
 | Discover filters and sort                                                                                                             | Frontend    | local to `DiscoverView`, not saved                                                  |
 | Discover search (the title bar's box searches whichever catalogue is on screen)                                                       | Frontend    | `discoverSearch` in `+page.svelte`, passed to `DiscoverView`, not saved             |
 | Current view, selection, toasts, import review, inventory                                                                             | Frontend    | `src/routes/+page.svelte`                                                           |
+| Which managed operation has the turn                                                                                                  | Rust memory | `OperationQueue` in `ManagedStorage`                                                |
+| Which managed fonts are busy in Settings, and why one could not be changed                                                            | Frontend    | `ManagedOperations` (`src/lib/fonts/managed-operations.svelte.ts`), not saved       |
 | Context menu                                                                                                                          | Frontend    | `src/lib/context-menu/store.svelte.ts`                                              |
 | Update state, release notes                                                                                                           | Frontend    | `svelte/store` writables in `app-updater.ts` and `release-notes/loader.ts`          |
 
@@ -457,8 +516,12 @@ and metrics, outlines and window controls are disabled. `pnpm desktop` runs the 
 - `font_platform.rs`: Windows file, registry and GDI steps; stubs elsewhere.
 - `google_fonts.rs`: manifest, paging, verified download and cache, preview, install, uninstall.
 - `local_import.rs`: import review and local install.
-- `managed_storage.rs`: writer lock, migration, the writable gate, triggering recovery.
-- `managed_installations.rs`: the SQLite ledger, migrations, journal, quarantine rows, font IDs.
+- `managed_storage.rs`: writer lock, migration, the writable gate, the way into the queue,
+  triggering recovery.
+- `managed_operations.rs`: the queue operations wait in, the turn the journal asks for, and what
+  unfinished journal entries hold.
+- `managed_installations.rs`: the SQLite ledger, migrations, journal, quarantine rows, font IDs,
+  set-aside copy IDs.
 - `managed_ownership.rs`: the read-only ownership proof.
 - `managed_uninstall.rs`: uninstall, restore, discard, putting fonts back during recovery.
 - `managed_recovery.rs`: undoing open journal entries at startup.
@@ -490,8 +553,8 @@ and metrics, outlines and window controls are disabled. `pnpm desktop` runs the 
 - `lib/library/`: library settings, filtering and sorting, specimen helpers.
 - `lib/preferences/`: loading, saving, and the one-time `localStorage` migration.
 - `lib/session.ts`: parsing and reconciling the stored session.
-- `lib/fonts/`: `FontFace` lifetimes, import flow, managed-font helpers, weights, origins, parser
-  export assembly.
+- `lib/fonts/`: `FontFace` lifetimes, import flow, managed-font helpers and the operations running
+  on them (`managed-operations.svelte.ts`), weights, origins, parser export assembly.
 - `lib/discover/`: preview queue, weight choice, recovery notice.
 - `lib/release-notes/`: changelog parsing, loading, unseen-release tracking.
 - `lib/app-updater.ts`: the update state machine.
@@ -537,8 +600,11 @@ Places where the code does not yet meet the rules above. Delete a line when you 
 - Startup recovery moves files between the font folder and the quarantine (putting back an
   interrupted removal, setting aside an interrupted restore) without re-checking their hash. It
   does check the managed name, containment, and that the ledger does not own the destination.
-- Nothing serializes managed operations inside one process; the writer lock only excludes other
-  processes, and outside Windows it excludes nothing.
+- Outside Windows the writer lock excludes nothing, so two processes could both manage fonts. No
+  build can install fonts there yet.
+- `quarantined_fonts` is keyed by the font's ID, so it remembers one set-aside copy per font. A font
+  that is removed, installed again and removed again replaces the row, and the first copy stays in
+  the quarantine folder with nothing listing it.
 - A staged copy left by a crash under an earlier build is named after that build's process ID
   (`.<name>.<pid>.tmp`), which recovery cannot know, so it stays in the user font folder. It is
   hidden and never registered.

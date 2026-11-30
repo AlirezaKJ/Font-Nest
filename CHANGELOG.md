@@ -108,9 +108,15 @@ a bundled copy when you are offline.
   at the foot of the sidebar as well as behind the gear in the title bar. The title bar only shows
   the scan status while a scan is running.
 
-- Asking for a rescan while one is still going, with the shortcut, after an install or from a mod,
-  no longer starts a second scan beside it. You get the result of the scan that was already
-  running.
+- Asking for a rescan while one is still going, with the shortcut or from a mod, no longer starts
+  a second scan beside it. You get the result of the scan that was already running. If a font was
+  installed or removed in the meantime, FontNest scans once more when that one ends, so the list
+  you get always includes the change.
+
+- You can remove, put back or delete several fonts in Settings without waiting for each one.
+  FontNest works through them in the order you clicked. Every row says what is happening to it,
+  and if something could not be done the reason stays on that row. Before, clicking a second font
+  while the first was busy did nothing at all.
 
 ### Fixed
 
@@ -139,6 +145,19 @@ a bundled copy when you are offline.
 
 - A crash or power cut halfway through installing a font could leave a hidden temporary file in
   your font folder. The next start now clears it away with the rest of the unfinished install.
+
+- Changes to your fonts can no longer run over each other. Installing, importing, removing, putting
+  back and deleting now take turns, so two of them can't claim the same file or the same Windows
+  registration at once. Downloads still run side by side. If an earlier change failed partway and
+  is waiting for the next start to put things right, FontNest leaves that font alone until then and
+  tells you to restart.
+
+- Asking for something that is already done no longer ends in a false error. Deleting a font that
+  was already deleted used to say it was still there. Delete also only ever removes the copy you
+  were asked about, never one set aside since.
+
+- An application update waits for font changes to finish before it closes FontNest, instead of
+  cutting one off halfway.
 
 ### Security
 

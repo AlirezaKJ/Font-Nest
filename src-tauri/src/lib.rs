@@ -17,6 +17,7 @@ mod google_fonts;
 mod local_fonts;
 mod local_import;
 mod managed_installations;
+mod managed_operations;
 mod managed_ownership;
 mod managed_recovery;
 mod managed_storage;
