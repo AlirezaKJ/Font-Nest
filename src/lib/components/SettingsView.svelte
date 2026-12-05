@@ -37,10 +37,12 @@
 		theme,
 		density,
 		focusOutlines,
+		quickInstall,
 		previewText,
 		onTheme,
 		onDensity,
 		onFocusOutlines,
+		onQuickInstall,
 		onPreviewText,
 		onViewReleaseNotes,
 		inventory,
@@ -56,10 +58,13 @@
 		theme: ThemePreference;
 		density: DensityPreference;
 		focusOutlines: boolean;
+		/** Whether Install on a Discover row installs straight away instead of opening the review. */
+		quickInstall: boolean;
 		previewText: string;
 		onTheme: (value: ThemePreference) => void;
 		onDensity: (value: DensityPreference) => void;
 		onFocusOutlines: (value: boolean) => void;
+		onQuickInstall: (value: boolean) => void;
 		onPreviewText: (value: string) => void;
 		onViewReleaseNotes: () => void;
 		inventory: ManagedFontInventory;
@@ -144,7 +149,7 @@
 					</p>
 				{/if}
 			</div>
-			<div class="segmented-control" aria-label="Theme preference">
+			<div class="segmented-control" role="group" aria-label="Theme preference">
 				<button
 					type="button"
 					class:active={theme === 'system'}
@@ -177,7 +182,7 @@
 				<h2 id="density-title">Catalogue density</h2>
 				<p>Compact mode fits more families on screen without shrinking controls.</p>
 			</div>
-			<div class="segmented-control" aria-label="Catalogue density">
+			<div class="segmented-control" role="group" aria-label="Catalogue density">
 				<button
 					type="button"
 					class:active={density === 'comfortable'}
@@ -205,7 +210,7 @@
 					FontNest with the keyboard.
 				</p>
 			</div>
-			<div class="segmented-control" aria-label="Focus outlines">
+			<div class="segmented-control" role="group" aria-label="Focus outlines">
 				<button
 					type="button"
 					class:active={!focusOutlines}
@@ -239,12 +244,43 @@
 			</label>
 		</section>
 
+		<section class="setting-row" aria-labelledby="quick-install-title">
+			<div>
+				<h2 id="quick-install-title">Quick install</h2>
+				<p>
+					Press Install on a Discover row and the whole family installs straight away,
+					with no review step. Every file is still verified first, and FontNest still asks
+					when a family with that name is already on this computer.
+				</p>
+			</div>
+			<div class="segmented-control" role="group" aria-label="Quick install">
+				<button
+					type="button"
+					class:active={!quickInstall}
+					aria-pressed={!quickInstall}
+					onclick={() => onQuickInstall(false)}
+				>
+					Off
+				</button>
+				<button
+					type="button"
+					class:active={quickInstall}
+					aria-pressed={quickInstall}
+					onclick={() => onQuickInstall(true)}
+				>
+					On
+				</button>
+			</div>
+		</section>
+
 		<section class="setting-row" aria-labelledby="safety-title">
 			<div>
 				<h2 id="safety-title">Font safety</h2>
+				<!-- Says what actually happens, so it changes with Quick install. -->
 				<p>
-					FontNest installs only verified online font files after you review and confirm
-					them.
+					{quickInstall
+						? 'FontNest installs only verified online font files. Quick install skips the review, never the checks.'
+						: 'FontNest installs only verified online font files after you review and confirm them.'}
 				</p>
 			</div>
 			<div class="safety-note">

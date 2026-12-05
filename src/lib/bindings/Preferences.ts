@@ -12,6 +12,11 @@ export type Preferences = { theme: ThemePreference, density: DensityPreference, 
  */
 controlsCollapsed: boolean, pinnedFamilyIds: Array<string>, 
 /**
+ * Whether pressing Install on a Discover row installs the whole family straight away instead
+ * of opening the review first. Off until the person turns it on in Settings.
+ */
+quickInstall: boolean, 
+/**
  * The version whose release notes were last shown, so What's new is offered once per update.
  * `None` until a first launch records the version it started on.
  */

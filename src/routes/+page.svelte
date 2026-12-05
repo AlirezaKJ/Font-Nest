@@ -202,6 +202,8 @@
 	let resolvedTheme = $state<'light' | 'dark'>('dark');
 	let density = $state<DensityPreference>('comfortable');
 	let focusOutlines = $state(false);
+	// Whether Install on a Discover row installs straight away instead of opening the review.
+	let quickInstall = $state(false);
 	let sidebarCollapsed = $state(false);
 	let controlsCollapsed = $state(false);
 	let pinnedFamilyIds = $state<string[]>([]);
@@ -342,6 +344,7 @@
 		theme = saved.theme;
 		density = saved.density;
 		focusOutlines = saved.focusOutlines;
+		quickInstall = saved.quickInstall;
 		if (saved.previewText.trim()) previewText = saved.previewText;
 		sidebarCollapsed = saved.sidebarCollapsed;
 		controlsCollapsed = saved.controlsCollapsed;
@@ -399,6 +402,7 @@
 				sidebarCollapsed,
 				controlsCollapsed,
 				pinnedFamilyIds,
+				quickInstall,
 				lastSeenRelease,
 				session: {
 					view: restorableView(view),
@@ -450,6 +454,11 @@
 	function setFocusOutlines(value: boolean) {
 		focusOutlines = value;
 		applyFocusOutlines();
+		savePreferences();
+	}
+
+	function setQuickInstall(value: boolean) {
+		quickInstall = value;
 		savePreferences();
 	}
 
@@ -1086,6 +1095,7 @@
 				installedFamilyNames={catalogue?.families.map((family) => family.name) ?? []}
 				{previewText}
 				onPreviewText={setPreviewText}
+				{quickInstall}
 				onInstalled={refreshCatalogue}
 				onToast={showToast}
 				{controlsCollapsed}
@@ -1118,10 +1128,12 @@
 				{theme}
 				{density}
 				{focusOutlines}
+				{quickInstall}
 				{previewText}
 				onTheme={setTheme}
 				onDensity={setDensity}
 				onFocusOutlines={setFocusOutlines}
+				onQuickInstall={setQuickInstall}
 				onPreviewText={setPreviewText}
 				onViewReleaseNotes={() => navigate('whatsNew')}
 				inventory={managedInventory}

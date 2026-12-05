@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use futures_util::StreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use reqwest::Url;
 use serde::Deserialize;
 
@@ -15,8 +15,8 @@ use crate::dto::{
     UninstallGoogleFontRequest,
 };
 use crate::font_platform::{
-    FontPlatformError, PlatformInstallation, ValidatedFontMetadata, install_planned_user_font,
-    plan_user_font_installation, rollback_user_font, validate_font,
+    FontPlatformError, PlatformInstallation, ValidatedFontMetadata, announce_font_change,
+    install_planned_user_font, plan_user_font_installation, rollback_user_font, validate_font,
 };
 use crate::local_fonts::{PreviewStore, preview_url};
 use crate::managed_installations::{
@@ -37,10 +37,19 @@ const MAX_INSTALL_ARTIFACTS: usize = 32;
 const MAX_FONT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_INSTALL_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_LICENSE_BYTES: u64 = 256 * 1024;
+/// How many files of one family are fetched at once. Enough to keep a connection busy, without
+/// opening one per style for the families that ship eighteen static cuts.
+const DOWNLOAD_CONCURRENCY: usize = 4;
 const PROVIDER_ID: &str = "google-fonts";
 const BUNDLED_MANIFEST: &str = include_str!("../resources/google-fonts.json");
 
 static MANIFEST: OnceLock<Result<GoogleFontsManifest, String>> = OnceLock::new();
+
+/// The one client every download from the pinned source goes through. A client keeps the
+/// connections it opened, so a family's files, and the previews scrolling past in Discover, reuse
+/// them instead of each paying for a new TLS handshake. `None` when it could not be built, which
+/// does not change between attempts.
+static DOWNLOAD_CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, thiserror::Error)]
 pub enum GoogleFontsError {
@@ -349,11 +358,19 @@ pub async fn prepare_install(
         ));
     }
 
-    let license_path = preserve_license(&family, app_data_dir).await?;
-    let mut downloads = Vec::with_capacity(pending.len());
-    for artifact in pending {
-        downloads.push(cached_font(&artifact, cache_dir).await?);
-    }
+    // The licence and the fonts do not depend on each other, so they are fetched together. The
+    // fonts keep the order they were asked in, and the first failure stops the rest.
+    // Built first so the stream holds plain futures, not a closure: a closure that borrows inside
+    // a future the command runtime moves between threads trips a known compiler limitation.
+    let fetches = pending
+        .iter()
+        .map(|artifact| cached_font(artifact, cache_dir))
+        .collect::<Vec<_>>();
+    let fonts = futures_util::stream::iter(fetches)
+        .buffered(DOWNLOAD_CONCURRENCY)
+        .try_collect::<Vec<_>>();
+    let (license_path, downloads) =
+        futures_util::future::try_join(preserve_license(&family, app_data_dir), fonts).await?;
 
     Ok(InstallPreparation::Ready(Box::new(PreparedInstall {
         family,
@@ -773,13 +790,7 @@ async fn download_verified(
     if expected_size == 0 || expected_size > maximum_size {
         return Err(GoogleFontsError::Integrity);
     }
-    let client = reqwest::Client::builder()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|_| GoogleFontsError::Download)?;
-    let response = client
+    let response = download_client()?
         .get(url)
         .header(reqwest::header::USER_AGENT, "FontNest/0.1")
         .send()
@@ -808,6 +819,22 @@ async fn download_verified(
         return Err(GoogleFontsError::Integrity);
     }
     Ok(bytes)
+}
+
+/// The shared client, with the rules every download keeps: HTTPS only, no redirects, 30 seconds.
+fn download_client() -> Result<&'static reqwest::Client, GoogleFontsError> {
+    DOWNLOAD_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(30))
+                .build()
+                .inspect_err(|error| log::error!("FontNest could not set up downloads: {error}"))
+                .ok()
+        })
+        .as_ref()
+        .ok_or(GoogleFontsError::Download)
 }
 
 async fn write_cache_file(path: PathBuf, bytes: Vec<u8>) -> Result<(), GoogleFontsError> {
@@ -859,6 +886,11 @@ fn install_batch(
             artifact: download.artifact,
             platform: plan,
         });
+    }
+    // Once for the family, not once per file: a batch that stopped early is rolled back, and the
+    // rollback announces the change itself.
+    if !completed.is_empty() {
+        announce_font_change();
     }
     InstallBatchOutcome {
         completed,
@@ -1197,7 +1229,7 @@ mod tests {
 
     use super::{
         DownloadedFont, GoogleFontPageRequest, PROVIDER_ID, PreparedInstall, catalogue_page,
-        complete_install, git_blob_sha, parse_manifest, selected_artifacts,
+        complete_install, download_client, git_blob_sha, parse_manifest, selected_artifacts,
     };
     use crate::font_platform::{ValidatedFontMetadata, plan_user_font_installation};
     use crate::managed_installations::{
@@ -1454,6 +1486,16 @@ mod tests {
         .expect_err("an artifact from another family must be rejected");
 
         assert_eq!(error, "invalid_artifact_selection");
+    }
+
+    // A client per download meant a new TLS handshake for every file of a family and every preview
+    // in Discover. Every download asks for the same one, so its connections are reused.
+    #[test]
+    fn every_download_shares_one_client() {
+        let first = download_client().expect("the client builds");
+        let second = download_client().expect("the client is still there");
+
+        assert!(std::ptr::eq(first, second));
     }
 
     #[test]

@@ -7,6 +7,7 @@
 		| 'close'
 		| 'copy'
 		| 'cut'
+		| 'download'
 		| 'duplicates'
 		| 'filter'
 		| 'folder'
@@ -74,6 +75,9 @@
 		<path d="M14.5 11.75v-1.25h5v1.25M17 10.5v8M15.75 18.5h2.5" />
 	{:else if name === 'refresh'}
 		<path d="M18.25 8.25V4.8l-2.1 2.1a7 7 0 1 0 1.35 8.45" />
+	{:else if name === 'download'}
+		<path d="M12 4.75V14.5M8.25 10.75 12 14.5l3.75-3.75" />
+		<path d="M5 14.5v3.25A1.75 1.75 0 0 0 6.75 19.5h10.5A1.75 1.75 0 0 0 19 17.75V14.5" />
 	{:else if name === 'upload'}
 		<path d="M12 15.5V4.75M8.25 8.5 12 4.75l3.75 3.75" />
 		<path d="M5 14.5v3.25A1.75 1.75 0 0 0 6.75 19.5h10.5A1.75 1.75 0 0 0 19 17.75V14.5" />

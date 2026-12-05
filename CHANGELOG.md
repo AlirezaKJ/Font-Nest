@@ -63,6 +63,12 @@ a bundled copy when you are offline.
   than opening somewhere you cannot reach it. A font you had open that has since been uninstalled
   is not reopened, and you land on the library instead of an empty panel.
 
+- Every family in Discover has an Install button on its row now, so you don't have to open the
+  family first. It opens the install review with every style selected. Turn on Quick install in
+  Settings and the same button installs the whole family straight away. Every file is still
+  checked against FontNest's list before anything is installed, and a family that shares its name
+  with one already on your computer still stops at the review, which tells you why.
+
 ### Changed
 
 - Your settings are FontNest's own now, not the web view's. They used to live in browser storage,
@@ -117,6 +123,13 @@ a bundled copy when you are offline.
   FontNest works through them in the order you clicked. Every row says what is happening to it,
   and if something could not be done the reason stays on that row. Before, clicking a second font
   while the first was busy did nothing at all.
+
+- Installing from Discover is quicker. A family's files now download a few at a time over
+  connections FontNest keeps open, instead of one by one with a fresh connection each. Other apps
+  are told about new fonts without FontNest waiting on each of them in turn, which used to cost up
+  to a second per busy app for every file, and importing and removing fonts gain from that too. The
+  Install button is ready again as soon as the font is in place, while your list of fonts catches
+  up in the background.
 
 ### Fixed
 

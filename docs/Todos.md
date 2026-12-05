@@ -549,6 +549,7 @@ Related: [[FontNest]] · [[Font Explorer Doc]] · [Product contract](PRODUCT.md)
 - [ ] **P1** Add parsing/hash concurrency and resource-use presets with safe defaults.
 - [ ] **P1** Add preview defaults for layout, text, language, size, face, features, axes, direction, and background.
 - [ ] **P1** Add install destination, confirmation strictness, backup, update, activation, and recovery preferences.
+    - Confirmation strictness, in part, 2026-12-05: Quick install in Settings lets Install on a Discover row install the whole family with no review. It is off by default, because the review is where a person sees licence, scope and size before anything changes on their computer. A family whose name is already installed from somewhere else still stops at the review, since a second copy beside it is the one case where reading first pays off. Nothing skips a check, and only the person's own press reaches it (invariant 22). The same choice for removal and for the import review is still open.
 - [ ] **P1** Add provider/network, offline, proxy, bandwidth, manifest-update, and cache settings.
 - [ ] **P2** Add a user-visible network activity screen showing provider/updater endpoints, bytes, cache use, last access, and the control that enabled each request.
 - [ ] **P1** Show database/cache/log usage with clear, independently safe clear/rebuild actions.

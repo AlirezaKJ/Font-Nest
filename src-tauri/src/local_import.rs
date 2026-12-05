@@ -713,6 +713,11 @@ impl ImportBatch {
                 Err(error) => outcomes.push(import.failed(&error.to_string())),
             }
         }
+        // Once for the whole import rather than once per file, since every window that listens
+        // rebuilds its font list each time it is told.
+        if !records.is_empty() {
+            font_platform::announce_font_change();
+        }
 
         // Closing the journal records what succeeded and drops the intent in one transaction, so
         // the ledger never claims a font that is not there and never forgets one that is.

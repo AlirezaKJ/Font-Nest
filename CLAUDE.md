@@ -77,6 +77,10 @@ code does not meet them yet.
     an entry that names a file, registration or set-aside copy an open entry still holds. A request
     made twice is not an error, and Put back and Delete act only on the exact copy they name
     (`copyId`).
+22. Only the person's own press of Install on a Discover row skips the install review, and only
+    while they have Quick install on in Settings. No command, key, palette entry or mod reaches
+    that path, and it never skips a check: the files are verified (invariant 11) and the install
+    journaled (invariant 6) exactly as after the review.
 
 ## Where things are written down
 

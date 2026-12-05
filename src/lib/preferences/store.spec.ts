@@ -55,11 +55,14 @@ describe('parsePreferences', () => {
 			theme: 'aubergine',
 			density: 'compact',
 			focusOutlines: 'yes',
+			quickInstall: 'always',
 			previewText: 'Quousque tandem'
 		});
 
 		expect(parsed.theme).toBe('system');
 		expect(parsed.focusOutlines).toBe(false);
+		// Skipping the review takes a real yes; anything else keeps it.
+		expect(parsed.quickInstall).toBe(false);
 		expect(parsed.density).toBe('compact');
 		expect(parsed.previewText).toBe('Quousque tandem');
 	});

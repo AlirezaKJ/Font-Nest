@@ -40,10 +40,12 @@ function mount(overrides: Partial<ComponentProps<typeof SettingsView>> = {}) {
 		theme: 'system',
 		density: 'comfortable',
 		focusOutlines: false,
+		quickInstall: false,
 		previewText: '',
 		onTheme: vi.fn(),
 		onDensity: vi.fn(),
 		onFocusOutlines: vi.fn(),
+		onQuickInstall: vi.fn(),
 		onPreviewText: vi.fn(),
 		onViewReleaseNotes: vi.fn(),
 		inventory: {
@@ -149,5 +151,39 @@ describe('deleting for good', () => {
 		await fireEvent.click(row('Inter Black').getByRole('button', { name: 'Put back' }));
 
 		expect(screen.queryByRole('button', { name: 'Delete permanently' })).toBeNull();
+	});
+});
+
+describe('Quick install', () => {
+	it('is off unless turned on, and says so', () => {
+		mount();
+		const control = within(screen.getByRole('group', { name: 'Quick install' }));
+
+		expect(control.getByRole('button', { name: 'Off' }).getAttribute('aria-pressed')).toBe(
+			'true'
+		);
+		expect(screen.getByText(/after you review and confirm them/)).toBeTruthy();
+	});
+
+	it('asks the route to change it', async () => {
+		const onQuickInstall = vi.fn();
+		mount({ onQuickInstall });
+
+		await fireEvent.click(
+			within(screen.getByRole('group', { name: 'Quick install' })).getByRole('button', {
+				name: 'On'
+			})
+		);
+
+		expect(onQuickInstall).toHaveBeenCalledWith(true);
+	});
+
+	// The safety copy is a promise about what happens next, so it cannot keep describing a review
+	// that Quick install has taken away.
+	it('stops promising a review once there is none', () => {
+		mount({ quickInstall: true });
+
+		expect(screen.queryByText(/after you review and confirm them/)).toBeNull();
+		expect(screen.getByText(/skips the review, never the checks/)).toBeTruthy();
 	});
 });

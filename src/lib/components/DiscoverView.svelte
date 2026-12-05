@@ -7,6 +7,7 @@
 	import type { GoogleFontArtifactSummary } from '$lib/bindings/GoogleFontArtifactSummary';
 	import type { GoogleFontFamilyDetails } from '$lib/bindings/GoogleFontFamilyDetails';
 	import type { GoogleFontFamilySummary } from '$lib/bindings/GoogleFontFamilySummary';
+	import type { GoogleFontInstallResult } from '$lib/bindings/GoogleFontInstallResult';
 	import type { GoogleFontPage } from '$lib/bindings/GoogleFontPage';
 	import type { ManagedStorageRecovery } from '$lib/bindings/ManagedStorageRecovery';
 	import type { ManagedStorageStatus } from '$lib/bindings/ManagedStorageStatus';
@@ -38,6 +39,8 @@
 	type SpecimenMode = 'names' | 'custom';
 	type PreviewStatus = 'idle' | 'loading' | 'loaded' | 'error';
 	type LoadedPreview = { face: FontFace; fontFamily: string };
+	/** Where a family's row Install button is. No entry means it is ready to be pressed. */
+	type RowInstallState = 'installing' | 'installed';
 
 	const PAGE_SIZE = 40;
 	const MAX_LOADED_PREVIEWS = 24;
@@ -177,6 +180,7 @@
 		installedFamilyNames,
 		previewText,
 		onPreviewText,
+		quickInstall,
 		onInstalled,
 		onToast,
 		controlsCollapsed,
@@ -188,6 +192,8 @@
 		installedFamilyNames: string[];
 		previewText: string;
 		onPreviewText: (value: string) => void;
+		/** Whether Install on a row installs straight away rather than opening the review. */
+		quickInstall: boolean;
 		onInstalled: () => void | Promise<void>;
 		onToast: (message: string, tone: 'success' | 'error') => void;
 		/** Whether the controls panel on the right is folded to its rail. The route remembers it. */
@@ -241,7 +247,13 @@
 	const loadedPreviewFaces = new SvelteMap<string, FontFace>();
 	const artifactsByFamily = new SvelteMap<string, GoogleFontArtifactSummary[]>();
 	const visiblePreviewIds = new SvelteSet<string>();
+	/** Families installing, or installed this visit, from their row or the review. */
+	const rowInstalls = new SvelteMap<string, RowInstallState>();
 	let previewUseOrder: string[] = [];
+	// Installs still running, and whether any of them changed the computer. The installed catalogue
+	// is rescanned once when the last of a burst is done, not once per family.
+	let installsInFlight = 0;
+	let installedSinceRescan = false;
 
 	let installBlockedNotice = $derived(
 		managedStorage && !managedStorage.writable && managedStorage.reason
@@ -250,6 +262,11 @@
 	);
 	let recoveryNotice = $derived(managedRecoveryNotice(managedStorage));
 	let canInstall = $derived(nativeMode && !installBlockedNotice);
+	// The row buttons are drawn only where they can work, like every other control.
+	let rowActions = $derived(canInstall);
+	let localFamilyNames = $derived(
+		new Set(installedFamilyNames.map((name) => name.toLocaleLowerCase()))
+	);
 	let installedArtifacts = $derived(
 		(details?.artifacts ?? []).filter((artifact) => artifact.installed)
 	);
@@ -742,31 +759,18 @@
 
 	async function confirmInstall() {
 		if (!details || !selectedArtifactIds.length || !canInstall) return;
+		const familyId = details.id;
 		installing = true;
+		rowInstalls.set(familyId, 'installing');
+		installsInFlight += 1;
+		let changed = false;
 		try {
 			const artifactsToActivate = details.artifacts.filter((artifact) =>
 				selectedArtifactIds.includes(artifact.id)
 			);
-			const result = await installGoogleFont(details.id, selectedArtifactIds);
-			const installedIds = new Set([
-				...result.installedArtifactIds,
-				...result.alreadyInstalledArtifactIds
-			]);
-			details = {
-				...details,
-				artifacts: details.artifacts.map((artifact) => ({
-					...artifact,
-					installed: artifact.installed || installedIds.has(artifact.id)
-				}))
-			};
-			if (page) {
-				page = {
-					...page,
-					families: page.families.map((family) =>
-						family.id === result.familyId ? { ...family, installed: true } : family
-					)
-				};
-			}
+			const result = await installGoogleFont(familyId, selectedArtifactIds);
+			changed = result.installedArtifactIds.length > 0;
+			markInstalled(result);
 			let livePreviewReady = true;
 			try {
 				await activateInstalledGoogleFont(result.familyName, artifactsToActivate);
@@ -783,11 +787,127 @@
 						: `${result.familyName} is already managed by FontNest.`,
 				livePreviewReady ? 'success' : 'error'
 			);
-			await onInstalled();
 		} catch (error) {
+			rowInstalls.delete(familyId);
 			onToast(commandErrorMessage(error, 'FontNest could not install that font.'), 'error');
 		} finally {
 			installing = false;
+			finishInstall(changed);
+		}
+	}
+
+	/**
+	 * Install on a family's row. With Quick install on, the whole family installs at once. With it
+	 * off, or when a family by that name is already on this computer, the review opens with the
+	 * whole family selected, because then there is something worth reading first.
+	 */
+	async function installFromRow(family: GoogleFontFamilySummary) {
+		if (!canInstall || rowInstalls.has(family.id)) return;
+		if (asksBeforeInstalling(family)) await openInstallReview(family);
+		else await quickInstallFamily(family);
+	}
+
+	function asksBeforeInstalling(family: GoogleFontFamilySummary): boolean {
+		return !quickInstall || localFamilyNames.has(family.family.toLocaleLowerCase());
+	}
+
+	async function openInstallReview(family: GoogleFontFamilySummary) {
+		if (selectedFamilyId !== family.id) {
+			selectedFamilyId = family.id;
+			await loadDetails(family.id);
+		}
+		// Another row may have been opened while this one's files were read.
+		if (!details || details.id !== family.id || selectedFamilyId !== family.id) return;
+		if (!selectedArtifactIds.length) {
+			selectedArtifactIds = details.artifacts
+				.filter((artifact) => !artifact.installed)
+				.map((artifact) => artifact.id);
+		}
+		if (selectedArtifactIds.length) confirmingInstall = true;
+	}
+
+	async function quickInstallFamily(family: GoogleFontFamilySummary) {
+		rowInstalls.set(family.id, 'installing');
+		installsInFlight += 1;
+		let changed = false;
+		try {
+			// Usually already here: the row's preview read the same list to pick a file to draw.
+			const artifacts = await familyArtifacts(family);
+			// Every file is asked for. The backend leaves out what it already installed, so a list
+			// this view holds from earlier can never make it skip a file.
+			const result = await installGoogleFont(
+				family.id,
+				artifacts.map((artifact) => artifact.id)
+			);
+			changed = result.installedArtifactIds.length > 0;
+			markInstalled(result);
+			onToast(
+				changed
+					? `${result.familyName} was installed for your Windows account.`
+					: `${result.familyName} is already managed by FontNest.`,
+				'success'
+			);
+			// The row says Installed as soon as Windows has the font. Drawing it in this window under
+			// its own name follows, and only a failure there is worth interrupting for.
+			const landed = new Set(result.installedArtifactIds);
+			void activateInstalledGoogleFont(
+				result.familyName,
+				artifacts.filter((artifact) => landed.has(artifact.id))
+			).catch(() =>
+				onToast(
+					`${result.familyName} was installed, but its live preview could not be activated in this session.`,
+					'error'
+				)
+			);
+		} catch (error) {
+			rowInstalls.delete(family.id);
+			onToast(
+				commandErrorMessage(error, `FontNest could not install ${family.family}.`),
+				'error'
+			);
+		} finally {
+			finishInstall(changed);
+		}
+	}
+
+	/** Brings the list, and the open family when it is this one, in line with an install. */
+	function markInstalled(result: GoogleFontInstallResult) {
+		const installedIds = new Set([
+			...result.installedArtifactIds,
+			...result.alreadyInstalledArtifactIds
+		]);
+		rowInstalls.set(result.familyId, 'installed');
+		if (details?.id === result.familyId) {
+			details = {
+				...details,
+				artifacts: details.artifacts.map((artifact) => ({
+					...artifact,
+					installed: artifact.installed || installedIds.has(artifact.id)
+				}))
+			};
+			selectedArtifactIds = selectedArtifactIds.filter((id) => !installedIds.has(id));
+		}
+		if (page) {
+			page = {
+				...page,
+				families: page.families.map((family) =>
+					family.id === result.familyId ? { ...family, installed: true } : family
+				)
+			};
+		}
+	}
+
+	/**
+	 * The installed catalogue is rescanned in the background once the last install of a burst is
+	 * done. Nothing waits for it: a full rescan takes seconds on a large library, and the row has
+	 * already said what happened.
+	 */
+	function finishInstall(changed: boolean) {
+		installsInFlight -= 1;
+		if (changed) installedSinceRescan = true;
+		if (installsInFlight === 0 && installedSinceRescan) {
+			installedSinceRescan = false;
+			void onInstalled();
 		}
 	}
 
@@ -805,6 +925,7 @@
 			}));
 			details = { ...details, artifacts: remaining };
 			const stillInstalled = remaining.some((artifact) => artifact.installed);
+			if (!stillInstalled) rowInstalls.delete(familyId);
 			if (page) {
 				page = {
 					...page,
@@ -823,7 +944,8 @@
 					: kept || `${result.familyName} was already gone.`,
 				result.refused.length ? 'error' : 'success'
 			);
-			await onInstalled();
+			// Like an install, the rescan runs behind the result rather than in front of it.
+			void onInstalled();
 		} catch (error) {
 			onToast(commandErrorMessage(error, 'FontNest could not remove that font.'), 'error');
 		} finally {
@@ -988,9 +1110,11 @@
 			{:else}
 				<div class="specimen-list" aria-label="Google Fonts families">
 					{#each families as family (family.id)}
+						{@const rowState = rowInstalls.get(family.id)}
 						<article
 							use:contextMenu={() => familyMenu(family)}
 							class:selected={selectedFamilyId === family.id}
+							class:has-row-action={rowActions}
 							class="specimen-entry"
 						>
 							<button
@@ -1058,6 +1182,55 @@
 									{/if}
 								</span>
 							</button>
+
+							<!-- Beside the row button rather than inside it, since a button cannot hold
+							     another. One element through every state, so keyboard focus stays on it
+							     while the family installs. A family managed before this visit has
+							     nothing here; its row already says Managed. -->
+							{#if rowActions && (rowState || !family.installed)}
+								{@const asks = !rowState && asksBeforeInstalling(family)}
+								<div class="row-action">
+									<button
+										type="button"
+										class="row-install"
+										data-state={rowState ?? 'idle'}
+										aria-disabled={rowState ? 'true' : undefined}
+										aria-label={rowState === 'installed'
+											? `${family.family} installed`
+											: rowState === 'installing'
+												? `Installing ${family.family}`
+												: asks
+													? `Install ${family.family}…`
+													: `Install ${family.family}`}
+										title={rowState
+											? undefined
+											: asks
+												? `Review ${family.family}’s files before installing`
+												: `Install every style of ${family.family} for your Windows account`}
+										onclick={() => void installFromRow(family)}
+									>
+										{#if rowState === 'installing'}
+											<span class="row-spinner" aria-hidden="true"></span>
+										{:else}
+											<Icon
+												name={rowState === 'installed'
+													? 'check'
+													: 'download'}
+												size={14}
+											/>
+										{/if}
+										<span
+											>{rowState === 'installed'
+												? 'Installed'
+												: rowState === 'installing'
+													? 'Installing'
+													: asks
+														? 'Install…'
+														: 'Install'}</span
+										>
+									</button>
+								</div>
+							{/if}
 
 							{#if selectedFamilyId === family.id}
 								<section
@@ -1152,7 +1325,9 @@
 													disabled={!canInstall ||
 														!selectedArtifactIds.length ||
 														installing ||
-														removing}
+														removing ||
+														rowInstalls.get(details.id) ===
+															'installing'}
 													onclick={() => (confirmingInstall = true)}
 												>
 													{details.artifacts.every(
@@ -1215,6 +1390,16 @@
 			{selectedArtifactIds.length === 1 ? 'file' : 'files'}, then register them for your
 			Windows account.
 		</p>
+		{#if localFamilyPresent && !selectedFamily?.installed}
+			<!-- The reason Quick install stopped to ask, so it is said here, not only in the row. -->
+			<p class="dialog-note">
+				<Icon name="alert" size={15} />
+				<span
+					>A family named {details.family} is already on this computer from another source.
+					Installing adds FontNest’s copy beside it, and apps may pick either one.</span
+				>
+			</p>
+		{/if}
 		<dl>
 			<div>
 				<dt>Source</dt>
@@ -1352,6 +1537,11 @@
 	}
 
 	.specimen-entry {
+		/* The row's side margin, which the Install slot keeps to at every width. */
+		--row-edge: 24px;
+		/* Wide enough for "Installing", so the button never changes size between states. */
+		--row-action-width: 112px;
+		position: relative;
 		content-visibility: auto;
 		contain-intrinsic-size: auto 170px;
 		border-bottom: 1px solid var(--color-border);
@@ -1443,6 +1633,99 @@
 
 	.selected .open-label :global(svg) {
 		transform: rotate(90deg);
+	}
+
+	/* Room for the Install slot at the end of the name line, so the metadata never runs under it
+	   and the chevrons stay in one column down the list. */
+	.has-row-action .family-line {
+		padding-right: calc(var(--row-edge) + var(--row-action-width) + var(--space-md));
+	}
+
+	.row-action {
+		position: absolute;
+		top: 0;
+		right: var(--row-edge);
+		display: flex;
+		width: var(--row-action-width);
+		height: 40px;
+		align-items: center;
+		/* The slot sits over the row button; only the Install button inside it takes the pointer. */
+		pointer-events: none;
+	}
+
+	.row-install {
+		display: inline-flex;
+		width: 100%;
+		min-height: 32px;
+		align-items: center;
+		justify-content: center;
+		gap: 6px;
+		padding: 0 10px;
+		border: 1px solid var(--color-border);
+		border-radius: var(--radius-sm);
+		color: var(--color-text);
+		background: var(--color-control);
+		font-size: var(--text-label);
+		font-weight: 650;
+		white-space: nowrap;
+		cursor: pointer;
+		pointer-events: auto;
+		transition:
+			background var(--motion-fast),
+			border-color var(--motion-fast),
+			color var(--motion-fast);
+	}
+
+	.row-install[data-state='idle']:hover {
+		border-color: color-mix(in srgb, var(--color-text) 24%, var(--color-border));
+		background: var(--color-hover);
+	}
+
+	.row-install[data-state='idle']:active {
+		transform: translateY(1px);
+	}
+
+	.row-install[data-state='installing'] {
+		color: var(--color-muted);
+		cursor: progress;
+	}
+
+	/* A receipt, not a control: it says what happened where the person was looking. */
+	.row-install[data-state='installed'] {
+		border-color: transparent;
+		color: var(--color-success);
+		background: transparent;
+		cursor: default;
+	}
+
+	/* The row keeps its hover while the pointer is on its own Install button. */
+	.specimen-entry:has(.row-install:hover) .specimen-toggle {
+		background: color-mix(in srgb, var(--color-hover) 46%, transparent);
+	}
+
+	.row-spinner {
+		width: 12px;
+		height: 12px;
+		flex: none;
+		border: 1.5px solid currentColor;
+		border-right-color: transparent;
+		border-radius: 50%;
+		animation: row-spin 0.8s linear infinite;
+	}
+
+	@keyframes row-spin {
+		to {
+			transform: rotate(1turn);
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		/* Still marked as working; the label carries the rest. */
+		.row-spinner {
+			animation: none;
+			border-right-color: currentColor;
+			opacity: 0.55;
+		}
 	}
 
 	.specimen-canvas {
@@ -1806,6 +2089,24 @@
 		line-height: 1.5;
 	}
 
+	.install-dialog > .dialog-note {
+		display: flex;
+		align-items: flex-start;
+		gap: var(--space-sm);
+		margin: 12px 0 0;
+		color: var(--color-warning);
+	}
+
+	.dialog-note span {
+		color: var(--color-text);
+	}
+
+	/* Optically centered on the first line of the note. */
+	.dialog-note :global(svg) {
+		flex: none;
+		margin-top: 2px;
+	}
+
 	.install-dialog dl {
 		display: grid;
 		gap: var(--space-sm);
@@ -1861,6 +2162,10 @@
 	}
 
 	@media (max-width: 900px) {
+		.specimen-entry {
+			--row-edge: 18px;
+		}
+
 		.family-line {
 			padding-inline: 18px;
 		}
@@ -1886,6 +2191,10 @@
 	}
 
 	@media (max-width: 620px) {
+		.specimen-entry {
+			--row-edge: 14px;
+		}
+
 		.family-line {
 			padding-inline: 14px;
 		}

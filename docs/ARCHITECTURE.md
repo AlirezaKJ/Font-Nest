@@ -9,8 +9,8 @@ Keep it current. If you change something fundamental, update this file and the I
 the same change (see `CLAUDE.md`). If you find it disagreeing with the code, fix whichever is
 wrong.
 
-Last checked against the code: 2026-11-30 for managed fonts and the catalogue scan, 2026-11-27 for
-the rest (v0.1.5, with customization).
+Last checked against the code: 2026-12-05 for Google Fonts installs and Discover, 2026-11-30 for
+managed fonts and the catalogue scan, 2026-11-27 for the rest (v0.1.5, with customization).
 
 ## The shape
 
@@ -257,17 +257,26 @@ Every check that can refuse runs before the entry opens, so a refusal leaves not
 
 1. Check the request against the bundled manifest (at most 32 files, 128 MiB). Skip what the
    ledger already has.
-2. Fetch the licence, then each font from cache or download (see Network), verified. Everything up
-   to here is `prepare_install`, before the turn; the rest is `complete_install`, with it.
+2. Fetch the licence and the fonts together, each font from cache or download (see Network),
+   verified, at most `DOWNLOAD_CONCURRENCY` (4) at a time. The first failure ends the request.
+   Everything up to here is `prepare_install`, before the turn; the rest is `complete_install`,
+   with it.
 3. Skip what the ledger has by now. Plan the target file names and registry values, and journal the
    plan.
 4. For each font (`font_platform::install_planned_user_font`): refuse if the target exists, write a
    hidden staged copy beside it, fsync, rename into place, refuse if the registry value already
-   names another file, set it, `AddFontResourceExW`, broadcast `WM_FONTCHANGE`. The staged copy is
+   names another file, set it, `AddFontResourceExW`. The staged copy is
    `.<file name>.<digest of the operation ID>.tmp` (`font_platform::staging_path`), so it can be
    worked out again from the journal without the journal naming it.
-5. Commit. On failure, roll back in reverse order. The journal stays open if the rollback was not
+5. Once every font is in, `font_platform::announce_font_change` tells other windows once, for the
+   whole batch.
+6. Commit. On failure, roll back in reverse order. The journal stays open if the rollback was not
    clean, so startup recovery finishes it.
+
+`WM_FONTCHANGE` goes out with `SendNotifyMessageW`, which posts to every top-level window and
+returns without waiting for any of them. FontNest needs nothing back, and the blocking
+`SendMessageTimeoutW` it replaced could hold an install for up to a second per busy window, per
+file. A rollback, removal or restore still announces each font it changes, the same way.
 
 The licence is kept at `<app data>/licenses/google-fonts/`.
 
@@ -283,7 +292,8 @@ The licence is kept at `<app data>/licenses/google-fonts/`.
   Duplicates are detected by content hash.
 - `ImportBatch::prepare` reviews every file again and keeps the bytes it decided from.
   `ImportBatch::install` then installs each one independently, leaving out what the ledger has by
-  now; each file's outcome is reported.
+  now; each file's outcome is reported. Like a Google Fonts install, it announces the change once
+  when the batch is done.
 
 ### Removal
 
@@ -353,7 +363,10 @@ that fails 3 launches in a row is marked quarantined and not retried; the count 
 - Network calls, all from Rust:
     - Fonts and licences: `https://raw.githubusercontent.com/google/fonts/<sourceCommit>/...` only.
       HTTPS, no redirects, 30 s timeout, streamed size cap, then exact size and Git blob SHA-1
-      against the manifest before anything parses the bytes.
+      against the manifest before anything parses the bytes. One `reqwest::Client`
+      (`google_fonts::download_client`, built on first use) carries every one of these downloads,
+      so connections and TLS sessions are reused across files and installs. If it cannot be built,
+      every download fails with the ordinary download error.
     - Remote changelog: a fixed GitHub raw URL. HTTPS, at most 3 redirects, 10 s, 512 KiB.
     - Updater: the GitHub release `latest.json`, verified with the minisign public key in
       `tauri.conf.json`.
@@ -362,33 +375,33 @@ that fails 3 launches in a row is marked quarantined and not retried; the count 
 
 ## Where state lives
 
-| State                                                                                                                                 | Owner       | Where                                                                               |
-| ------------------------------------------------------------------------------------------------------------------------------------- | ----------- | ----------------------------------------------------------------------------------- |
-| Managed installs, journal, quarantine records, font IDs                                                                               | Rust        | `<app data>/fontnest.sqlite3`                                                       |
-| Writer lock                                                                                                                           | Rust        | `<app data>/fontnest.lock`                                                          |
-| Set-aside font files                                                                                                                  | Rust        | `<app data>/quarantine/<operation>/`                                                |
-| Preserved licences                                                                                                                    | Rust        | `<app data>/licenses/google-fonts/`                                                 |
-| Downloaded Google artifacts                                                                                                           | Rust        | `<app cache>/google-fonts/`                                                         |
-| Settings (theme, density, focus outlines, specimen text, sidebar, controls panel, pinned families, last-seen release) and the session | Rust file   | `<app data>/preferences.json` (`preferences.rs`)                                    |
-| Log (in every build), up to three files of about 1 MB, never sent anywhere                                                            | Rust file   | `<app log dir>/FontNest.log` (`tauri-plugin-log`, registered first in `lib.rs`)     |
-| Window size, position, maximized                                                                                                      | Rust file   | `<app data>/window-state.json` (`window_state.rs`)                                  |
-| Themes, layouts, keys, specimen templates, mods (the person's files)                                                                  | Person      | `<app data>/customize/` (read by `customize.rs`, never trusted)                     |
-| Active theme and layout, which mods are enabled with which capabilities                                                               | Rust file   | `<app data>/customization-state.json` (`customize.rs`)                              |
-| Each mod's storage                                                                                                                    | Rust file   | `<app data>/mod-data/<mod>.json` (`mod_host.rs`), 256 KiB each                      |
-| Resolved theme, layouts, keys, templates, problems                                                                                    | Rust memory | `Customizer` (`customize.rs`)                                                       |
-| Theme images                                                                                                                          | Rust memory | `ThemeImageStore` (`customize_assets.rs`)                                           |
-| Mod runtimes and their state                                                                                                          | Rust thread | `fontnest-mods` thread (`mod_host.rs`), one QuickJS runtime per enabled mod         |
-| Customization snapshot, command palette                                                                                               | Frontend    | `Customization` (`src/lib/customize/store.svelte.ts`), `+page.svelte`               |
-| Installed-font catalogue                                                                                                              | Rust memory | `CatalogueState`, rebuilt every scan                                                |
-| Preview bytes                                                                                                                         | Rust memory | `PreviewStore`                                                                      |
-| Library search, filters, sort, specimen, display limit                                                                                | Frontend    | `LibrarySettings` (`src/lib/library/settings.svelte.ts`), saved through the session |
-| Discover filters and sort                                                                                                             | Frontend    | local to `DiscoverView`, not saved                                                  |
-| Discover search (the title bar's box searches whichever catalogue is on screen)                                                       | Frontend    | `discoverSearch` in `+page.svelte`, passed to `DiscoverView`, not saved             |
-| Current view, selection, toasts, import review, inventory                                                                             | Frontend    | `src/routes/+page.svelte`                                                           |
-| Which managed operation has the turn                                                                                                  | Rust memory | `OperationQueue` in `ManagedStorage`                                                |
-| Which managed fonts are busy in Settings, and why one could not be changed                                                            | Frontend    | `ManagedOperations` (`src/lib/fonts/managed-operations.svelte.ts`), not saved       |
-| Context menu                                                                                                                          | Frontend    | `src/lib/context-menu/store.svelte.ts`                                              |
-| Update state, release notes                                                                                                           | Frontend    | `svelte/store` writables in `app-updater.ts` and `release-notes/loader.ts`          |
+| State                                                                                                                                                | Owner       | Where                                                                               |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- | ----------------------------------------------------------------------------------- |
+| Managed installs, journal, quarantine records, font IDs                                                                                              | Rust        | `<app data>/fontnest.sqlite3`                                                       |
+| Writer lock                                                                                                                                          | Rust        | `<app data>/fontnest.lock`                                                          |
+| Set-aside font files                                                                                                                                 | Rust        | `<app data>/quarantine/<operation>/`                                                |
+| Preserved licences                                                                                                                                   | Rust        | `<app data>/licenses/google-fonts/`                                                 |
+| Downloaded Google artifacts                                                                                                                          | Rust        | `<app cache>/google-fonts/`                                                         |
+| Settings (theme, density, focus outlines, specimen text, sidebar, controls panel, pinned families, Quick install, last-seen release) and the session | Rust file   | `<app data>/preferences.json` (`preferences.rs`)                                    |
+| Log (in every build), up to three files of about 1 MB, never sent anywhere                                                                           | Rust file   | `<app log dir>/FontNest.log` (`tauri-plugin-log`, registered first in `lib.rs`)     |
+| Window size, position, maximized                                                                                                                     | Rust file   | `<app data>/window-state.json` (`window_state.rs`)                                  |
+| Themes, layouts, keys, specimen templates, mods (the person's files)                                                                                 | Person      | `<app data>/customize/` (read by `customize.rs`, never trusted)                     |
+| Active theme and layout, which mods are enabled with which capabilities                                                                              | Rust file   | `<app data>/customization-state.json` (`customize.rs`)                              |
+| Each mod's storage                                                                                                                                   | Rust file   | `<app data>/mod-data/<mod>.json` (`mod_host.rs`), 256 KiB each                      |
+| Resolved theme, layouts, keys, templates, problems                                                                                                   | Rust memory | `Customizer` (`customize.rs`)                                                       |
+| Theme images                                                                                                                                         | Rust memory | `ThemeImageStore` (`customize_assets.rs`)                                           |
+| Mod runtimes and their state                                                                                                                         | Rust thread | `fontnest-mods` thread (`mod_host.rs`), one QuickJS runtime per enabled mod         |
+| Customization snapshot, command palette                                                                                                              | Frontend    | `Customization` (`src/lib/customize/store.svelte.ts`), `+page.svelte`               |
+| Installed-font catalogue                                                                                                                             | Rust memory | `CatalogueState`, rebuilt every scan                                                |
+| Preview bytes                                                                                                                                        | Rust memory | `PreviewStore`                                                                      |
+| Library search, filters, sort, specimen, display limit                                                                                               | Frontend    | `LibrarySettings` (`src/lib/library/settings.svelte.ts`), saved through the session |
+| Discover filters and sort                                                                                                                            | Frontend    | local to `DiscoverView`, not saved                                                  |
+| Discover search (the title bar's box searches whichever catalogue is on screen)                                                                      | Frontend    | `discoverSearch` in `+page.svelte`, passed to `DiscoverView`, not saved             |
+| Current view, selection, toasts, import review, inventory                                                                                            | Frontend    | `src/routes/+page.svelte`                                                           |
+| Which managed operation has the turn                                                                                                                 | Rust memory | `OperationQueue` in `ManagedStorage`                                                |
+| Which managed fonts are busy in Settings, and why one could not be changed                                                                           | Frontend    | `ManagedOperations` (`src/lib/fonts/managed-operations.svelte.ts`), not saved       |
+| Context menu                                                                                                                                         | Frontend    | `src/lib/context-menu/store.svelte.ts`                                              |
+| Update state, release notes                                                                                                                          | Frontend    | `svelte/store` writables in `app-updater.ts` and `release-notes/loader.ts`          |
 
 `<app data>` is Tauri's app data directory for `com.fontnest.desktop`; `<app cache>` and
 `<app log dir>` are its cache and log directories. The web view's `localStorage` holds nothing on
@@ -452,7 +465,8 @@ The design and its reasoning are in `docs/CUSTOMIZATION.md`; the guide people re
   (`with_docked_mods`); a person's own layout places them.
 - **Keys and commands.** `customize_keys::CommandId` is the one list of commands. The frontend maps
   each to a handler in `+page.svelte` (`commandHandlers`); keys, the command palette
-  (`CommandPalette.svelte`) and mod requests all go through it. `chordFromEvent`
+  (`CommandPalette.svelte`) and mod requests all go through it. Nothing in it installs a font
+  straight away; see the Discover row in Frontend shell. `chordFromEvent`
   (`src/lib/customize/keys.ts`) normalizes a key press the same way Rust normalizes `keys.json`.
 - **Mods.** `ModHost` is a handle to the `fontnest-mods` thread. Commands send it jobs over a
   bounded channel and wait for the answer in `spawn_blocking`. Each enabled mod gets a QuickJS
@@ -481,6 +495,19 @@ The design and its reasoning are in `docs/CUSTOMIZATION.md`; the guide people re
   is folded is `controlsCollapsed` in `preferences.json`, shared by both views, toggled by its
   edge handle, the `controls.toggle` command (`ctrl+alt+b`) and the background context menu.
   Below 1000 px wide it is always the rail and opens over the list instead (not saved).
+- Each Discover row has an Install button beside its row toggle, not inside it, since a button
+  cannot hold another. It is drawn only where installing can work (desktop, writable), and not for
+  a family managed before this visit. With `quickInstall` off, it opens the install review with
+  every file not yet installed selected. With it on, it calls `install_google_font` with every
+  artifact ID of the family, and Rust leaves out what the ledger already has. A family whose name
+  is in the installed catalogue opens the review either way, and the review says why. The row's
+  state (`installing`, `installed`) is `rowInstalls` in `DiscoverView`, for this visit only.
+- Quick install skips the review, never a check, and only for the person's own press on a row.
+  It is a setting, not customization: no command in `CommandId` installs from Discover, so no key,
+  palette entry or mod can reach it (invariant 22), and invariants 18 and 19 are unchanged.
+- After an install Discover does not wait for the installed catalogue. It calls `onInstalled` (a
+  full rescan) once, in the background, when the last install still running finishes and at least
+  one of them changed the computer.
 - `+page.svelte` still owns: the scan and catalogue mode, selection, pinned previews, theme and
   density, toasts, import review, managed inventory (loaded when Settings opens), context-menu
   builders, the command table every key binding runs through, the command palette, what mods ask

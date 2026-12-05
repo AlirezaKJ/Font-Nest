@@ -67,6 +67,8 @@ pub enum DensityPreference {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", default)]
 #[ts(export, export_to = "../../src/lib/bindings/")]
+// Each flag is its own on/off setting, stored as a JSON boolean that documents already on disk use.
+#[allow(clippy::struct_excessive_bools)]
 pub struct Preferences {
     pub theme: ThemePreference,
     pub density: DensityPreference,
@@ -76,6 +78,9 @@ pub struct Preferences {
     /// Whether the catalogue views' controls panel, on the right, is folded down to its rail.
     pub controls_collapsed: bool,
     pub pinned_family_ids: Vec<String>,
+    /// Whether pressing Install on a Discover row installs the whole family straight away instead
+    /// of opening the review first. Off until the person turns it on in Settings.
+    pub quick_install: bool,
     /// The version whose release notes were last shown, so What's new is offered once per update.
     /// `None` until a first launch records the version it started on.
     pub last_seen_release: Option<String>,
@@ -278,6 +283,7 @@ mod tests {
             sidebar_collapsed: true,
             controls_collapsed: true,
             pinned_family_ids: vec!["family:0123".to_owned()],
+            quick_install: true,
             last_seen_release: Some("0.1.5".to_owned()),
             session: Some(a_session()),
         }
@@ -339,6 +345,8 @@ mod tests {
         assert_eq!(loaded.preferences.theme, ThemePreference::Dark);
         assert_eq!(loaded.preferences.density, DensityPreference::Comfortable);
         assert_eq!(loaded.preferences.pinned_family_ids, Vec::<String>::new());
+        // Settings saved before Quick install existed keep the review in front of every install.
+        assert!(!loaded.preferences.quick_install);
         assert_eq!(loaded.recovery, None);
     }
 

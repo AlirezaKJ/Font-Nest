@@ -519,6 +519,10 @@ pub fn plan_user_font_installation(
 /// `operation_id`. The bytes go to [`staging_path`] first and are renamed into place once they are
 /// on the disk, so a crash mid-write leaves a file recovery knows how to find.
 ///
+/// Other windows are not told here. A batch installs several files, and every window that listens
+/// rebuilds its font list once per announcement, so the caller calls [`announce_font_change`]
+/// once when the batch is done.
+///
 /// # Errors
 ///
 /// Returns the platform error when the file cannot be written, the registry value conflicts with
@@ -594,7 +598,6 @@ pub fn install_planned_user_font(
         let _ = std::fs::remove_file(&target);
         return Err(FontPlatformError::RegistrationFailed);
     }
-    broadcast_font_change();
 
     Ok(())
 }
@@ -796,26 +799,34 @@ fn unregister_font_resource(path: &Path) {
     let _ = unsafe { RemoveFontResourceExW(path.as_ptr(), 0, std::ptr::null()) };
 }
 
+/// Tells the other windows on this desktop that the installed fonts changed, once, for a whole
+/// batch of [`install_planned_user_font`] calls.
+#[cfg(windows)]
+pub fn announce_font_change() {
+    broadcast_font_change();
+}
+
+#[cfg(not(windows))]
+pub const fn announce_font_change() {}
+
+/// Sends `WM_FONTCHANGE` to every top-level window and returns without waiting for them.
+///
+/// `SendMessageTimeoutW` waited for each window in turn, and a broadcast gives every window the
+/// whole timeout, so one busy design app could hold an install for a second per file.
+/// `SendNotifyMessageW` hands the message to windows on other threads and returns at once. The
+/// windows that care still get it, and rebuild their font lists when they next read their
+/// messages. A window that has stopped responding gets it when it recovers rather than never.
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn broadcast_font_change() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_FONTCHANGE,
+        HWND_BROADCAST, SendNotifyMessageW, WM_FONTCHANGE,
     };
 
-    // SAFETY: HWND_BROADCAST and WM_FONTCHANGE are documented constants. Both message
-    // parameters are zero for WM_FONTCHANGE and the optional result pointer is null.
-    let _ = unsafe {
-        SendMessageTimeoutW(
-            HWND_BROADCAST,
-            WM_FONTCHANGE,
-            0,
-            0,
-            SMTO_ABORTIFHUNG,
-            1_000,
-            std::ptr::null_mut(),
-        )
-    };
+    // SAFETY: HWND_BROADCAST and WM_FONTCHANGE are documented constants. WM_FONTCHANGE carries
+    // no parameters, so both are zero and no pointer has to outlive the call, which matters
+    // because the message is delivered after this function has returned.
+    let _ = unsafe { SendNotifyMessageW(HWND_BROADCAST, WM_FONTCHANGE, 0, 0) };
 }
 
 #[cfg(test)]
