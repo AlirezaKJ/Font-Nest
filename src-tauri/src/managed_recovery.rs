@@ -19,13 +19,13 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::font_platform::{FontPlatformError, PlatformInstallation, rollback_user_font};
+use crate::font_platform::{FontPlatformError, PlatformInstallation};
 use crate::managed_installations::{
-    InterruptedOperation, ManagedInstallationRepository, OperationKind, OperationStep,
+    InterruptedOperation, LedgerError, ManagedInstallationRepository, OperationKind, OperationStep,
 };
-use crate::managed_ownership::SystemEnvironment;
+use crate::managed_ownership::ManagedEnvironment;
 use crate::managed_uninstall::{
-    UninstallError, finish_interrupted_discard, restore_uninstalled_font, undo_restore,
+    SettleDiscardError, finish_interrupted_discard, restore_uninstalled_font, undo_restore,
 };
 
 /// How many launches may try to undo the same operation before `FontNest` stops retrying it. An
@@ -50,22 +50,31 @@ enum UndoError {
     #[error(transparent)]
     Platform(#[from] FontPlatformError),
     #[error(transparent)]
-    Ledger(#[from] UninstallError),
+    Discard(#[from] SettleDiscardError),
 }
 
-/// Undoes every operation the journal still holds open.
+/// Undoes every operation the journal still holds open, on the computer `environment` stands for.
 ///
-/// Never fails: a ledger that cannot be read leaves the computer exactly as it was, which is the
-/// same outcome as having nothing to recover. The caller keeps running either way, because the
-/// commands that would mutate managed fonts already refuse when the ledger is untrustworthy.
+/// Two kinds of trouble come out of this differently. A font that will not go back where it was
+/// is trouble with that one operation: its entry stays open, it holds what it names, and the next
+/// launch tries again while everything else carries on. A ledger that cannot be read or written
+/// is trouble with the record every decision is made from, so recovery stops where it is and says
+/// so.
+///
+/// # Errors
+///
+/// Returns the [`LedgerError`] when the journal cannot be read, or the ledger fails while an
+/// operation is being settled. The caller must keep the session read-only: whatever the journal
+/// still holds has not been accounted for.
 pub fn recover_interrupted_operations(
     repository: &ManagedInstallationRepository,
     app_data_dir: &Path,
-) -> RecoveryReport {
-    recover_with(repository, |operation, step| -> Result<(), UndoError> {
+    environment: &impl ManagedEnvironment,
+) -> Result<RecoveryReport, LedgerError> {
+    recover_with(repository, |operation, step| {
         match operation.kind {
             // The operation ID is what names the copy a crash mid-write left beside the font.
-            OperationKind::Install => rollback_user_font(
+            OperationKind::Install => environment.roll_back_installation(
                 &PlatformInstallation {
                     installed_path: PathBuf::from(&step.installed_path),
                     registry_value_name: step.registry_value_name.clone(),
@@ -75,28 +84,24 @@ pub fn recover_interrupted_operations(
             )?,
             // An uninstall that never committed still has the font recorded as installed, so
             // putting it back is what agrees with the ledger.
-            OperationKind::Uninstall => restore_uninstalled_font(&SystemEnvironment, step)?,
+            OperationKind::Uninstall => restore_uninstalled_font(environment, step)?,
             // A restore that never committed still has the font recorded as set aside, so setting
             // it back aside is what agrees with the ledger.
-            OperationKind::Restore => undo_restore(&SystemEnvironment, app_data_dir, step)?,
+            OperationKind::Restore => undo_restore(environment, app_data_dir, step)?,
             OperationKind::Discard => finish_interrupted_discard(repository, step)?,
         }
         Ok(())
     })
 }
 
-fn recover_with<U, E>(repository: &ManagedInstallationRepository, undo: U) -> RecoveryReport
+fn recover_with<U>(
+    repository: &ManagedInstallationRepository,
+    undo: U,
+) -> Result<RecoveryReport, LedgerError>
 where
-    U: Fn(&InterruptedOperation, &OperationStep) -> Result<(), E>,
-    E: std::fmt::Display,
+    U: Fn(&InterruptedOperation, &OperationStep) -> Result<(), UndoError>,
 {
-    let operations = match repository.interrupted_operations() {
-        Ok(operations) => operations,
-        Err(error) => {
-            log::error!("The font operation journal could not be read: {error}");
-            return RecoveryReport::default();
-        }
-    };
+    let operations = repository.interrupted_operations()?;
 
     let mut recovered = 0_u32;
     for operation in &operations {
@@ -108,31 +113,33 @@ where
             attempt = operation.attempts + 1,
             id = operation.id,
         );
-        if undo_operation(repository, operation, &undo) {
+        if undo_operation(repository, operation, &undo)? {
             recovered = recovered.saturating_add(1);
         } else {
-            note_failure(repository, operation);
+            note_failure(repository, operation)?;
         }
     }
 
-    RecoveryReport {
+    Ok(RecoveryReport {
         recovered,
-        quarantined: repository
-            .quarantined_operation_count()
-            .map_or(0, |count| u32::try_from(count).unwrap_or(u32::MAX)),
-    }
+        quarantined: u32::try_from(repository.quarantined_operation_count()?).unwrap_or(u32::MAX),
+    })
 }
 
 /// Returns whether the whole operation was undone. A partly undone operation stays in the journal:
 /// the next launch retries the steps that are left rather than forgetting them.
-fn undo_operation<U, E>(
+///
+/// # Errors
+///
+/// Returns the [`LedgerError`] when the ledger could not be read or written. The entry stays
+/// open, and nothing further is undone on the strength of a ledger that just failed.
+fn undo_operation<U>(
     repository: &ManagedInstallationRepository,
     operation: &InterruptedOperation,
     undo: &U,
-) -> bool
+) -> Result<bool, LedgerError>
 where
-    U: Fn(&InterruptedOperation, &OperationStep) -> Result<(), E>,
-    E: std::fmt::Display,
+    U: Fn(&InterruptedOperation, &OperationStep) -> Result<(), UndoError>,
 {
     for step in &operation.steps {
         // Only the operations whose undo takes a font out of the font folder have to ask: an
@@ -143,73 +150,70 @@ where
             operation.kind,
             OperationKind::Install | OperationKind::Restore
         ) {
-            match repository.is_recorded_installation(&step.installed_path) {
-                // The ledger already proves this font was installed and accounted for, so the
-                // intent record is stale rather than describing something to take away. Leaving
-                // the file is the whole point of asking: a stale entry must never delete an owned
-                // font.
-                Ok(true) => {
-                    log::warn!(
-                        "An interrupted operation named an installed font, so it was left in place: {}",
-                        step.artifact_id
-                    );
-                    continue;
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    log::error!("The managed-installation ledger could not be read: {error}");
-                    return false;
-                }
+            // The ledger already proves this font was installed and accounted for, so the intent
+            // record is stale rather than describing something to take away. Leaving the file is
+            // the whole point of asking: a stale entry must never delete an owned font. A ledger
+            // that cannot answer leaves the file alone too, by ending recovery here.
+            if repository.is_recorded_installation(&step.installed_path)? {
+                log::warn!(
+                    "An interrupted operation named an installed font, so it was left in place: {}",
+                    step.artifact_id
+                );
+                continue;
             }
         }
 
-        if let Err(error) = undo(operation, step) {
-            log::error!(
-                "An interrupted {kind:?} of {artifact} could not be undone: {error}",
-                kind = operation.kind,
-                artifact = step.artifact_id,
-            );
-            return false;
+        match undo(operation, step) {
+            Ok(()) => {}
+            // The file was already gone and its record would not go with it. That is the ledger
+            // failing, not this font.
+            Err(UndoError::Discard(SettleDiscardError::Ledger(error))) => return Err(error.into()),
+            Err(error) => {
+                log::error!(
+                    "An interrupted {kind:?} of {artifact} could not be undone: {error}",
+                    kind = operation.kind,
+                    artifact = step.artifact_id,
+                );
+                return Ok(false);
+            }
         }
     }
 
-    if let Err(error) = repository.discard_operation(&operation.id) {
-        log::error!("A recovered operation could not be closed: {error}");
-        return false;
-    }
-    true
+    // The computer is back the way the ledger describes it. If the entry cannot be closed, that
+    // is the ledger failing: the next launch finds the entry, undoes what is already undone, and
+    // closes it then.
+    repository.discard_operation(&operation.id)?;
+    Ok(true)
 }
 
-fn note_failure(repository: &ManagedInstallationRepository, operation: &InterruptedOperation) {
-    let attempts = match repository.record_failed_recovery(&operation.id) {
-        Ok(attempts) => attempts,
-        Err(error) => {
-            log::error!("A failed recovery attempt could not be recorded: {error}");
-            return;
-        }
-    };
+/// Counts an attempt that left an operation open, and stops retrying one that has failed too
+/// often.
+fn note_failure(
+    repository: &ManagedInstallationRepository,
+    operation: &InterruptedOperation,
+) -> Result<(), LedgerError> {
+    let attempts = repository.record_failed_recovery(&operation.id)?;
     if attempts < MAX_RECOVERY_ATTEMPTS {
-        return;
+        return Ok(());
     }
-    if let Err(error) = repository.quarantine_operation(&operation.id) {
-        log::error!("An unrecoverable operation could not be quarantined: {error}");
-        return;
-    }
+    repository.quarantine_operation(&operation.id)?;
     log::error!(
         "FontNest stopped trying to undo {id} after {attempts} attempts. Its files are still on this computer.",
         id = operation.id,
     );
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
 
-    use super::{MAX_RECOVERY_ATTEMPTS, RecoveryReport, recover_with};
+    use super::{MAX_RECOVERY_ATTEMPTS, RecoveryReport, UndoError, recover_with};
     use crate::font_platform::FontPlatformError;
+    use crate::managed_faults::{LedgerFault, break_ledger, mend_ledger};
     use crate::managed_installations::{
-        InterruptedOperation, ManagedInstallationRecord, ManagedInstallationRepository,
-        OperationKind, OperationStep,
+        InterruptedOperation, LedgerError, ManagedInstallationRecord,
+        ManagedInstallationRepository, OperationKind, OperationStep,
     };
     use crate::managed_operations::OperationTurn;
 
@@ -260,13 +264,21 @@ mod tests {
         repository
     }
 
+    /// Recovery on a ledger that works, which is every case but the ones about one that does not.
+    fn recover<U>(repository: &ManagedInstallationRepository, undo: U) -> RecoveryReport
+    where
+        U: Fn(&InterruptedOperation, &OperationStep) -> Result<(), UndoError>,
+    {
+        recover_with(repository, undo).expect("the ledger")
+    }
+
     #[test]
     fn an_interrupted_installation_is_undone_and_closed() {
         let temp = tempfile::tempdir().expect("a temporary directory");
         let repository = interrupted(temp.path());
         let undone = RefCell::new(Vec::new());
 
-        let report = recover_with(&repository, |_, step| -> Result<(), FontPlatformError> {
+        let report = recover(&repository, |_, step| {
             undone.borrow_mut().push(step.installed_path.clone());
             Ok(())
         });
@@ -308,7 +320,7 @@ mod tests {
             .commit_operation("google-fonts:earlier", &[record()])
             .expect("the ledger write");
 
-        let report = recover_with(&repository, |_, _| -> Result<(), FontPlatformError> {
+        let report = recover(&repository, |_, _| {
             panic!("an installed font must not be set aside")
         });
 
@@ -337,13 +349,10 @@ mod tests {
         }
         let seen = RefCell::new(Vec::new());
 
-        let report = recover_with(
-            &repository,
-            |operation, _| -> Result<(), FontPlatformError> {
-                seen.borrow_mut().push(operation.kind);
-                Ok(())
-            },
-        );
+        let report = recover(&repository, |operation, _| {
+            seen.borrow_mut().push(operation.kind);
+            Ok(())
+        });
 
         assert_eq!(report.recovered, 2);
         let seen = seen.into_inner();
@@ -361,7 +370,7 @@ mod tests {
             .commit_operation("google-fonts:earlier", &[record()])
             .expect("the ledger write");
 
-        let report = recover_with(&repository, |_, _| -> Result<(), FontPlatformError> {
+        let report = recover(&repository, |_, _| {
             panic!("an installed font must not be rolled back")
         });
 
@@ -378,11 +387,12 @@ mod tests {
     fn an_operation_that_cannot_be_undone_is_retried_then_quarantined() {
         let temp = tempfile::tempdir().expect("a temporary directory");
         let repository = interrupted(temp.path());
-        let refuse =
-            |_: &InterruptedOperation, _: &OperationStep| Err(FontPlatformError::TargetConflict);
+        let refuse = |_: &InterruptedOperation, _: &OperationStep| {
+            Err(UndoError::Platform(FontPlatformError::TargetConflict))
+        };
 
         for attempt in 1..MAX_RECOVERY_ATTEMPTS {
-            let report = recover_with(&repository, refuse);
+            let report = recover(&repository, refuse);
             assert_eq!(
                 report,
                 RecoveryReport {
@@ -400,7 +410,7 @@ mod tests {
             );
         }
 
-        let report = recover_with(&repository, refuse);
+        let report = recover(&repository, refuse);
 
         assert_eq!(
             report,
@@ -417,7 +427,62 @@ mod tests {
             "a quarantined operation is not retried"
         );
         // Later launches keep reporting it, because its files are still on the computer.
-        assert_eq!(recover_with(&repository, refuse).quarantined, 1);
+        assert_eq!(recover(&repository, refuse).quarantined, 1);
+    }
+
+    // A font that will not go back is trouble with one operation. A ledger that will not take the
+    // result is trouble with all of them, and recovery says so instead of carrying on.
+    #[test]
+    fn a_ledger_that_cannot_close_an_undone_operation_stops_recovery() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let repository = interrupted(temp.path());
+        break_ledger(temp.path(), LedgerFault::CloseEntry);
+
+        let stopped = recover_with(&repository, |_, _| Ok(()));
+
+        assert!(matches!(stopped, Err(LedgerError::Unavailable(_))));
+        mend_ledger(temp.path());
+        assert_eq!(
+            repository
+                .interrupted_operations()
+                .expect("the journal")
+                .len(),
+            1,
+            "the entry is still there for a launch that can close it"
+        );
+    }
+
+    #[test]
+    fn a_ledger_that_cannot_count_a_failed_attempt_stops_recovery() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let repository = interrupted(temp.path());
+        break_ledger(temp.path(), LedgerFault::UpdateEntry);
+
+        let stopped = recover_with(&repository, |_, _| {
+            Err(UndoError::Platform(FontPlatformError::TargetConflict))
+        });
+
+        assert!(matches!(stopped, Err(LedgerError::Unavailable(_))));
+    }
+
+    #[test]
+    fn a_journal_that_cannot_be_read_is_damage_and_undoes_nothing() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let repository = interrupted(temp.path());
+        // No build writes this: the count of attempts is always a number.
+        rusqlite::Connection::open(
+            temp.path()
+                .join(crate::managed_installations::LEDGER_FILE_NAME),
+        )
+        .expect("the ledger")
+        .execute("UPDATE managed_operations SET attempts = 'many'", [])
+        .expect("the edit");
+
+        let stopped = recover_with(&repository, |_, _| {
+            panic!("nothing is undone from a journal that cannot be read")
+        });
+
+        assert!(matches!(stopped, Err(LedgerError::Damaged(_))));
     }
 
     #[test]
@@ -426,9 +491,7 @@ mod tests {
         let repository = ManagedInstallationRepository::in_app_data_dir(temp.path());
         repository.initialize().expect("the first migration");
 
-        let report = recover_with(&repository, |_, _| -> Result<(), FontPlatformError> {
-            panic!("there is nothing to undo")
-        });
+        let report = recover(&repository, |_, _| panic!("there is nothing to undo"));
 
         assert_eq!(report, RecoveryReport::default());
     }

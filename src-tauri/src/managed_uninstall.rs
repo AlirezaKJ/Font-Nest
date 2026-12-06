@@ -648,11 +648,25 @@ fn set_back_aside(
         return Err(FontPlatformError::TargetConflict);
     }
 
-    std::fs::rename(installed_path, quarantine_path).or_else(|_| {
-        std::fs::copy(installed_path, quarantine_path)
-            .and_then(|_| std::fs::remove_file(installed_path))
-    })?;
+    move_file(installed_path, quarantine_path)?;
     Ok(())
+}
+
+/// Moves a file, by renaming it where that works and by copying it where it does not: across
+/// volumes, which a redirected application data directory can produce.
+///
+/// A copy that cannot be finished is taken back. The original is still where it was, so the copy
+/// would be a second one, in a place where nothing expects it: a font in the font folder the
+/// ledger does not record, or a set-aside file it does not offer back. Either one also stops the
+/// move from being tried again, because the place it goes to is no longer empty.
+fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    if std::fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    std::fs::copy(from, to)?;
+    std::fs::remove_file(from).inspect_err(|_| {
+        let _ = std::fs::remove_file(to);
+    })
 }
 
 /// Why a font that was set aside could not be discarded.
@@ -765,13 +779,13 @@ pub fn discard_quarantined_font(
 ///
 /// # Errors
 ///
-/// Returns [`UninstallError::Quarantine`] when whether the file is there cannot be told, and
-/// [`UninstallError::Ledger`] when the record cannot be forgotten. Either way the journal entry
-/// stays open and the next launch asks again.
+/// Returns [`SettleDiscardError::Quarantine`] when whether the file is there cannot be told, and
+/// [`SettleDiscardError::Ledger`] when the record cannot be forgotten. Either way the journal
+/// entry stays open and the next launch asks again.
 pub fn finish_interrupted_discard(
     repository: &ManagedInstallationRepository,
     step: &OperationStep,
-) -> Result<(), UninstallError> {
+) -> Result<(), SettleDiscardError> {
     if step.quarantine_path.is_empty() {
         return Ok(());
     }
@@ -779,9 +793,22 @@ pub fn finish_interrupted_discard(
         Ok(_) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => repository
             .forget_quarantined_at(&step.quarantine_path)
-            .map_err(|_| UninstallError::Ledger),
-        Err(_) => Err(UninstallError::Quarantine),
+            .map_err(SettleDiscardError::Ledger),
+        Err(error) => Err(SettleDiscardError::Quarantine(error)),
     }
+}
+
+/// Why a discard a previous run started could not be settled.
+///
+/// The two are kept apart because they mean different things to the launch that hit them. A file
+/// that cannot be looked at is trouble with one font. A ledger that cannot be written is trouble
+/// with the record everything else is decided from.
+#[derive(Debug, thiserror::Error)]
+pub enum SettleDiscardError {
+    #[error("whether the set-aside file is still there could not be told")]
+    Quarantine(#[source] std::io::Error),
+    #[error("the record of a deleted font could not be forgotten")]
+    Ledger(#[source] rusqlite::Error),
 }
 
 /// When a removal happened, for an interface that lists what can still be put back.
@@ -836,10 +863,7 @@ fn return_quarantined_file(
 
     let quarantined = Path::new(quarantine_path);
     if !quarantine_path.is_empty() && quarantined.is_file() && !installed_path.exists() {
-        std::fs::rename(quarantined, &installed_path).or_else(|_| {
-            std::fs::copy(quarantined, &installed_path)
-                .and_then(|_| std::fs::remove_file(quarantined))
-        })?;
+        move_file(quarantined, &installed_path)?;
     }
     Ok(installed_path)
 }
@@ -914,7 +938,13 @@ fn set_aside(proof: &ProvenOwnership, destination: &Path) -> Result<(), Uninstal
     }
     drop(still_there);
     drop(source);
-    std::fs::remove_file(&proof.path).map_err(|_| UninstallError::Platform)
+    if std::fs::remove_file(&proof.path).is_err() {
+        // The font is still installed, so the copy is a second one. Nothing would ever offer it
+        // back, because the ledger only records a font as set aside once the removal commits.
+        let _ = std::fs::remove_file(destination);
+        return Err(UninstallError::Platform);
+    }
+    Ok(())
 }
 
 /// Where one font is set aside. The managed file name is already unique per artifact, and the
@@ -967,7 +997,12 @@ mod tests {
         remove_installation, restore_copy, restore_quarantined_font, restore_uninstalled_font,
         undo_restore, uninstall_family,
     };
-    use crate::font_platform::{FontPlatformError, managed_file_name, validate_font};
+    use crate::font_platform::{
+        FontPlatformError, PlatformInstallation, ValidatedFontMetadata, managed_file_name,
+        validate_font,
+    };
+    #[cfg(windows)]
+    use crate::managed_faults::junction;
     use crate::managed_installations::{
         ManagedInstallationRecord, ManagedInstallationRepository, OperationKind, OperationStep,
         QuarantinedFont,
@@ -1041,6 +1076,36 @@ mod tests {
                 .borrow_mut()
                 .push(registry_value_name.to_owned());
             Ok(())
+        }
+
+        fn plan_installation(
+            &self,
+            _original_file_name: &str,
+            _source_hash: &str,
+            _metadata: &ValidatedFontMetadata,
+        ) -> Result<PlatformInstallation, FontPlatformError> {
+            unreachable!("removing, putting back and deleting never install")
+        }
+
+        fn install_font(
+            &self,
+            _bytes: &[u8],
+            _plan: &PlatformInstallation,
+            _operation_id: &str,
+        ) -> Result<(), FontPlatformError> {
+            unreachable!("removing, putting back and deleting never install")
+        }
+
+        fn roll_back_installation(
+            &self,
+            _installation: &PlatformInstallation,
+            _operation_id: &str,
+        ) -> Result<(), FontPlatformError> {
+            unreachable!("removing, putting back and deleting never install")
+        }
+
+        fn announce_font_change(&self) {
+            unreachable!("only a batch of installs is announced this way")
         }
     }
 
@@ -2181,18 +2246,6 @@ mod tests {
         assert_eq!(open_operations(&installed.repository), 0);
     }
 
-    /// A second way of spelling `target`: a junction to it, like the one a moved profile leaves.
-    #[cfg(windows)]
-    fn junction_to(target: &Path, link: &Path) {
-        let made = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
-            .output()
-            .expect("the command ran");
-        assert!(made.status.success(), "the junction was not made: {made:?}");
-    }
-
     // The resolved path used to go into the ledger when a font was put back. Where the font folder
     // is reached through a junction or a short name, that is not the path anything derives, and the
     // font refused to be removed from then on.
@@ -2203,7 +2256,7 @@ mod tests {
         let real = temp.path().join("real");
         std::fs::create_dir(&real).expect("the real profile");
         let spelled = temp.path().join("spelled");
-        junction_to(&real, &spelled);
+        junction(&real, &spelled);
         let Some(installed) = install(&spelled) else {
             return;
         };
@@ -2234,7 +2287,7 @@ mod tests {
         let real = temp.path().join("real");
         std::fs::create_dir(&real).expect("the real profile");
         let spelled = temp.path().join("spelled");
-        junction_to(&real, &spelled);
+        junction(&real, &spelled);
         let Some(installed) = install(&spelled) else {
             return;
         };

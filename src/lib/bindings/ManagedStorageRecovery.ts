@@ -3,4 +3,4 @@
 /**
  * Why `FontNest` cannot mutate managed font state right now.
  */
-export type ManagedStorageRecovery = "ledgerUnavailable" | "schemaTooNew" | "locked";
+export type ManagedStorageRecovery = "ledgerUnavailable" | "schemaTooNew" | "locked" | "ledgerDamaged" | "managedFolderUnusable";

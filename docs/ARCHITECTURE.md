@@ -9,8 +9,9 @@ Keep it current. If you change something fundamental, update this file and the I
 the same change (see `CLAUDE.md`). If you find it disagreeing with the code, fix whichever is
 wrong.
 
-Last checked against the code: 2026-12-05 for Google Fonts installs and Discover, 2026-11-30 for
-managed fonts and the catalogue scan, 2026-11-27 for the rest (v0.1.5, with customization).
+Last checked against the code: 2026-12-06 for managed fonts (install, import, removal, the ledger,
+read-only mode and startup recovery), 2026-12-05 for Discover, 2026-11-30 for the catalogue scan,
+2026-11-27 for the rest (v0.1.5, with customization).
 
 ## The shape
 
@@ -182,17 +183,58 @@ that to anything. The machine font directory that imports refuse to copy from is
 - Migrations are the numbered `MIGRATIONS` list stamped into `PRAGMA user_version`, forward only,
   each in its own transaction. `SCHEMA_VERSION` must equal the migration count (a test checks).
   A ledger from a newer build is `SchemaTooNew` and left untouched.
+- Every launch checks the file before working from it (`initialize`): `PRAGMA integrity_check`
+  and `PRAGMA foreign_key_check` before migrating, and after migrating that every table and column
+  this build reads is there (`EXPECTED_SHAPE`, which a test holds to what the migrations build).
+  A ledger that fails any of these is `LedgerError::Damaged`, and so is one that turns out to hold
+  a value of the wrong kind wherever it is read later. Trouble reaching the file (busy, I/O) is
+  `Unavailable` instead: trying again can fix that, and never damage. A damaged ledger is left
+  exactly as found and nothing in it is acted on.
 - The ledger is a claim, not a proof. Anyone can edit the file, so nothing that removes a font
   trusts a path stored in it (see Removal).
 
 ### Writer lock and read-only mode
 
-At startup `ManagedStorage::initialize` (`managed_storage.rs`) takes `<app data>/fontnest.lock`
-(an exclusive handle on Windows; a placeholder that excludes nothing elsewhere) and migrates the
-ledger. If the folder, the lock, or the migration fails, the whole session is read-only:
-`LedgerUnavailable`, `SchemaTooNew`, or `Locked`. Install, uninstall, remove, restore, discard and
-import then refuse via `ensure_writable()`. `managed_storage_status` tells the interface why, so it
-can explain instead of offering actions that will be refused.
+At startup `ManagedStorage::initialize` (`managed_storage.rs`) decides whether this session may
+change managed fonts. It runs four checks in order, and the first that fails makes the whole
+session read-only with that reason:
+
+1. Take `<app data>/fontnest.lock` (an exclusive handle on Windows; a placeholder that excludes
+   nothing elsewhere). `Locked` when another FontNest has it.
+2. Verify and migrate the ledger (see The ledger). `SchemaTooNew`, `LedgerDamaged`, or
+   `LedgerUnavailable` when it cannot be reached.
+3. Check the two folders a managed font is ever written to or taken from
+   (`verify_managed_folders`). The per-user font folder may be absent (the first install makes
+   it), but if it is there it must be a folder, and what it resolves to must still classify as
+   user-installed (`font_origin::classify`), which is the question removal asks of every font. A
+   folder that leads anywhere else would be given fonts that could never be removed again. A
+   second spelling of the same folder, such as the junction a moved profile leaves, passes.
+   `<app data>/quarantine` is made here and must be a plain folder, not a file or a link, because
+   restore and discard prove a file is inside it. On Windows an account whose font folder cannot
+   be named fails too. `ManagedFolderUnusable`.
+4. Settle the journal (see Startup recovery). If the journal cannot be read, or the ledger fails
+   while an entry is being settled, the session is read-only (`LedgerDamaged` or
+   `LedgerUnavailable`) and what was left stays in the journal for a launch that can finish it.
+
+Install, uninstall, remove, restore, discard and import then refuse via `ensure_writable()`.
+`managed_storage_status` tells the interface why, so it can explain instead of offering actions
+that will be refused. The decision is made once: a ledger that starts failing later fails each
+operation on its own.
+
+### The computer behind `ManagedEnvironment`
+
+Where the per-user font folder is, what the registry says, and every change to the registry or to
+what Windows has loaded are reached through one trait, `ManagedEnvironment`
+(`managed_ownership.rs`): the reads ownership is proven from, registering and unregistering, and
+planning, installing, rolling back and announcing an install. `SystemEnvironment` is the real
+computer and only forwards to `font_platform.rs`; it is what `commands.rs` and
+`ManagedStorage::initialize` pass. Nothing else in a managed operation calls the Windows font
+functions. The trait has no default methods, so a stand-in that forgets one cannot fall through to
+the machine.
+
+The parts of installing that only touch files (`write_font_file`, `remove_staged_copy`,
+`remove_installed_file`, `plan_installation_in`, `is_managed_path_in`) take the font folder as an
+argument, so the test stand-in runs the code that ships in a folder of its own (see Tests).
 
 ### One operation at a time
 
@@ -261,9 +303,12 @@ Every check that can refuse runs before the entry opens, so a refusal leaves not
    verified, at most `DOWNLOAD_CONCURRENCY` (4) at a time. The first failure ends the request.
    Everything up to here is `prepare_install`, before the turn; the rest is `complete_install`,
    with it.
-3. Skip what the ledger has by now. Plan the target file names and registry values, and journal the
-   plan.
-4. For each font (`font_platform::install_planned_user_font`): refuse if the target exists, write a
+3. Skip what the ledger has by now. Plan the target file names and registry values. Refuse the
+   whole install if any target path already holds something (`font_platform::is_occupied`), then
+   journal the plan. The order matters: recovery removes what is at the paths an install
+   journalled, so a file that was there first must never be named.
+4. For each font (`ManagedEnvironment::install_font`, which is
+   `font_platform::install_planned_user_font`): refuse if the target exists, write a
    hidden staged copy beside it, fsync, rename into place, refuse if the registry value already
    names another file, set it, `AddFontResourceExW`. The staged copy is
    `.<file name>.<digest of the operation ID>.tmp` (`font_platform::staging_path`), so it can be
@@ -292,8 +337,9 @@ The licence is kept at `<app data>/licenses/google-fonts/`.
   Duplicates are detected by content hash.
 - `ImportBatch::prepare` reviews every file again and keeps the bytes it decided from.
   `ImportBatch::install` then installs each one independently, leaving out what the ledger has by
-  now; each file's outcome is reported. Like a Google Fonts install, it announces the change once
-  when the batch is done.
+  now and, for the same reason as a Google Fonts install, any font whose target path already holds
+  something; each file's outcome is reported. Like a Google Fonts install, it announces the change
+  once when the batch is done.
 
 ### Removal
 
@@ -312,14 +358,19 @@ The licence is kept at `<app data>/licenses/google-fonts/`.
 3. Unregister. `unregister_user_font` deletes a registry value only when it still resolves to the
    exact proven file.
 4. Move the file to `<app data>/quarantine/<operation>/`. The file identity is checked before and
-   after the move; a cross-volume move falls back to copy, verify, remove.
+   after the move; a cross-volume move falls back to copy, verify, remove. If the original cannot
+   be removed (another program has it open), the copy is taken back, so a removal that fails
+   leaves no second copy in the quarantine.
 5. In one transaction: delete the ledger rows, add `quarantined_fonts` rows, close the journal.
 
 **Restore** (`restore_quarantined_font`) checks the hash against the stored one, requires the
 original path to be empty and a managed name in the font folder, and refuses with
 `RegistryConflict` if the registry value now names another file. Then it journals, moves the file
 back, re-registers, and moves the row back while closing the journal (`commit_restore`). If
-anything fails after the file moved, `undo_restore` sets it back aside on the spot.
+anything fails after the file moved, `undo_restore` sets it back aside on the spot. Both
+directions move the file with `move_file`, which takes back its own copy when a copy-then-remove
+cannot remove the original: otherwise the place the file goes back to would be taken, and the
+restore could never be undone.
 `font_platform::register_user_font` refuses a value that names another file as well, so recovery
 cannot overwrite one either. A removal and a restore both record the installed path the way
 installation spells it (`managed_destination`), never the resolved one: where the font folder is
@@ -331,13 +382,13 @@ row while closing the journal (`commit_discard`).
 
 ### Startup recovery
 
-`managed_recovery::recover_interrupted_operations` runs once the lock is held and the ledger is
-trusted, before any command can act. It settles every open journal entry so the computer matches
-what the ledger still says:
+`managed_recovery::recover_interrupted_operations` runs once the lock is held, the ledger is
+verified and the folders are checked, before any command can act. It settles every open journal
+entry so the computer matches what the ledger still says:
 
-- **install**: rolled back (`rollback_user_font`), including a staged copy a crash mid-write left
-  behind. Its name is worked out from the journalled path and operation ID, and only when that
-  path passes `is_managed_installation_path`.
+- **install**: rolled back (`roll_back_installation`, which is `rollback_user_font`), including a
+  staged copy a crash mid-write left behind. Its name is worked out from the journalled path and
+  operation ID, and only when that path passes `is_managed_installation_path`.
 - **uninstall**: the font is put back (`restore_uninstalled_font`).
 - **restore**: the font is unregistered if the value still names it, and moved back into the
   quarantine path the journal names, which must be empty and inside `quarantine/`
@@ -347,9 +398,15 @@ what the ledger still says:
   (`finish_interrupted_discard`).
 
 Install and restore steps are skipped when the ledger already records an installation at that
-path, so a stale entry can never take away an owned font. Every undo is idempotent. An operation
-that fails 3 launches in a row is marked quarantined and not retried; the count is reported through
-`managed_storage_status`.
+path, so a stale entry can never take away an owned font. Every undo is idempotent.
+
+Two kinds of trouble come out differently. A font that will not go back is trouble with that one
+operation: its entry stays open, the attempt is counted, and the rest are still settled. An
+operation that fails 3 launches in a row is marked quarantined and not retried; the count is
+reported through `managed_storage_status`. A ledger that cannot be read or written is trouble with
+all of them: recovery stops and returns the `LedgerError`, and the session is read-only (see
+Writer lock and read-only mode). That covers a journal that cannot be read, an entry that cannot
+be closed after its undo, and an attempt that cannot be counted.
 
 ## Online catalogue and network
 
@@ -542,16 +599,20 @@ and metrics, outlines and window controls are disabled. `pnpm desktop` runs the 
   `unknown`).
 - `font_variations.rs`: variable-font detection.
 - `font_inspection.rs`: metrics, outlines, bounded parser export.
-- `font_platform.rs`: Windows file, registry and GDI steps; stubs elsewhere.
+- `font_platform.rs`: Windows file, registry and GDI steps; stubs elsewhere. The file-only halves
+  of an install take the font folder as an argument.
 - `google_fonts.rs`: manifest, paging, verified download and cache, preview, install, uninstall.
 - `local_import.rs`: import review and local install.
-- `managed_storage.rs`: writer lock, migration, the writable gate, the way into the queue,
-  triggering recovery.
+- `managed_storage.rs`: the startup checks (writer lock, ledger, the font folder and quarantine,
+  recovery), the writable gate, the way into the queue.
 - `managed_operations.rs`: the queue operations wait in, the turn the journal asks for, and what
   unfinished journal entries hold.
-- `managed_installations.rs`: the SQLite ledger, migrations, journal, quarantine rows, font IDs,
-  set-aside copy IDs.
-- `managed_ownership.rs`: the read-only ownership proof.
+- `managed_installations.rs`: the SQLite ledger, its integrity checks, migrations, journal,
+  quarantine rows, font IDs, set-aside copy IDs.
+- `managed_ownership.rs`: the read-only ownership proof, and `ManagedEnvironment`, the one way a
+  managed operation reaches the font folder, the registry and GDI.
+- `managed_faults.rs` (tests only): a computer a test owns (`FakeComputer`), ledger faults, and
+  the fault-injection suite for managed operations.
 - `managed_uninstall.rs`: uninstall, restore, discard, putting fonts back during recovery.
 - `managed_recovery.rs`: undoing open journal entries at startup.
 - `preferences.rs`: `preferences.json`.
@@ -616,8 +677,23 @@ and metrics, outlines and window controls are disabled. `pnpm desktop` runs the 
     - `window-state.spec.ts`: the minimum size matches `tauri.conf.json`; the window is restored
       before it is shown.
 - Rust: `pnpm rust:test`. CI runs on `windows-latest` (`.github/workflows/rust.yml`). Some tests
-  need `C:\Windows\Fonts\arial.ttf` and skip elsewhere. `managed_uninstall` tests tamper with the
-  SQLite file directly to prove a doctored ledger cannot remove an arbitrary file.
+  need `C:\Windows\Fonts\arial.ttf` (and `arialbd.ttf`) and skip elsewhere. `managed_uninstall`
+  tests tamper with the SQLite file directly to prove a doctored ledger cannot remove an arbitrary
+  file.
+- No Rust test touches the real per-user font folder, the real registry or GDI. A test that runs a
+  managed operation passes `managed_faults::FakeComputer`: a font folder in a temporary directory
+  laid out like a profile, a registry held in memory, and the file halves of installing run as
+  shipped. `ManagedStorage::initialize_on` takes the same stand-in.
+- `managed_faults.rs` breaks every managed operation at each boundary it crosses and holds the
+  journal to what it promises. On the computer a step is refused, or the process ends before,
+  during or after it. In the ledger a trigger refuses one kind of write (opening an entry, each
+  commit, closing an entry, counting an attempt). Under the steps with no seam the obstruction is
+  real: a file another program has open, a file where a folder should be. Each case then checks
+  the same five things: the request reports what happened and either leaves a journal entry or
+  leaves the computer as the ledger describes it; asking again while the entry is open is refused
+  and changes nothing; the next launch settles the computer (font folder, registry and quarantine
+  all compared against the ledger, both ways); the same request then goes through, and once more
+  does nothing; and the launch after that finds nothing to do. Recovery is broken the same way.
 
 ## Known gaps
 
@@ -629,6 +705,21 @@ Places where the code does not yet meet the rules above. Delete a line when you 
 - Startup recovery moves files between the font folder and the quarantine (putting back an
   interrupted removal, setting aside an interrupted restore) without re-checking their hash. It
   does check the managed name, containment, and that the ledger does not own the destination.
+- A move that falls back to copy-then-remove (application data on another volume from the font
+  folder) is not one step. A process that dies between the copy and the remove leaves two copies.
+  For a removal being put back the extra one stays in the quarantine with nothing listing it. For
+  a restore, `undo_restore` finds the place the font goes back to taken and refuses, so the entry
+  is given up after three launches with both files where they are.
+- An operation recovery has given up on stays in the journal as `quarantined`, with its files
+  where they were. Nothing in the application finishes it or offers to, and a family whose files
+  an abandoned install left in the font folder cannot be installed again until they are removed
+  by hand.
+- An install checks that its target paths are empty before it journals them, and writes
+  afterwards. A file that appears at one of those paths in between is not overwritten, but if the
+  process dies before the entry closes, recovery cannot tell it from a file the install wrote and
+  removes it.
+- The startup folder checks look at what the font folder and the quarantine are and where they
+  lead. They do not look at who owns them or who may write to them.
 - Outside Windows the writer lock excludes nothing, so two processes could both manage fonts. No
   build can install fonts there yet.
 - `quarantined_fonts` is keyed by the font's ID, so it remembers one set-aside copy per font. A font

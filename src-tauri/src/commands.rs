@@ -1034,6 +1034,7 @@ pub async fn import_font_files(
         ImportBatch::prepare(
             &chosen,
             &ManagedInstallationRepository::in_app_data_dir(&app_data_dir),
+            &managed_ownership::SystemEnvironment,
         )
     })
     .await
@@ -1045,7 +1046,7 @@ pub async fn import_font_files(
         CommandError::import_failed(),
         move |turn, repository, _| {
             batch
-                .install(turn, repository)
+                .install(turn, repository, &managed_ownership::SystemEnvironment)
                 .map_err(|error| map_import_error(&error))
         },
     )
@@ -1103,8 +1104,13 @@ pub async fn install_google_font(
         app,
         CommandError::font_install_failed(),
         move |turn, repository, _| {
-            google_fonts::complete_install(turn, *prepared, repository)
-                .map_err(map_google_fonts_error)
+            google_fonts::complete_install(
+                turn,
+                *prepared,
+                repository,
+                &managed_ownership::SystemEnvironment,
+            )
+            .map_err(map_google_fonts_error)
         },
     )
     .await

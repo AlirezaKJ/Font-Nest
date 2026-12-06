@@ -81,6 +81,19 @@ code does not meet them yet.
     while they have Quick install on in Settings. No command, key, palette entry or mod reaches
     that path, and it never skips a check: the files are verified (invariant 11) and the install
     journaled (invariant 6) exactly as after the review.
+23. A session may change managed fonts only after startup has, in this order, taken the writer
+    lock, verified the ledger (`integrity_check`, `foreign_key_check`, then the tables and columns
+    this build reads), checked the per-user font folder and the quarantine folder, and settled
+    every open journal entry. The first of these that fails leaves the session read-only, and so
+    does the ledger failing while recovery runs. A damaged ledger is left as found, and nothing in
+    it is acted on.
+24. Where the font folder is, what the registry says, and every change to the registry or to what
+    Windows has loaded go through `ManagedEnvironment`; only `SystemEnvironment` calls the Windows
+    font functions in `font_platform.rs`. Tests pass `managed_faults::FakeComputer`, so no test
+    installs, registers or announces a font on the machine it runs on.
+25. Recovery removes what is at the paths an install journalled, so an install or import refuses a
+    path that already holds something (`font_platform::is_occupied`) before `begin_operation`. A
+    move that falls back to copying takes its copy back when it cannot remove the original.
 
 ## Where things are written down
 

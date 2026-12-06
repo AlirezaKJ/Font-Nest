@@ -120,18 +120,132 @@ const MIGRATIONS: &[&str] = &[
 ",
 ];
 
-/// Why the ledger could not be brought up to the schema this build expects.
+/// The tables this build reads and the columns it reads from each, as they stand at
+/// [`SCHEMA_VERSION`]. A ledger stamped with that version and missing any of them is not the
+/// ledger the stamp says it is, and [`ManagedInstallationRepository::initialize`] refuses it. A
+/// migration that adds a table or a column adds it here too; a test compares this against a
+/// ledger the migrations just built.
+const EXPECTED_SHAPE: &[(&str, &[&str])] = &[
+    (
+        "managed_installations",
+        &[
+            "id",
+            "provider",
+            "family_id",
+            "artifact_id",
+            "family_name",
+            "display_name",
+            "source_commit",
+            "source_hash",
+            "installed_path",
+            "registry_value_name",
+            "license",
+            "license_path",
+            "installed_at",
+            "operation_id",
+        ],
+    ),
+    (
+        "managed_operations",
+        &[
+            "id",
+            "kind",
+            "provider",
+            "state",
+            "attempts",
+            "started_at",
+            "updated_at",
+        ],
+    ),
+    (
+        "managed_operation_steps",
+        &[
+            "operation_id",
+            "ordinal",
+            "artifact_id",
+            "display_name",
+            "installed_path",
+            "registry_value_name",
+            "quarantine_path",
+        ],
+    ),
+    (
+        "font_identities",
+        &[
+            "id",
+            "kind",
+            "identity_key",
+            "first_seen_at",
+            "last_seen_at",
+        ],
+    ),
+    (
+        "quarantined_fonts",
+        &[
+            "id",
+            "provider",
+            "family_id",
+            "artifact_id",
+            "family_name",
+            "display_name",
+            "source_hash",
+            "installed_path",
+            "registry_value_name",
+            "quarantine_path",
+            "license",
+            "license_path",
+            "removed_at",
+        ],
+    ),
+];
+
+/// Why the ledger cannot be worked from. Every variant means the same thing to a session: managed
+/// font state is read-only until a launch that finds the ledger sound.
 #[derive(Debug, thiserror::Error)]
 pub enum LedgerError {
     #[error("the managed-installation ledger directory could not be created")]
     Storage(#[from] std::io::Error),
-    #[error("the managed-installation ledger could not be opened or migrated")]
-    Unavailable(#[from] rusqlite::Error),
+    #[error("the managed-installation ledger could not be opened, read or written")]
+    Unavailable(#[source] rusqlite::Error),
     /// A newer `FontNest` wrote this ledger. `FontNest` never downgrades a ledger and never
     /// guesses at a schema it does not know: the file is left exactly as it was found and every
     /// managed operation stays disabled until a build that understands the schema runs again.
     #[error("the ledger is at schema version {found}, but this build supports {supported}")]
     SchemaTooNew { found: i64, supported: i64 },
+    /// The file is there and opens, and what it holds is not an intact ledger: the database
+    /// structure is broken, a row points at one that is gone, a table or column this build reads
+    /// is missing, or a value is not the kind of value its column holds. Nothing in it is acted
+    /// on, because a record that is partly wrong is not evidence of anything.
+    #[error("the managed-installation ledger is damaged: {0}")]
+    Damaged(String),
+}
+
+impl From<rusqlite::Error> for LedgerError {
+    /// Sorts what `SQLite` reported into a ledger that could not be reached and a ledger that was
+    /// reached and is not sound. Trying again can fix the first, and never the second.
+    fn from(error: rusqlite::Error) -> Self {
+        use rusqlite::ErrorCode;
+
+        let damaged = match &error {
+            rusqlite::Error::SqliteFailure(failure, _) => matches!(
+                failure.code,
+                ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
+            ),
+            // A stored value that is not what its column holds: the row was not written by
+            // anything that writes this ledger.
+            rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::IntegralValueOutOfRange(..) => true,
+            // `rusqlite::Error` is non-exhaustive, and everything else it reports is trouble
+            // reaching or using the file rather than trouble with what the file holds.
+            _ => false,
+        };
+        if damaged {
+            Self::Damaged(error.to_string())
+        } else {
+            Self::Unavailable(error)
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -341,13 +455,20 @@ impl ManagedInstallationRepository {
         Self::new(app_data_dir.join(LEDGER_FILE_NAME))
     }
 
-    /// Brings the ledger up to [`SCHEMA_VERSION`], creating it when it does not exist yet.
+    /// Brings the ledger up to [`SCHEMA_VERSION`], creating it when it does not exist yet, and
+    /// verifies that what is there is an intact ledger.
+    ///
+    /// The file is checked before anything is migrated, so a damaged ledger is never built on,
+    /// and its shape is checked afterwards, so a ledger stamped with a version it does not
+    /// actually have is caught here rather than by whichever operation first reads the part that
+    /// is missing.
     ///
     /// # Errors
     ///
-    /// Returns [`LedgerError::SchemaTooNew`] when the file was written by a newer `FontNest`, and
-    /// the underlying I/O or `SQLite` error when the ledger cannot be opened or migrated. In
-    /// every failure case the caller must treat managed font state as read-only.
+    /// Returns [`LedgerError::SchemaTooNew`] when the file was written by a newer `FontNest`,
+    /// [`LedgerError::Damaged`] when it is not an intact ledger, and the underlying I/O or
+    /// `SQLite` error when it cannot be opened or migrated. In every failure case the caller must
+    /// treat managed font state as read-only.
     pub fn initialize(&self) -> Result<(), LedgerError> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -361,6 +482,7 @@ impl ManagedInstallationRepository {
                 supported: SCHEMA_VERSION,
             });
         }
+        verify_structure(&connection)?;
 
         for (target, migration) in (1_i64..).zip(MIGRATIONS.iter()) {
             if target <= version {
@@ -372,7 +494,7 @@ impl ManagedInstallationRepository {
             transaction.commit()?;
         }
 
-        Ok(())
+        verify_shape(&connection)
     }
 
     pub fn installed_artifact_ids(
@@ -1064,16 +1186,71 @@ fn schema_version(connection: &Connection) -> Result<i64, rusqlite::Error> {
     connection.pragma_query_value(None, "user_version", |row| row.get(0))
 }
 
+/// Asks `SQLite` whether the file is a sound database, and whether every row that points at
+/// another still has one to point at.
+///
+/// Both only read. The first walks every page and index, which is what notices a file that was
+/// cut short or written over; the ledger is small enough for that to cost nothing worth saving.
+/// The second matters because the journal's steps hang off their operation: a step with no
+/// operation is one no launch would ever read, and a record that can hold those is not one to
+/// decide removals from.
+fn verify_structure(connection: &Connection) -> Result<(), LedgerError> {
+    let findings = connection
+        .prepare("PRAGMA integrity_check")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if findings.iter().any(|finding| finding != "ok") {
+        return Err(LedgerError::Damaged(
+            findings.into_iter().next().unwrap_or_default(),
+        ));
+    }
+
+    let orphaned = connection
+        .prepare("PRAGMA foreign_key_check")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if let Some(table) = orphaned.first() {
+        return Err(LedgerError::Damaged(format!(
+            "{count} row(s) in {table} point at a row that is gone",
+            count = orphaned.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Confirms the ledger holds every table and column this build reads. See [`EXPECTED_SHAPE`].
+fn verify_shape(connection: &Connection) -> Result<(), LedgerError> {
+    let mut statement = connection.prepare("SELECT name FROM pragma_table_info(?1)")?;
+    for (table, expected) in EXPECTED_SHAPE {
+        let columns = statement
+            .query_map(params![table], |row| row.get::<_, String>(0))?
+            .collect::<Result<HashSet<_>, _>>()?;
+        if columns.is_empty() {
+            return Err(LedgerError::Damaged(format!(
+                "the {table} table is missing"
+            )));
+        }
+        if let Some(missing) = expected.iter().find(|column| !columns.contains(**column)) {
+            return Err(LedgerError::Damaged(format!(
+                "the {table} table has no {missing} column"
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        BeginError, InterruptedOperation, LedgerError, MIGRATIONS, ManagedInstallationRecord,
-        ManagedInstallationRepository, OperationKind, OperationStep, QuarantinedFont,
-        SCHEMA_VERSION, is_copy_id, is_installation_id, schema_version,
+        BeginError, EXPECTED_SHAPE, InterruptedOperation, LEDGER_FILE_NAME, LedgerError,
+        MIGRATIONS, ManagedInstallationRecord, ManagedInstallationRepository, OperationKind,
+        OperationStep, QuarantinedFont, SCHEMA_VERSION, is_copy_id, is_installation_id,
+        schema_version,
     };
     use crate::font_identity::{FileIdentity, face_identity_key, family_identity_key};
     use crate::managed_operations::OperationTurn;
     use rusqlite::{Connection, TransactionBehavior};
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
     use std::time::Duration;
 
@@ -1561,6 +1738,177 @@ mod tests {
                 .expect("installed IDs"),
             vec!["gf:inter:regular"]
         );
+    }
+
+    /// Why a ledger was refused as damaged. Fails the test when it was not.
+    fn damage(repository: &ManagedInstallationRepository) -> String {
+        match repository.initialize() {
+            Err(LedgerError::Damaged(what)) => what,
+            other => panic!("the ledger was not refused as damaged: {other:?}"),
+        }
+    }
+
+    /// Changes the ledger file behind the repository's back, the way nothing in `FontNest` does.
+    fn tamper(directory: &Path, sql: &str) {
+        let connection =
+            Connection::open(directory.join(LEDGER_FILE_NAME)).expect("the ledger opens");
+        // Left on, this would stop some of the damage a test is trying to do.
+        connection
+            .pragma_update(None, "foreign_keys", false)
+            .expect("the setting");
+        connection.execute_batch(sql).expect("the change");
+    }
+
+    // The list of what this build reads is written by hand, so it is held to what the migrations
+    // build. A column a migration adds and the list forgets would go unchecked, and one the list
+    // invents would refuse every ledger there is.
+    #[test]
+    fn the_expected_shape_is_exactly_what_the_migrations_build() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        ready_repository(temp.path());
+        let connection =
+            Connection::open(temp.path().join(LEDGER_FILE_NAME)).expect("the ledger opens");
+        let tables = connection
+            .prepare(
+                "SELECT name FROM sqlite_master
+                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            )
+            .expect("the schema")
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("the tables")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("their names");
+        let mut columns = connection
+            .prepare("SELECT name FROM pragma_table_info(?1)")
+            .expect("the columns");
+        let built = tables
+            .into_iter()
+            .map(|table| {
+                let names = columns
+                    .query_map([&table], |row| row.get::<_, String>(0))
+                    .expect("the columns")
+                    .collect::<Result<BTreeSet<_>, _>>()
+                    .expect("their names");
+                (table, names)
+            })
+            .collect::<BTreeMap<_, _>>();
+
+        let expected = EXPECTED_SHAPE
+            .iter()
+            .map(|(table, columns)| {
+                let names = columns.iter().map(|column| (*column).to_owned()).collect();
+                ((*table).to_owned(), names)
+            })
+            .collect::<BTreeMap<_, BTreeSet<_>>>();
+
+        assert_eq!(built, expected);
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_ledger_is_damaged_and_left_as_it_was() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let path = temp.path().join(LEDGER_FILE_NAME);
+        let scribble = vec![b'x'; 4096];
+        std::fs::write(&path, &scribble).expect("the file");
+        let repository = ManagedInstallationRepository::new(path.clone());
+
+        damage(&repository);
+
+        // Whatever it is, it is what somebody would need in order to find out what happened.
+        assert_eq!(std::fs::read(&path).expect("the file"), scribble);
+    }
+
+    #[test]
+    fn a_ledger_with_a_broken_page_is_damaged() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let repository = ready_repository(temp.path());
+        install(&repository);
+        let path = temp.path().join(LEDGER_FILE_NAME);
+        let mut bytes = std::fs::read(&path).expect("the ledger");
+        // The header says how long a page is. The first page holds the schema; the second is the
+        // first one a table lives on.
+        let page = usize::from(u16::from_be_bytes([bytes[16], bytes[17]]));
+        assert!(bytes.len() >= page * 2, "the ledger has a second page");
+        bytes[page..page * 2].fill(0xA5);
+        std::fs::write(&path, bytes).expect("the broken ledger");
+
+        damage(&repository);
+    }
+
+    // The journal's steps belong to an entry. A step with no entry is a font operation nobody can
+    // account for, which is the one thing the journal is there to rule out.
+    #[test]
+    fn a_journal_step_whose_entry_is_gone_is_damaged() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let repository = ready_repository(temp.path());
+        begin(&repository);
+        tamper(temp.path(), "DELETE FROM managed_operations");
+
+        let what = damage(&repository);
+
+        assert!(what.contains("managed_operation_steps"), "{what}");
+    }
+
+    #[test]
+    fn a_ledger_missing_a_table_this_build_reads_is_damaged() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let repository = ready_repository(temp.path());
+        tamper(temp.path(), "DROP TABLE quarantined_fonts");
+
+        let what = damage(&repository);
+
+        assert!(what.contains("quarantined_fonts"), "{what}");
+    }
+
+    #[test]
+    fn a_ledger_missing_a_column_this_build_reads_is_damaged() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let repository = ready_repository(temp.path());
+        tamper(
+            temp.path(),
+            "ALTER TABLE managed_operations DROP COLUMN updated_at",
+        );
+
+        let what = damage(&repository);
+
+        assert!(what.contains("updated_at"), "{what}");
+    }
+
+    #[test]
+    fn a_sound_ledger_passes_every_time_it_is_prepared() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let repository = ready_repository(temp.path());
+        install(&repository);
+        begin(&repository);
+
+        repository.initialize().expect("a sound ledger");
+    }
+
+    // Trouble reaching the ledger passes, and trouble with what it holds does not. They are told
+    // apart because only the first is worth trying again.
+    #[test]
+    fn a_busy_ledger_is_unavailable_and_a_malformed_one_is_damaged() {
+        use rusqlite::ffi;
+
+        let reported =
+            |code| LedgerError::from(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None));
+
+        assert!(matches!(
+            reported(ffi::SQLITE_BUSY),
+            LedgerError::Unavailable(_)
+        ));
+        assert!(matches!(
+            reported(ffi::SQLITE_IOERR),
+            LedgerError::Unavailable(_)
+        ));
+        assert!(matches!(
+            reported(ffi::SQLITE_CORRUPT),
+            LedgerError::Damaged(_)
+        ));
+        assert!(matches!(
+            reported(ffi::SQLITE_NOTADB),
+            LedgerError::Damaged(_)
+        ));
     }
 
     #[test]

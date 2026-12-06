@@ -16,6 +16,8 @@ mod font_variations;
 mod google_fonts;
 mod local_fonts;
 mod local_import;
+#[cfg(test)]
+mod managed_faults;
 mod managed_installations;
 mod managed_operations;
 mod managed_ownership;

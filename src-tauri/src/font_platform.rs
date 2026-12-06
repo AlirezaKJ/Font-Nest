@@ -434,11 +434,34 @@ pub fn plan_user_font_installation(
     source_hash: &str,
     metadata: &ValidatedFontMetadata,
 ) -> Result<PlatformInstallation, FontPlatformError> {
+    plan_installation_in(
+        &user_font_directory()?,
+        original_file_name,
+        source_hash,
+        metadata,
+    )
+}
+
+/// The plan for one font written directly into `font_directory`.
+///
+/// Everything [`plan_user_font_installation`] decides except which directory that is, so a test
+/// plans against a folder of its own with the names an installation would really use.
+///
+/// # Errors
+///
+/// Returns [`FontPlatformError::InvalidMetadata`] or [`FontPlatformError::InvalidFont`] when the
+/// artifact cannot produce a safe managed file name.
+pub fn plan_installation_in(
+    font_directory: &Path,
+    original_file_name: &str,
+    source_hash: &str,
+    metadata: &ValidatedFontMetadata,
+) -> Result<PlatformInstallation, FontPlatformError> {
     let file_name = managed_file_name(original_file_name, source_hash)?;
     let format =
         InstallableFormat::of_file_name(&file_name).ok_or(FontPlatformError::InvalidFont)?;
     Ok(PlatformInstallation {
-        installed_path: user_font_directory()?.join(&file_name),
+        installed_path: font_directory.join(&file_name),
         registry_value_name: format.registry_value_name(&metadata.full_name),
         display_name: metadata.full_name.clone(),
     })
@@ -451,6 +474,14 @@ pub fn plan_user_font_installation(
 /// directory, and not be a symlink or junction that could redirect the delete somewhere else.
 #[cfg(windows)]
 pub fn is_managed_installation_path(path: &Path) -> bool {
+    user_font_directory().is_ok_and(|font_directory| is_managed_path_in(&font_directory, path))
+}
+
+/// Whether `path` is a managed font sitting directly in `font_directory`, and not a link to
+/// somewhere else. [`is_managed_installation_path`] asks this about the real per-user font
+/// directory.
+#[must_use]
+pub fn is_managed_path_in(font_directory: &Path, path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
@@ -461,14 +492,14 @@ pub fn is_managed_installation_path(path: &Path) -> bool {
     if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
         return false;
     }
-    let (Ok(font_dir), Some(parent)) = (user_font_directory(), path.parent()) else {
+    let Some(parent) = path.parent() else {
         return false;
     };
     match (
         std::fs::canonicalize(parent),
-        std::fs::canonicalize(&font_dir),
+        std::fs::canonicalize(font_directory),
     ) {
-        (Ok(parent), Ok(font_dir)) => parent == font_dir,
+        (Ok(parent), Ok(font_directory)) => parent == font_directory,
         // Without both real directories there is nothing safe to compare, and nothing to delete.
         _ => false,
     }
@@ -534,38 +565,11 @@ pub fn install_planned_user_font(
     plan: &PlatformInstallation,
     operation_id: &str,
 ) -> Result<(), FontPlatformError> {
-    use std::fs::OpenOptions;
-    use std::io::Write;
-
     use winreg::RegKey;
     use winreg::enums::HKEY_CURRENT_USER;
 
     let target = plan.installed_path.clone();
-    let font_dir = target
-        .parent()
-        .ok_or(FontPlatformError::UserFontDirectoryUnavailable)?;
-    std::fs::create_dir_all(font_dir)?;
-
-    if target.exists() {
-        return Err(FontPlatformError::TargetConflict);
-    }
-    let temp = staging_path(&target, operation_id).ok_or(FontPlatformError::TargetConflict)?;
-    let mut temp_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)?;
-    if let Err(error) = temp_file
-        .write_all(bytes)
-        .and_then(|()| temp_file.sync_all())
-    {
-        let _ = std::fs::remove_file(&temp);
-        return Err(FontPlatformError::Io(error));
-    }
-    drop(temp_file);
-    if let Err(error) = std::fs::rename(&temp, &target) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(FontPlatformError::Io(error));
-    }
+    write_font_file(bytes, &target, operation_id)?;
 
     let registry_value_name = plan.registry_value_name.clone();
     let target_value = target.to_string_lossy().into_owned();
@@ -602,6 +606,67 @@ pub fn install_planned_user_font(
     Ok(())
 }
 
+/// Whether something is already where an installation would put its file.
+///
+/// An install asks before its journal entry names the path, because undoing an unfinished install
+/// removes what is there, and a file that was there first is not that install's to remove.
+/// Anything but a plain "not found" counts as occupied: a path that cannot be looked at is not one
+/// to promise to clean up.
+#[must_use]
+pub fn is_occupied(path: &Path) -> bool {
+    !matches!(
+        std::fs::symlink_metadata(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+/// Writes a font's bytes to `target`, the file half of [`install_planned_user_font`].
+///
+/// The bytes go to [`staging_path`] first and are renamed into place once they are on the disk. A
+/// file already at `target` is never written over: it is not this operation's, whoever put it
+/// there.
+///
+/// # Errors
+///
+/// Returns [`FontPlatformError::TargetConflict`] when something is already at `target`, and the
+/// I/O error when the folder, the staged copy or the rename fails. A staged copy this call made is
+/// removed before it returns an error.
+pub fn write_font_file(
+    bytes: &[u8],
+    target: &Path,
+    operation_id: &str,
+) -> Result<(), FontPlatformError> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+
+    let font_dir = target
+        .parent()
+        .ok_or(FontPlatformError::UserFontDirectoryUnavailable)?;
+    std::fs::create_dir_all(font_dir)?;
+
+    if target.exists() {
+        return Err(FontPlatformError::TargetConflict);
+    }
+    let temp = staging_path(target, operation_id).ok_or(FontPlatformError::TargetConflict)?;
+    let mut temp_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    if let Err(error) = temp_file
+        .write_all(bytes)
+        .and_then(|()| temp_file.sync_all())
+    {
+        let _ = std::fs::remove_file(&temp);
+        return Err(FontPlatformError::Io(error));
+    }
+    drop(temp_file);
+    if let Err(error) = std::fs::rename(&temp, target) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(FontPlatformError::Io(error));
+    }
+    Ok(())
+}
+
 #[cfg(not(windows))]
 pub fn install_planned_user_font(
     _bytes: &[u8],
@@ -634,16 +699,11 @@ pub fn rollback_user_font(
     use winreg::RegKey;
     use winreg::enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE};
 
-    if is_managed_installation_path(&installation.installed_path) {
-        if let Some(staged) = staging_path(&installation.installed_path, operation_id) {
-            match std::fs::remove_file(&staged) {
-                Ok(()) => {}
-                // The write finished, or never started: nothing was left behind.
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(FontPlatformError::Io(error)),
-            }
-        }
-    }
+    remove_staged_copy(
+        &installation.installed_path,
+        operation_id,
+        is_managed_installation_path,
+    )?;
 
     unregister_font_resource(&installation.installed_path);
     let target_value = installation.installed_path.to_string_lossy().into_owned();
@@ -656,13 +716,52 @@ pub fn rollback_user_font(
     {
         let _ = fonts_key.delete_value(&installation.registry_value_name);
     }
-    if installation.installed_path.exists() {
-        if !is_managed_installation_path(&installation.installed_path) {
+    remove_installed_file(&installation.installed_path, is_managed_installation_path)?;
+    broadcast_font_change();
+    Ok(())
+}
+
+/// Removes the copy an install was still writing when it stopped, the first file half of
+/// [`rollback_user_font`]. `is_managed` decides whether `installed_path` is one `FontNest` may
+/// clean up beside; a path that is not is left alone, staged copy included.
+///
+/// # Errors
+///
+/// Returns the I/O error when the staged copy is there and cannot be removed.
+pub fn remove_staged_copy(
+    installed_path: &Path,
+    operation_id: &str,
+    is_managed: impl Fn(&Path) -> bool,
+) -> Result<(), FontPlatformError> {
+    if is_managed(installed_path) {
+        if let Some(staged) = staging_path(installed_path, operation_id) {
+            match std::fs::remove_file(&staged) {
+                Ok(()) => {}
+                // The write finished, or never started: nothing was left behind.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(FontPlatformError::Io(error)),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Removes the font an install put in place, the second file half of [`rollback_user_font`].
+///
+/// # Errors
+///
+/// Returns [`FontPlatformError::TargetConflict`] when a file is there that `is_managed` does not
+/// accept, and the I/O error when it is accepted and cannot be removed.
+pub fn remove_installed_file(
+    installed_path: &Path,
+    is_managed: impl Fn(&Path) -> bool,
+) -> Result<(), FontPlatformError> {
+    if installed_path.exists() {
+        if !is_managed(installed_path) {
             return Err(FontPlatformError::TargetConflict);
         }
-        std::fs::remove_file(&installation.installed_path)?;
+        std::fs::remove_file(installed_path)?;
     }
-    broadcast_font_change();
     Ok(())
 }
 

@@ -58,7 +58,11 @@
 		ledgerUnavailable:
 			'FontNest could not open its font ledger, so installing is off until it recovers',
 		schemaTooNew: 'This font ledger comes from a newer FontNest. Update FontNest to install',
-		locked: 'Another FontNest is already managing fonts on this computer'
+		locked: 'Another FontNest is already managing fonts on this computer',
+		ledgerDamaged:
+			'The font ledger is damaged, so installing is off. Fonts already installed stay as they are',
+		managedFolderUnusable:
+			'FontNest cannot use the folder fonts are installed into or set aside in, so installing is off'
 	};
 
 	const CATEGORY_OPTIONS: DiscoverFilterOption[] = [

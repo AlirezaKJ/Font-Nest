@@ -495,12 +495,19 @@ pub struct ValidatedLocalFont {
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../src/lib/bindings/")]
 pub enum ManagedStorageRecovery {
-    /// The managed-installation ledger could not be opened, created, or migrated.
+    /// The managed-installation ledger could not be opened, created, or migrated, or it failed
+    /// while the operations an earlier run left unfinished were being settled.
     LedgerUnavailable,
     /// The ledger was written by a newer `FontNest` than this one.
     SchemaTooNew,
     /// Another `FontNest` process holds the writer lock for managed font state.
     Locked,
+    /// The ledger is there and is not intact: its structure is broken, part of it is missing, or
+    /// it holds something this build cannot read. Trying again does not fix this one.
+    LedgerDamaged,
+    /// The per-user font folder, or the folder removed fonts are set aside in, is not the plain
+    /// folder it has to be.
+    ManagedFolderUnusable,
 }
 
 /// Whether installing, updating, uninstalling, repairing, and restoring fonts are available in
@@ -869,6 +876,14 @@ impl CommandError {
             ManagedStorageRecovery::Locked => Self {
                 code: "managed_storage_locked",
                 message: "Another FontNest is already running and managing fonts on this computer.",
+            },
+            ManagedStorageRecovery::LedgerDamaged => Self {
+                code: "managed_storage_damaged",
+                message: "FontNest's font ledger is damaged, so installing and removing fonts is switched off. Fonts that are already installed stay as they are.",
+            },
+            ManagedStorageRecovery::ManagedFolderUnusable => Self {
+                code: "managed_storage_folder_unusable",
+                message: "FontNest cannot use the folder fonts are installed into, or the one removed fonts are set aside in, so installing and removing fonts is switched off.",
             },
         }
     }

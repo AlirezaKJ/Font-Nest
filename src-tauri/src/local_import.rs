@@ -28,7 +28,7 @@ use crate::managed_installations::{
 // The same digest the ownership proof verifies against, so a font FontNest imports is one it can
 // still prove is its own afterwards.
 use crate::managed_operations::OperationTurn;
-use crate::managed_ownership::content_hash;
+use crate::managed_ownership::{ManagedEnvironment, content_hash};
 
 /// Largest single file `FontNest` will read for an import. Desktop fonts are far smaller; this is
 /// a bound on what a chosen file can make the application allocate.
@@ -513,12 +513,13 @@ pub struct PreparedImport {
 ///
 /// # Errors
 ///
-/// Returns the platform error when the per-user font directory or the target name cannot be
-/// resolved.
+/// Returns the verdict that refuses the file. That is [`ImportVerdict::Unreadable`] when the
+/// per-user font directory or the target name cannot be resolved.
 pub fn prepare(
     path: &Path,
     already_installed: &HashSet<String>,
     seen_hashes: &mut HashSet<String>,
+    environment: &impl ManagedEnvironment,
 ) -> Result<PreparedImport, ImportVerdict> {
     let file_name = path
         .file_name()
@@ -542,7 +543,8 @@ pub fn prepare(
 
     let hash = content_hash(&bytes);
     let metadata = font_platform::validate_font(&bytes).map_err(|_| ImportVerdict::Unreadable)?;
-    let installation = font_platform::plan_user_font_installation(&file_name, &hash, &metadata)
+    let installation = environment
+        .plan_installation(&file_name, &hash, &metadata)
         .map_err(|_| ImportVerdict::Unreadable)?;
     let display_name = faces
         .first()
@@ -594,7 +596,8 @@ impl ImportBatch {
     ///
     /// This is the slow part, and none of it changes anything, so it happens before the import
     /// takes its turn rather than while everything behind it waits. The bytes are kept, so what is
-    /// installed is what was read here.
+    /// installed is what was read here. `environment` is the computer the fonts are planned for,
+    /// which has to be the one [`Self::install`] is given.
     ///
     /// # Errors
     ///
@@ -602,6 +605,7 @@ impl ImportBatch {
     pub fn prepare(
         chosen: &[PathBuf],
         repository: &ManagedInstallationRepository,
+        environment: &impl ManagedEnvironment,
     ) -> Result<Self, ImportError> {
         let already_installed = repository
             .installed_source_hashes(LOCAL_PROVIDER)
@@ -619,7 +623,7 @@ impl ImportBatch {
                 .and_then(|name| name.to_str())
                 .unwrap_or_default()
                 .to_owned();
-            match prepare(path, &already_installed, &mut seen_hashes) {
+            match prepare(path, &already_installed, &mut seen_hashes, environment) {
                 Ok(import) => batch.prepared.push(import),
                 Err(refusal) => batch.outcomes.push(ImportOutcome {
                     source_path: path.to_string_lossy().into_owned(),
@@ -655,6 +659,7 @@ impl ImportBatch {
         self,
         turn: &OperationTurn,
         repository: &ManagedInstallationRepository,
+        environment: &impl ManagedEnvironment,
     ) -> Result<Vec<ImportOutcome>, ImportError> {
         let Self {
             prepared,
@@ -674,6 +679,11 @@ impl ImportBatch {
                 outcomes.push(import.refused(ImportVerdict::AlreadyInstalled));
             } else if unfinished.hold_step(OperationKind::Install, &step) {
                 outcomes.push(import.failed(UNFINISHED));
+            } else if font_platform::is_occupied(&import.installation.installed_path) {
+                // Undoing an unfinished import removes what is at the paths its journal entry
+                // names. Whatever is already here is not this import's to take back, so it is
+                // left out before the entry exists.
+                outcomes.push(import.failed(&FontPlatformError::TargetConflict.to_string()));
             } else {
                 ready.push((import, step));
             }
@@ -701,11 +711,7 @@ impl ImportBatch {
 
         let mut records = Vec::with_capacity(ready.len());
         for (import, _) in &ready {
-            match font_platform::install_planned_user_font(
-                &import.bytes,
-                &import.installation,
-                &operation_id,
-            ) {
+            match environment.install_font(&import.bytes, &import.installation, &operation_id) {
                 Ok(()) => {
                     records.push(import.record(&operation_id));
                     outcomes.push(import.installed());
@@ -716,7 +722,7 @@ impl ImportBatch {
         // Once for the whole import rather than once per file, since every window that listens
         // rebuilds its font list each time it is told.
         if !records.is_empty() {
-            font_platform::announce_font_change();
+            environment.announce_font_change();
         }
 
         // Closing the journal records what succeeded and drops the intent in one transaction, so
@@ -812,6 +818,8 @@ mod tests {
     use super::{EmbeddingPermission, ImportVerdict, collect_candidates, review, review_bytes};
     #[cfg(windows)]
     use super::{ImportBatch, UNFINISHED};
+    #[cfg(windows)]
+    use crate::managed_faults::FakeComputer;
     #[cfg(windows)]
     use crate::managed_installations::{ManagedInstallationRepository, OperationKind};
     #[cfg(windows)]
@@ -1031,25 +1039,22 @@ mod tests {
         );
     }
 
-    /// A batch holding one real font, read and waiting for its turn.
-    ///
-    /// Neither test that uses it lets the font get as far as being installed, and neither may reach
-    /// this computer if that ever stops being true. So the font is aimed at a file that is already
-    /// there, in the test's own folder: an install that goes ahead is refused before it has written
-    /// or registered anything.
+    /// A batch holding one real font, read and waiting for its turn, and the computer it was
+    /// planned for: a font folder and a registry inside the test's own directory. Neither test
+    /// that uses it lets the font get as far as being installed, and both check that it did not.
     #[cfg(windows)]
-    fn a_waiting_batch(root: &std::path::Path) -> (ManagedInstallationRepository, ImportBatch) {
+    fn a_waiting_batch(
+        root: &std::path::Path,
+    ) -> (ManagedInstallationRepository, FakeComputer, ImportBatch) {
         let file = root.join("Waiting.ttf");
         fs::write(&file, a_real_font()).expect("the chosen file");
         let repository = ManagedInstallationRepository::in_app_data_dir(&root.join("data"));
         repository.initialize().expect("the migrations");
-        let mut batch = ImportBatch::prepare(&[file], &repository).expect("the ledger reads");
+        let computer = FakeComputer::in_profile(root);
+        let batch =
+            ImportBatch::prepare(&[file], &repository, &computer).expect("the ledger reads");
         assert_eq!(batch.prepared.len(), 1, "the font is ready to install");
-
-        let occupied = root.join("occupied.ttf");
-        fs::write(&occupied, b"already here").expect("the occupied target");
-        batch.prepared[0].installation.installed_path = occupied;
-        (repository, batch)
+        (repository, computer, batch)
     }
 
     // Two imports of one file can be read before either has its turn. The second finds out when
@@ -1058,27 +1063,28 @@ mod tests {
     #[test]
     fn a_font_imported_while_this_one_waited_is_already_installed() {
         let temp = tempdir().expect("a temporary directory");
-        let (repository, batch) = a_waiting_batch(temp.path());
+        let (repository, computer, batch) = a_waiting_batch(temp.path());
         let record = batch.prepared[0].record("local:earlier");
         repository
             .commit_operation("local:earlier", &[record])
             .expect("the other import");
 
         let outcomes = batch
-            .install(&OperationTurn::for_test(), &repository)
+            .install(&OperationTurn::for_test(), &repository, &computer)
             .expect("the import ran");
 
         assert_eq!(outcomes.len(), 1);
         assert!(!outcomes[0].installed);
         assert_eq!(outcomes[0].refusal, Some(ImportVerdict::AlreadyInstalled));
         assert_eq!(outcomes[0].failure, None);
+        assert!(computer.registry().is_empty(), "nothing was installed");
     }
 
     #[cfg(windows)]
     #[test]
     fn a_font_an_unfinished_operation_holds_is_left_out_of_an_import() {
         let temp = tempdir().expect("a temporary directory");
-        let (repository, batch) = a_waiting_batch(temp.path());
+        let (repository, computer, batch) = a_waiting_batch(temp.path());
         repository
             .begin_operation(
                 &OperationTurn::for_test(),
@@ -1090,12 +1096,13 @@ mod tests {
             .expect("the journal entry");
 
         let outcomes = batch
-            .install(&OperationTurn::for_test(), &repository)
+            .install(&OperationTurn::for_test(), &repository, &computer)
             .expect("the import ran");
 
         assert_eq!(outcomes.len(), 1);
         assert!(!outcomes[0].installed);
         assert_eq!(outcomes[0].failure.as_deref(), Some(UNFINISHED));
+        assert!(computer.registry().is_empty(), "nothing was installed");
         assert_eq!(
             repository
                 .interrupted_operations()

@@ -15,8 +15,7 @@ use crate::dto::{
     UninstallGoogleFontRequest,
 };
 use crate::font_platform::{
-    FontPlatformError, PlatformInstallation, ValidatedFontMetadata, announce_font_change,
-    install_planned_user_font, plan_user_font_installation, rollback_user_font, validate_font,
+    FontPlatformError, PlatformInstallation, ValidatedFontMetadata, is_occupied, validate_font,
 };
 use crate::local_fonts::{PreviewStore, preview_url};
 use crate::managed_installations::{
@@ -27,7 +26,8 @@ use crate::managed_operations::OperationTurn;
 // Artifacts are published as Git blobs, so the digest that verifies a download is the same one
 // that later proves an installed file still holds the bytes it was installed with.
 use crate::managed_ownership::{
-    OwnershipRefusal, ProviderArtifact, SystemEnvironment, content_hash as git_blob_sha,
+    ManagedEnvironment, OwnershipRefusal, ProviderArtifact, SystemEnvironment,
+    content_hash as git_blob_sha,
 };
 use crate::managed_uninstall::{UninstallError, uninstall_family};
 
@@ -301,6 +301,59 @@ pub struct PreparedInstall {
     downloads: Vec<DownloadedFont>,
 }
 
+#[cfg(test)]
+impl PreparedInstall {
+    /// A family whose fonts are already here, for the tests elsewhere in the crate that install
+    /// one. Each font is its artifact ID, its file name and its bytes, which have to be a real
+    /// font: the name it is registered under is read out of them.
+    pub(crate) fn for_test(
+        family_id: &str,
+        family_name: &str,
+        fonts: &[(&str, &str, &[u8])],
+    ) -> Self {
+        let downloads = fonts
+            .iter()
+            .map(|(artifact_id, file_name, bytes)| DownloadedFont {
+                artifact: GoogleFontArtifact {
+                    id: (*artifact_id).to_owned(),
+                    file_name: (*file_name).to_owned(),
+                    style: "Regular".to_owned(),
+                    format: "TrueType".to_owned(),
+                    download_url: String::new(),
+                    git_blob_sha: git_blob_sha(bytes),
+                    size_bytes: u64::try_from(bytes.len()).expect("a font that fits"),
+                },
+                bytes: bytes.to_vec(),
+                metadata: validate_font(bytes).expect("a real font"),
+            })
+            .collect::<Vec<_>>();
+        Self {
+            family: GoogleFontFamily {
+                id: family_id.to_owned(),
+                family: family_name.to_owned(),
+                category: "sans-serif".to_owned(),
+                subsets: vec!["latin".to_owned()],
+                license: "OFL-1.1".to_owned(),
+                license_url: String::new(),
+                license_git_blob_sha: String::new(),
+                license_size_bytes: 0,
+                last_modified: String::new(),
+                version: "fixture".to_owned(),
+                popularity_rank: None,
+                trending_rank: None,
+                preview_artifact_id: String::new(),
+                artifacts: downloads
+                    .iter()
+                    .map(|download| download.artifact.clone())
+                    .collect(),
+            },
+            source_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            license_path: PathBuf::from("licenses").join("fixture-OFL.txt"),
+            downloads,
+        }
+    }
+}
+
 /// Checks an install request and fetches everything it needs.
 ///
 /// This is the part that depends on the network and can take minutes, so it happens before the
@@ -385,6 +438,9 @@ pub async fn prepare_install(
 /// What the ledger holds is asked again here. The same fonts may have been installed by a request
 /// that was ahead in line, and those are reported as already there rather than installed twice.
 ///
+/// `environment` is the computer the fonts go onto: the real one in the application, and one a
+/// test controls everywhere else.
+///
 /// # Errors
 ///
 /// Returns [`GoogleFontsError::Unfinished`] when an operation that never finished still holds one
@@ -395,6 +451,7 @@ pub fn complete_install(
     turn: &OperationTurn,
     prepared: PreparedInstall,
     repository: &ManagedInstallationRepository,
+    environment: &impl ManagedEnvironment,
 ) -> Result<GoogleFontInstallResult, GoogleFontsError> {
     let PreparedInstall {
         family,
@@ -413,6 +470,7 @@ pub fn complete_install(
         journalled_install(
             turn,
             repository,
+            environment,
             &family,
             &source_commit,
             &license_path,
@@ -441,6 +499,7 @@ pub fn complete_install(
 fn journalled_install(
     turn: &OperationTurn,
     repository: &ManagedInstallationRepository,
+    environment: &impl ManagedEnvironment,
     family: &GoogleFontFamily,
     source_commit: &str,
     license_path: &Path,
@@ -451,13 +510,21 @@ fn journalled_install(
     let mut plans = Vec::with_capacity(downloads.len());
     for download in &downloads {
         plans.push(
-            plan_user_font_installation(
-                &download.artifact.file_name,
-                &download.artifact.git_blob_sha,
-                &download.metadata,
-            )
-            .map_err(|error| map_platform_error(&error))?,
+            environment
+                .plan_installation(
+                    &download.artifact.file_name,
+                    &download.artifact.git_blob_sha,
+                    &download.metadata,
+                )
+                .map_err(|error| map_platform_error(&error))?,
         );
+    }
+
+    // Undoing an unfinished install removes what is at the paths its journal entry names. A path
+    // that already holds something is refused here, before the entry exists: whatever is there
+    // is not this install's to take back.
+    if plans.iter().any(|plan| is_occupied(&plan.installed_path)) {
+        return Err(map_platform_error(&FontPlatformError::TargetConflict));
     }
 
     // Nothing touches the filesystem or the registry until this intent record is committed. If
@@ -483,9 +550,10 @@ fn journalled_install(
         &steps,
     )?;
 
-    let InstallBatchOutcome { completed, error } = install_batch(downloads, plans, &operation_id);
+    let InstallBatchOutcome { completed, error } =
+        install_batch(environment, downloads, plans, &operation_id);
     if let Some(error) = error {
-        abandon_operation(repository, &operation_id, &completed);
+        abandon_operation(repository, environment, &operation_id, &completed);
         return Err(error);
     }
 
@@ -515,7 +583,7 @@ fn journalled_install(
     // ever claims a font it can prove it placed.
     if let Err(error) = repository.commit_operation(&operation_id, &records) {
         log::error!("Installed fonts could not be recorded, so they are being taken back: {error}");
-        abandon_operation(repository, &operation_id, &completed);
+        abandon_operation(repository, environment, &operation_id, &completed);
         return Err(GoogleFontsError::Database);
     }
 
@@ -870,13 +938,14 @@ async fn write_cache_file(path: PathBuf, bytes: Vec<u8>) -> Result<(), GoogleFon
 /// here: the caller owns undoing a failed operation, so a batch that stops halfway and a process
 /// that dies halfway are cleaned up by the same code.
 fn install_batch(
+    environment: &impl ManagedEnvironment,
     downloads: Vec<DownloadedFont>,
     plans: Vec<PlatformInstallation>,
     operation_id: &str,
 ) -> InstallBatchOutcome {
     let mut completed = Vec::with_capacity(downloads.len());
     for (download, plan) in downloads.into_iter().zip(plans) {
-        if let Err(error) = install_planned_user_font(&download.bytes, &plan, operation_id) {
+        if let Err(error) = environment.install_font(&download.bytes, &plan, operation_id) {
             return InstallBatchOutcome {
                 completed,
                 error: Some(map_platform_error(&error)),
@@ -890,7 +959,7 @@ fn install_batch(
     // Once for the family, not once per file: a batch that stopped early is rolled back, and the
     // rollback announces the change itself.
     if !completed.is_empty() {
-        announce_font_change();
+        environment.announce_font_change();
     }
     InstallBatchOutcome {
         completed,
@@ -903,10 +972,11 @@ fn install_batch(
 /// purpose, so the next launch finishes the job instead of leaving fonts nothing accounts for.
 fn abandon_operation(
     repository: &ManagedInstallationRepository,
+    environment: &impl ManagedEnvironment,
     operation_id: &str,
     completed: &[CompletedInstallation],
 ) {
-    if !roll_back(completed, operation_id) {
+    if !roll_back(environment, completed, operation_id) {
         log::error!(
             "A failed font installation could not be fully undone. FontNest will finish undoing it at the next launch."
         );
@@ -921,10 +991,15 @@ fn abandon_operation(
 
 /// Rolls back in reverse order and reports whether every step succeeded. Every installation is
 /// attempted even after one fails, because a font left registered is worse than a wasted call.
-fn roll_back(completed: &[CompletedInstallation], operation_id: &str) -> bool {
+fn roll_back(
+    environment: &impl ManagedEnvironment,
+    completed: &[CompletedInstallation],
+    operation_id: &str,
+) -> bool {
     let mut clean = true;
     for installation in completed.iter().rev() {
-        if let Err(error) = rollback_user_font(&installation.platform, operation_id) {
+        if let Err(error) = environment.roll_back_installation(&installation.platform, operation_id)
+        {
             log::error!(
                 "An installed font could not be taken back: {error} ({})",
                 installation.artifact.id
@@ -1231,10 +1306,9 @@ mod tests {
         DownloadedFont, GoogleFontPageRequest, PROVIDER_ID, PreparedInstall, catalogue_page,
         complete_install, download_client, git_blob_sha, parse_manifest, selected_artifacts,
     };
-    use crate::font_platform::{ValidatedFontMetadata, plan_user_font_installation};
-    use crate::managed_installations::{
-        ManagedInstallationRecord, ManagedInstallationRepository, OperationKind, OperationStep,
-    };
+    use crate::font_platform::ValidatedFontMetadata;
+    use crate::managed_faults::FakeComputer;
+    use crate::managed_installations::{ManagedInstallationRecord, ManagedInstallationRepository};
     use crate::managed_operations::OperationTurn;
 
     const MANIFEST: &str = r#"
@@ -1318,35 +1392,6 @@ mod tests {
         }
     }
 
-    /// Makes the journal refuse this install, so a test that expects it never to start cannot reach
-    /// this computer if that ever stops being true.
-    fn hold(repository: &ManagedInstallationRepository, waiting: &PreparedInstall) {
-        for download in &waiting.downloads {
-            let Ok(plan) = plan_user_font_installation(
-                &download.artifact.file_name,
-                &download.artifact.git_blob_sha,
-                &download.metadata,
-            ) else {
-                return; // A platform that installs nothing has nothing to hold.
-            };
-            repository
-                .begin_operation(
-                    &OperationTurn::for_test(),
-                    "earlier:operation",
-                    OperationKind::Uninstall,
-                    PROVIDER_ID,
-                    &[OperationStep {
-                        artifact_id: download.artifact.id.clone(),
-                        display_name: plan.display_name,
-                        installed_path: plan.installed_path.to_string_lossy().into_owned(),
-                        registry_value_name: plan.registry_value_name,
-                        quarantine_path: String::new(),
-                    }],
-                )
-                .expect("the journal entry");
-        }
-    }
-
     fn a_ledger(root: &std::path::Path) -> ManagedInstallationRepository {
         let repository = ManagedInstallationRepository::in_app_data_dir(root);
         repository.initialize().expect("the migrations");
@@ -1380,17 +1425,24 @@ mod tests {
             )
             .expect("the other install");
 
-        let waiting = a_waiting_install();
-        hold(&repository, &waiting);
+        // A computer inside the test's own directory, which this install must not get as far as.
+        let computer = FakeComputer::in_profile(temp.path());
 
-        let result = complete_install(&OperationTurn::for_test(), waiting, &repository)
-            .expect("there is nothing left to do");
+        let result = complete_install(
+            &OperationTurn::for_test(),
+            a_waiting_install(),
+            &repository,
+            &computer,
+        )
+        .expect("there is nothing left to do");
 
         assert!(result.installed_artifact_ids.is_empty());
         assert_eq!(
             result.already_installed_artifact_ids,
             vec!["gf:inter:regular"]
         );
+        assert!(computer.registry().is_empty(), "nothing was installed");
+        assert!(!computer.font_directory().exists());
     }
 
     #[test]

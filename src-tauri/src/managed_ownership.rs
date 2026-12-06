@@ -51,8 +51,8 @@ use crate::dto::FontOrigin;
 use crate::font_identity::{FileIdentity, file_record};
 use crate::font_origin;
 use crate::font_platform::{
-    self, FontPlatformError, InstallableFormat, MANAGED_FILE_PREFIX, managed_file_name,
-    validate_font,
+    self, FontPlatformError, InstallableFormat, MANAGED_FILE_PREFIX, PlatformInstallation,
+    ValidatedFontMetadata, managed_file_name, validate_font,
 };
 use crate::local_import::LOCAL_PROVIDER;
 
@@ -110,6 +110,51 @@ pub trait ManagedEnvironment {
         registry_value_name: &str,
         path: &Path,
     ) -> Result<(), FontPlatformError>;
+
+    /// Works out where a font would be written and what it would be registered as, without
+    /// touching either. The journal is written from this, before anything changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the platform error when the artifact has no safe managed file name or the per-user
+    /// font directory is unknown.
+    fn plan_installation(
+        &self,
+        original_file_name: &str,
+        source_hash: &str,
+        metadata: &ValidatedFontMetadata,
+    ) -> Result<PlatformInstallation, FontPlatformError>;
+
+    /// Carries out a plan the journal already holds under `operation_id`: writes the file,
+    /// registers it, and puts it into service.
+    ///
+    /// # Errors
+    ///
+    /// Returns the platform error when any of the three fails. What this call created is removed
+    /// again before it returns one.
+    fn install_font(
+        &self,
+        bytes: &[u8],
+        plan: &PlatformInstallation,
+        operation_id: &str,
+    ) -> Result<(), FontPlatformError>;
+
+    /// Takes an installation back: the copy `operation_id` was still writing, the registration
+    /// while it names this file, and the file while it is a managed font in the per-user font
+    /// directory. Safe to repeat, because recovery cannot know how far the install got.
+    ///
+    /// # Errors
+    ///
+    /// Returns the platform error when something is left that could not be taken back.
+    fn roll_back_installation(
+        &self,
+        installation: &PlatformInstallation,
+        operation_id: &str,
+    ) -> Result<(), FontPlatformError>;
+
+    /// Tells the other windows on this desktop that the installed fonts changed, once for a whole
+    /// batch of [`Self::install_font`] calls.
+    fn announce_font_change(&self);
 }
 
 /// Where the expectation about a file comes from, which is the one thing that differs between a
@@ -522,6 +567,36 @@ impl ManagedEnvironment for SystemEnvironment {
     ) -> Result<(), FontPlatformError> {
         font_platform::register_user_font(registry_value_name, path)
     }
+
+    fn plan_installation(
+        &self,
+        original_file_name: &str,
+        source_hash: &str,
+        metadata: &ValidatedFontMetadata,
+    ) -> Result<PlatformInstallation, FontPlatformError> {
+        font_platform::plan_user_font_installation(original_file_name, source_hash, metadata)
+    }
+
+    fn install_font(
+        &self,
+        bytes: &[u8],
+        plan: &PlatformInstallation,
+        operation_id: &str,
+    ) -> Result<(), FontPlatformError> {
+        font_platform::install_planned_user_font(bytes, plan, operation_id)
+    }
+
+    fn roll_back_installation(
+        &self,
+        installation: &PlatformInstallation,
+        operation_id: &str,
+    ) -> Result<(), FontPlatformError> {
+        font_platform::rollback_user_font(installation, operation_id)
+    }
+
+    fn announce_font_change(&self) {
+        font_platform::announce_font_change();
+    }
 }
 
 #[cfg(test)]
@@ -533,7 +608,10 @@ mod tests {
         ManagedEnvironment, OwnershipRefusal, ProviderArtifact, UninstallClaim,
         authorize_uninstall, content_hash,
     };
-    use crate::font_platform::{FontPlatformError, managed_file_name, validate_font};
+    use crate::font_platform::{
+        FontPlatformError, PlatformInstallation, ValidatedFontMetadata, managed_file_name,
+        validate_font,
+    };
     use crate::local_import::LOCAL_PROVIDER;
 
     /// Authorization runs on real bytes, so the tests do too: a font Windows ships stands in for a
@@ -573,6 +651,36 @@ mod tests {
 
         fn register_font(&self, _value_name: &str, _path: &Path) -> Result<(), FontPlatformError> {
             unreachable!("authorization never changes a registration")
+        }
+
+        fn plan_installation(
+            &self,
+            _original_file_name: &str,
+            _source_hash: &str,
+            _metadata: &ValidatedFontMetadata,
+        ) -> Result<PlatformInstallation, FontPlatformError> {
+            unreachable!("authorization never installs")
+        }
+
+        fn install_font(
+            &self,
+            _bytes: &[u8],
+            _plan: &PlatformInstallation,
+            _operation_id: &str,
+        ) -> Result<(), FontPlatformError> {
+            unreachable!("authorization never installs")
+        }
+
+        fn roll_back_installation(
+            &self,
+            _installation: &PlatformInstallation,
+            _operation_id: &str,
+        ) -> Result<(), FontPlatformError> {
+            unreachable!("authorization never installs")
+        }
+
+        fn announce_font_change(&self) {
+            unreachable!("authorization changes nothing to announce")
         }
     }
 

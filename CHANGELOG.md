@@ -131,6 +131,14 @@ a bundled copy when you are offline.
   Install button is ready again as soon as the font is in place, while your list of fonts catches
   up in the background.
 
+- FontNest now checks its own record of the fonts it installed every time it starts, together with
+  the folder it installs fonts into and the one it keeps removed fonts in. If the record is
+  damaged, or one of those folders has been replaced by a file or by a link to somewhere else,
+  installing and removing are switched off for that session and Discover says why. Browsing and
+  previewing carry on as usual, and fonts that are already installed stay as they are. The same
+  goes for a start where FontNest cannot finish putting right a change that was interrupted last
+  time. It used to note the problem in its log and carry on.
+
 ### Fixed
 
 - A font that lost its Windows registration could not be removed. FontNest refused, saying Windows
@@ -173,6 +181,17 @@ a bundled copy when you are offline.
 
 - An application update waits for font changes to finish before it closes FontNest, instead of
   cutting one off halfway.
+
+- Removing a font, or putting one back, while another program had its file open could leave a
+  second copy behind. After a failed Put back that copy sat in your font folder with nothing
+  listing it, and FontNest then failed to tidy it up at every start until it stopped trying. A
+  move that cannot finish now undoes itself, so the font stays where it was and you can try again
+  once the other program lets go.
+
+- If an install or an import was cut short at the wrong moment, the next start could remove a font
+  file that was already in your font folder under the name FontNest was about to use, even though
+  FontNest had not put it there. An install now stops before it begins when that file exists, and
+  leaves it alone.
 
 ### Security
 
