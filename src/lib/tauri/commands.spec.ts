@@ -11,9 +11,11 @@ import {
 	installGoogleFont,
 	uninstallGoogleFont,
 	installAppUpdate,
+	ledgerRebuildPlan,
 	listGoogleFonts,
 	managedStorageStatus,
 	prepareGoogleFontPreview,
+	rebuildLedger,
 	scanInstalledFonts
 } from './commands';
 
@@ -211,6 +213,44 @@ describe('Google Fonts commands', () => {
 
 		await expect(managedStorageStatus()).resolves.toEqual(response);
 		expect(invoke).toHaveBeenCalledWith('managed_storage_status');
+	});
+
+	it('asks what a rebuild of the font ledger would record, and sends nothing with it', async () => {
+		const plan = {
+			planId: 'rebuild:0123456789abcdef0123456789abcdef',
+			savedCopyAt: 1_796_500_000,
+			installed: 3,
+			adopted: 1,
+			leftOut: 0,
+			unproven: 0,
+			setAside: 2,
+			setAsideLeftOut: 0
+		};
+		vi.mocked(invoke).mockResolvedValue(plan);
+
+		await expect(ledgerRebuildPlan()).resolves.toEqual(plan);
+		expect(invoke).toHaveBeenCalledWith('ledger_rebuild_plan');
+	});
+
+	it('rebuilds the font ledger by naming the plan that was reviewed, and nothing else', async () => {
+		const report = {
+			installed: 3,
+			setAside: 2,
+			status: {
+				writable: true,
+				reason: null,
+				recoveredOperations: 0,
+				quarantinedOperations: 0
+			}
+		};
+		vi.mocked(invoke).mockResolvedValue(report);
+
+		await expect(rebuildLedger('rebuild:0123456789abcdef0123456789abcdef')).resolves.toEqual(
+			report
+		);
+		expect(invoke).toHaveBeenCalledWith('rebuild_ledger', {
+			planId: 'rebuild:0123456789abcdef0123456789abcdef'
+		});
 	});
 });
 

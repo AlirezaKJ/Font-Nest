@@ -14,20 +14,21 @@ use crate::dto::{
     FontFaceInspection, FontGlyphOutline, FontGlyphOutlineRequest, FontParserJsonEvent,
     FontParserJsonRequest, FontRemovalReport, FontRestoreReport, GoogleFontFamilyDetails,
     GoogleFontInstallResult, GoogleFontPage, GoogleFontPageRequest, GoogleFontPreview,
-    GoogleFontUninstallResult, InstallGoogleFontRequest, ManagedFontInventory, ManagedFontSummary,
-    ManagedStorageStatus, QuarantinedFontSummary, RefusedFontRemoval, UninstallGoogleFontRequest,
-    ValidatedLocalFont,
+    GoogleFontUninstallResult, InstallGoogleFontRequest, LedgerRebuildPlan, LedgerRebuildReport,
+    ManagedFontInventory, ManagedFontSummary, ManagedStorageRecovery, ManagedStorageStatus,
+    QuarantinedFontSummary, RefusedFontRemoval, UninstallGoogleFontRequest, ValidatedLocalFont,
 };
 use crate::font_identity::{IdentityKind, is_well_formed};
 use crate::font_inspection::{self, CancelToken, FontInspectionError, ParserJsonSnapshot};
 use crate::font_platform;
 use crate::google_fonts::{self, GoogleFontsError, InstallPreparation};
+use crate::ledger_rebuild::{self, RebuildError, RebuildPlan, RebuildSource};
 use crate::local_fonts::{self, LocalFontError};
 use crate::local_import::{self, ImportBatch, ImportError, ImportOutcome, ImportPlan};
 use crate::managed_installations::{self, ManagedInstallationRepository};
 use crate::managed_operations::OperationTurn;
 use crate::managed_ownership;
-use crate::managed_storage::ManagedStorage;
+use crate::managed_storage::{ManagedStorage, RebuildRefusal};
 use crate::managed_uninstall::{
     self, Deletion, DiscardRefusal, Removal, Restoration, RestoreRefusal,
 };
@@ -778,6 +779,109 @@ pub async fn managed_font_inventory(
     })
     .await
     .map_err(|_| CommandError::managed_inventory_unavailable())?
+}
+
+/// Works out what rebuilding a damaged font ledger would record, and rebuilds nothing.
+///
+/// Only a session that is read-only because its ledger is damaged has anything to rebuild. Every
+/// other session is refused, so this is no way to look into a sound ledger. If the ledger turns
+/// out to be sound after all, because another `FontNest` rebuilt it, the session is opened on it
+/// the way a start would open it, and the answer is that there is nothing to rebuild.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri deserializes command arguments into owned values.
+pub async fn ledger_rebuild_plan(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<LedgerRebuildPlan, CommandError> {
+    ensure_trusted_window(&window)?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ManagedStorage>()
+            .rebuild_plan(&managed_ownership::SystemEnvironment)
+            .map(|plan| rebuild_plan_summary(&plan))
+            .map_err(|refusal| rebuild_refusal(&refusal))
+    })
+    .await
+    .map_err(|_| CommandError::ledger_rebuild_failed())?
+}
+
+/// Rebuilds a damaged font ledger as the plan the person reviewed describes.
+///
+/// This is the one way a read-only session becomes writable without a restart, so it does not
+/// ask whether the session is writable: its gate is that the session is read-only because the
+/// ledger is damaged, checked again under the writer lock. It records fonts and moves `FontNest`'s
+/// own files. No font is installed, moved, registered or removed by it.
+///
+/// No key, palette entry or mod reaches it: it is not a `CommandId`, and the only caller is the
+/// confirmation in Settings.
+#[tauri::command]
+pub async fn rebuild_ledger(
+    plan_id: String,
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<LedgerRebuildReport, CommandError> {
+    ensure_trusted_window(&window)?;
+    if !ledger_rebuild::is_plan_id(&plan_id) {
+        return Err(CommandError::invalid_ledger_rebuild_request());
+    }
+
+    let rebuild_app = app.clone();
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        let storage = rebuild_app.state::<ManagedStorage>();
+        let plan = storage
+            .rebuild_ledger(&plan_id, &managed_ownership::SystemEnvironment)
+            .map_err(|refusal| rebuild_refusal(&refusal))?;
+        Ok(LedgerRebuildReport {
+            installed: plan.installed_count(),
+            set_aside: plan.set_aside_kept,
+            status: storage.status(),
+        })
+    })
+    .await;
+
+    // Which fonts are FontNest's is read from the ledger, so a scan in progress is out of date.
+    app.state::<CatalogueScans>().expire();
+    outcome.map_err(|_| CommandError::ledger_rebuild_failed())?
+}
+
+/// A rebuild plan as the person reviews it: counts, and the name that confirms it.
+fn rebuild_plan_summary(plan: &RebuildPlan) -> LedgerRebuildPlan {
+    LedgerRebuildPlan {
+        plan_id: plan.id().to_owned(),
+        saved_copy_at: match plan.source {
+            RebuildSource::SavedCopy { saved_at } => Some(saved_at),
+            RebuildSource::FontFolder => None,
+        },
+        installed: plan.installed_count(),
+        adopted: plan.adopted,
+        left_out: plan.left_out,
+        unproven: plan.unproven,
+        set_aside: plan.set_aside_kept,
+        set_aside_left_out: plan.set_aside_left_out,
+    }
+}
+
+/// What the person is told when a rebuild is refused. The reason is already in the log.
+fn rebuild_refusal(refusal: &RebuildRefusal) -> CommandError {
+    match refusal {
+        RebuildRefusal::NotDamaged => CommandError::ledger_rebuild_not_needed(),
+        RebuildRefusal::Locked => {
+            CommandError::managed_storage_recovery(ManagedStorageRecovery::Locked)
+        }
+        RebuildRefusal::FolderUnusable(_)
+        | RebuildRefusal::Failed(RebuildError::FontFolderUnknown) => {
+            CommandError::ledger_rebuild_folder_unusable()
+        }
+        RebuildRefusal::Failed(RebuildError::SavedByNewerVersion) => {
+            CommandError::ledger_rebuild_newer_copy()
+        }
+        RebuildRefusal::Failed(RebuildError::PlanChanged) => CommandError::ledger_rebuild_changed(),
+        RebuildRefusal::LockUnavailable
+        | RebuildRefusal::LedgerUnreadable(_)
+        | RebuildRefusal::Failed(
+            RebuildError::NotAFolder | RebuildError::Io(_) | RebuildError::Ledger(_),
+        ) => CommandError::ledger_rebuild_failed(),
+    }
 }
 
 /// Runs one operation that changes managed fonts, on the blocking pool, when its turn comes.

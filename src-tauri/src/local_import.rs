@@ -735,6 +735,40 @@ impl ImportBatch {
     }
 }
 
+/// What the ledger records for a font that came from this computer rather than from a provider.
+///
+/// An import writes this, and so does a rebuild of the ledger for a font it finds installed that
+/// no provider's record explains. Both have to write the same row, or a font would be one thing
+/// when it was imported and another after a rebuild.
+pub(crate) fn imported_record(
+    hash: &str,
+    family_name: &str,
+    display_name: &str,
+    installed_path: &Path,
+    registry_value_name: &str,
+    operation_id: &str,
+) -> ManagedInstallationRecord {
+    ManagedInstallationRecord {
+        id: format!("{LOCAL_PROVIDER}:{hash}"),
+        provider: LOCAL_PROVIDER.to_owned(),
+        family_id: family_name.to_owned(),
+        artifact_id: hash.to_owned(),
+        family_name: family_name.to_owned(),
+        display_name: display_name.to_owned(),
+        // There is no upstream revision behind a file from this computer, and recording the path
+        // it came from would only invite trusting it later.
+        source_commit: String::new(),
+        source_hash: hash.to_owned(),
+        installed_path: installed_path.to_string_lossy().into_owned(),
+        registry_value_name: registry_value_name.to_owned(),
+        // A font from this computer carries whatever licence it states inside itself; FontNest
+        // has no separate licence file to preserve beside it.
+        license: String::new(),
+        license_path: String::new(),
+        operation_id: operation_id.to_owned(),
+    }
+}
+
 impl PreparedImport {
     /// What the journal writes down about this font before anything changes.
     fn step(&self) -> OperationStep {
@@ -754,29 +788,14 @@ impl PreparedImport {
 
     /// What the ledger records once the font is installed.
     fn record(&self, operation_id: &str) -> ManagedInstallationRecord {
-        ManagedInstallationRecord {
-            id: format!("{LOCAL_PROVIDER}:{}", self.hash),
-            provider: LOCAL_PROVIDER.to_owned(),
-            family_id: self.family_name.clone(),
-            artifact_id: self.hash.clone(),
-            family_name: self.family_name.clone(),
-            display_name: self.display_name.clone(),
-            // There is no upstream revision behind a file from this computer, and recording the
-            // path it came from would only invite trusting it later.
-            source_commit: String::new(),
-            source_hash: self.hash.clone(),
-            installed_path: self
-                .installation
-                .installed_path
-                .to_string_lossy()
-                .into_owned(),
-            registry_value_name: self.installation.registry_value_name.clone(),
-            // A font from this computer carries whatever licence it states inside itself; FontNest
-            // has no separate licence file to preserve beside it.
-            license: String::new(),
-            license_path: String::new(),
-            operation_id: operation_id.to_owned(),
-        }
+        imported_record(
+            &self.hash,
+            &self.family_name,
+            &self.display_name,
+            &self.installation.installed_path,
+            &self.installation.registry_value_name,
+            operation_id,
+        )
     }
 
     fn installed(&self) -> ImportOutcome {

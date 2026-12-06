@@ -34,7 +34,9 @@ code does not meet them yet.
    `managed_ownership::authorize_uninstall`, which checks against the computer as it is now.
 8. FontNest removes only fonts it can prove it installed. System, protected, package-owned and
    unproven fonts are never removable. A registry value is deleted only while it points at the
-   exact proven file.
+   exact proven file. A font with no ledger row becomes FontNest's in one way only: a ledger
+   rebuild the person confirmed records it when the file alone passes the same proof
+   (`managed_ownership::authorize_adoption`).
 9. Removal never deletes. It unregisters, then moves the file to `quarantine/<operation>/`.
    Permanent deletion happens only when the person chooses Discard.
 10. Ledger migrations only go forward: add a new numbered entry to `MIGRATIONS`, never edit one that
@@ -66,9 +68,10 @@ code does not meet them yet.
     declared, and requests are limited to `CommandId::requestable_by_mods`, where a font-changing
     command only opens its review.
 19. No theme, layout, key or mod can hide or restyle the fixed surfaces: origin and protection
-    labels, the install review, the remove, restore and discard confirmations, the read-only notice,
-    the title bar and its window controls, the reset chord (`ctrl+alt+shift+escape`) and the way to
-    Settings. Every theme passes the WCAG 2.2 AA check in `customize_theme.rs` before it applies.
+    labels, the install review, the remove, restore and discard confirmations, the ledger rebuild
+    review, the read-only notice, the title bar and its window controls, the reset chord
+    (`ctrl+alt+shift+escape`) and the way to Settings. Every theme passes the WCAG 2.2 AA check in
+    `customize_theme.rs` before it applies.
 20. Every customization document carries `"version"` and refuses unknown keys. A document that
     fails never takes effect: the last good version stays and the reason goes in `<file>.error`.
 21. Managed operations run one at a time. Every command that changes managed fonts goes through
@@ -82,11 +85,15 @@ code does not meet them yet.
     that path, and it never skips a check: the files are verified (invariant 11) and the install
     journaled (invariant 6) exactly as after the review.
 23. A session may change managed fonts only after startup has, in this order, taken the writer
-    lock, verified the ledger (`integrity_check`, `foreign_key_check`, then the tables and columns
-    this build reads), checked the per-user font folder and the quarantine folder, and settled
-    every open journal entry. The first of these that fails leaves the session read-only, and so
-    does the ledger failing while recovery runs. A damaged ledger is left as found, and nothing in
-    it is acted on.
+    lock, put in place a rebuilt ledger an earlier run confirmed and did not finish
+    (`ledger_rebuild::finish_staged`), verified the ledger (`integrity_check`,
+    `foreign_key_check`, then the tables and columns this build reads), checked the per-user font
+    folder and the quarantine folder, and settled every open journal entry. The first check that
+    fails leaves the session read-only, and so does the ledger failing while recovery runs.
+    FontNest never changes or deletes a damaged ledger and acts on nothing in it. Only a rebuild
+    the person confirmed moves it, untouched, into `ledger-damaged/`. A session becomes writable
+    after it started in one way only: these checks run again, in this order, when a rebuild has
+    finished or when asking for one finds the ledger sound after all.
 24. Where the font folder is, what the registry says, and every change to the registry or to what
     Windows has loaded go through `ManagedEnvironment`; only `SystemEnvironment` calls the Windows
     font functions in `font_platform.rs`. Tests pass `managed_faults::FakeComputer`, so no test
@@ -94,6 +101,16 @@ code does not meet them yet.
 25. Recovery removes what is at the paths an install journalled, so an install or import refuses a
     path that already holds something (`font_platform::is_occupied`) before `begin_operation`. A
     move that falls back to copying takes its copy back when it cannot remove the original.
+26. A saved copy of the ledger (`ledger-backups/`) is a claim, like the ledger, and only a rebuild
+    reads one. A rebuild records a font only after proving it against the computer as it is now:
+    `authorize_uninstall` for a row the copy lists, `authorize_adoption` for a file no row lists.
+    It carries no journal entries over, and it changes nothing on the computer but FontNest's own
+    files in the app data folder.
+27. Only the person rebuilds the ledger, by confirming in Settings the plan they reviewed.
+    `rebuild_ledger` takes that plan's ID and refuses if the plan worked out again is a different
+    one. It runs only in a session that is read-only because its ledger is damaged, so it is the
+    one ledger-writing command without `ensure_writable()`. No command, key, palette entry or mod
+    reaches it.
 
 ## Where things are written down
 

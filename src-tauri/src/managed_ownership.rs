@@ -40,6 +40,11 @@
 //! The proof carries the file identity taken from the handle the bytes were read through, so the
 //! operation that follows can confirm it is acting on the file that was verified rather than on
 //! whatever the path resolves to by then.
+//!
+//! The same checks, with no ledger row to compare against, decide whether a rebuild of the ledger
+//! may record a file it finds in the per-user font directory ([`authorize_adoption`]). That is the
+//! only time a font becomes `FontNest`'s without a row that says so, and it happens only inside a
+//! rebuild the person confirmed.
 
 use std::fs::{File, Metadata};
 use std::io::Read;
@@ -78,6 +83,21 @@ pub struct ProviderArtifact {
     pub size_bytes: u64,
 }
 
+/// What a provider's bundled record says about the font a managed file is, found from the file's
+/// name rather than from a ledger row. Everything a row for it would need that the bytes do not
+/// state themselves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedFont {
+    pub provider: String,
+    pub family_id: String,
+    pub family_name: String,
+    pub artifact_id: String,
+    /// The revision of the provider's repository the record was taken at.
+    pub source_commit: String,
+    pub license: String,
+    pub artifact: ProviderArtifact,
+}
+
 /// The parts of the computer a managed operation has to ask about or act on. They are injected so
 /// the decisions can be tested against a font directory, a registry, and a manifest a test
 /// controls, rather than against the machine running the tests.
@@ -88,6 +108,9 @@ pub trait ManagedEnvironment {
     fn provider_artifact(&self, provider: &str, artifact_id: &str) -> Option<ProviderArtifact>;
     /// The file the operating system currently maps a font registration to.
     fn registered_font_path(&self, value_name: &str) -> Option<String>;
+    /// The font a provider's bundled record installs under exactly this managed file name, or
+    /// `None` when no provider this build knows publishes one.
+    fn published_font_named(&self, managed_file_name: &str) -> Option<PublishedFont>;
 
     /// Stops the operating system serving a font, leaving the file where it is.
     ///
@@ -242,6 +265,9 @@ pub struct ProvenOwnership {
 pub enum OwnershipRefusal {
     #[error("the font was not installed from a source this version of FontNest knows")]
     UnknownProvider,
+    /// Only a rebuild meets this: it is asked about a file, not about a row.
+    #[error("the file name is not one FontNest writes")]
+    NotManagedName,
     #[error("the per-user font directory is unavailable")]
     FontDirectoryUnavailable,
     #[error("the ledger names a file the provider record does not")]
@@ -300,17 +326,23 @@ fn expectation_for(
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or(OwnershipRefusal::LedgerPathMismatch)?;
+    self_certified(file_name).ok_or(OwnershipRefusal::LedgerPathMismatch)
+}
+
+/// What a file has to hold when all that vouches for it is its own name: a name `FontNest`
+/// writes, carrying the first characters of the digest its bytes must hash to. `None` for any
+/// other name.
+fn self_certified(file_name: &str) -> Option<Expectation> {
     if !font_platform::is_managed_file_name(file_name) {
-        return Err(OwnershipRefusal::LedgerPathMismatch);
+        return None;
     }
     let digest_prefix = file_name
         .strip_prefix(MANAGED_FILE_PREFIX)
         .and_then(|rest| rest.get(..DIGEST_PREFIX_LENGTH))
-        .filter(|prefix| prefix.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .ok_or(OwnershipRefusal::LedgerPathMismatch)?
+        .filter(|prefix| prefix.bytes().all(|byte| byte.is_ascii_hexdigit()))?
         .to_owned();
 
-    Ok(Expectation::SelfCertified {
+    Some(Expectation::SelfCertified {
         file_name: file_name.to_owned(),
         digest_prefix,
     })
@@ -327,6 +359,89 @@ pub fn authorize_uninstall(
     environment: &impl ManagedEnvironment,
 ) -> Result<ProvenOwnership, OwnershipRefusal> {
     let expectation = expectation_for(claim, environment)?;
+    prove(&expectation, Some(claim), environment).map(|proven| proven.ownership)
+}
+
+/// A font in the per-user font directory that no record lists, proven from the file alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptedFont {
+    pub proof: ProvenOwnership,
+    /// The family the font's own name table states.
+    pub family_name: String,
+    /// The provider's record of this exact file, when a bundled manifest has one. `None` means
+    /// the file vouches for itself, the way a font imported from this computer does.
+    pub published: Option<PublishedFont>,
+    /// Where the font is, spelled the way installation spells it: the font directory the platform
+    /// reports, joined with the file's name.
+    pub installed_path: PathBuf,
+}
+
+/// Decides whether a file in the per-user font directory that no record lists may be recorded as
+/// a font `FontNest` installed.
+///
+/// A rebuild of the ledger asks this about every file there that carries a managed name and that
+/// the record it is rebuilding from does not cover. With no row to compare against, the file has
+/// to carry the whole proof, and what it has to show is exactly what a removal demands of a font
+/// the ledger does list: a name `FontNest` derives, directly in the per-user font directory, not
+/// a link and not linked twice, holding the bytes the name (or the provider's record of that
+/// name) says, registered under nothing but itself, and somewhere the operating system does not
+/// keep its own fonts.
+///
+/// That is the same evidence a font imported from this computer has always been removed on. What
+/// is new is only that no row asked for it. The file is not touched: adopting a font writes a row
+/// and nothing else.
+///
+/// # Errors
+///
+/// Returns [`OwnershipRefusal::NotManagedName`] for a name `FontNest` does not write, and
+/// otherwise the refusal naming the first check that failed.
+pub fn authorize_adoption(
+    file_name: &str,
+    environment: &impl ManagedEnvironment,
+) -> Result<AdoptedFont, OwnershipRefusal> {
+    // A provider's record is the stronger evidence, and is used only when it names this file
+    // itself: an environment that answered with some other font would otherwise have its size and
+    // digest checked against the wrong name.
+    let published = environment.published_font_named(file_name).filter(|font| {
+        managed_file_name(&font.artifact.file_name, &font.artifact.content_hash)
+            .is_ok_and(|name| name == file_name)
+    });
+    let expectation = match &published {
+        Some(font) => Expectation::Published(ProviderArtifact {
+            file_name: file_name.to_owned(),
+            ..font.artifact.clone()
+        }),
+        None => self_certified(file_name).ok_or(OwnershipRefusal::NotManagedName)?,
+    };
+    let directory = environment
+        .user_font_directory()
+        .ok_or(OwnershipRefusal::FontDirectoryUnavailable)?;
+
+    let proven = prove(&expectation, None, environment)?;
+    Ok(AdoptedFont {
+        proof: proven.ownership,
+        family_name: proven.family_name,
+        published,
+        installed_path: directory.join(file_name),
+    })
+}
+
+/// What the checks established about one file.
+struct Proven {
+    ownership: ProvenOwnership,
+    /// The family the font's own name table states.
+    family_name: String,
+}
+
+/// Runs every check on the file `expectation` describes, against the computer as it is now.
+///
+/// `stated` is what a ledger row says about the font, when there is a row. It is compared and
+/// never obeyed: where it disagrees with what was derived or measured, the answer is no.
+fn prove(
+    expectation: &Expectation,
+    stated: Option<&UninstallClaim<'_>>,
+    environment: &impl ManagedEnvironment,
+) -> Result<Proven, OwnershipRefusal> {
     let file_name = expectation.file_name().to_owned();
     let directory = environment
         .user_font_directory()
@@ -335,7 +450,7 @@ pub fn authorize_uninstall(
 
     // The ledger gets to be checked, not obeyed. A row naming anything else is evidence of
     // tampering, or of a database this build must not act on, and either way the answer is no.
-    if !same_path(Path::new(claim.installed_path), &expected_path) {
+    if stated.is_some_and(|claim| !same_path(Path::new(claim.installed_path), &expected_path)) {
         return Err(OwnershipRefusal::LedgerPathMismatch);
     }
 
@@ -384,7 +499,9 @@ pub fn authorize_uninstall(
     }
     // The ledger is not evidence, but it is a second statement, and a font FontNest installed has
     // no reason for its recorded digest to disagree with the bytes that are there.
-    if !claim.source_hash.is_empty() && !digest.eq_ignore_ascii_case(claim.source_hash) {
+    if stated.is_some_and(|claim| {
+        !claim.source_hash.is_empty() && !digest.eq_ignore_ascii_case(claim.source_hash)
+    }) {
         return Err(OwnershipRefusal::ContentMismatch);
     }
 
@@ -396,7 +513,7 @@ pub fn authorize_uninstall(
     let format =
         InstallableFormat::of_file_name(&file_name).ok_or(OwnershipRefusal::LedgerPathMismatch)?;
     let registry_value_name = format.registry_value_name(&font.full_name);
-    if claim.registry_value_name != registry_value_name {
+    if stated.is_some_and(|claim| claim.registry_value_name != registry_value_name) {
         return Err(OwnershipRefusal::RegistryMismatch);
     }
     // A value that names another file belongs to another font, and deleting it would unregister
@@ -405,8 +522,9 @@ pub fn authorize_uninstall(
     // depend on the registry, which is the name it was installed under, where it sits, and the
     // bytes it holds. Refusing that would strand a file `FontNest` put on the computer and would
     // never take back, which is the opposite of what this module is for.
-    if let Some(registered) = environment.registered_font_path(&registry_value_name)
-        && !registers_the_same_file(&registered, &path)
+    if environment
+        .registered_font_path(&registry_value_name)
+        .is_some_and(|registered| !registers_the_same_file(&registered, &path))
     {
         return Err(OwnershipRefusal::RegistryMismatch);
     }
@@ -417,12 +535,15 @@ pub fn authorize_uninstall(
         return Err(OwnershipRefusal::Protected);
     }
 
-    Ok(ProvenOwnership {
-        path,
-        registry_value_name,
-        display_name: font.full_name,
-        content_hash: digest,
-        identity: record.identity,
+    Ok(Proven {
+        ownership: ProvenOwnership {
+            path,
+            registry_value_name,
+            display_name: font.full_name,
+            content_hash: digest,
+            identity: record.identity,
+        },
+        family_name: font.family_name,
     })
 }
 
@@ -552,6 +673,10 @@ impl ManagedEnvironment for SystemEnvironment {
         font_platform::registered_user_font_path(value_name)
     }
 
+    fn published_font_named(&self, managed_file_name: &str) -> Option<PublishedFont> {
+        crate::google_fonts::manifest_font_named(managed_file_name)
+    }
+
     fn unregister_font(
         &self,
         registry_value_name: &str,
@@ -605,8 +730,8 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        ManagedEnvironment, OwnershipRefusal, ProviderArtifact, UninstallClaim,
-        authorize_uninstall, content_hash,
+        ManagedEnvironment, OwnershipRefusal, ProviderArtifact, PublishedFont, UninstallClaim,
+        authorize_adoption, authorize_uninstall, content_hash,
     };
     use crate::font_platform::{
         FontPlatformError, PlatformInstallation, ValidatedFontMetadata, managed_file_name,
@@ -639,6 +764,24 @@ mod tests {
 
         fn registered_font_path(&self, value_name: &str) -> Option<String> {
             self.registry.get(value_name).cloned()
+        }
+
+        fn published_font_named(&self, managed_name: &str) -> Option<PublishedFont> {
+            self.artifacts
+                .iter()
+                .find(|(_, artifact)| {
+                    managed_file_name(&artifact.file_name, &artifact.content_hash)
+                        .is_ok_and(|name| name == managed_name)
+                })
+                .map(|((provider, artifact_id), artifact)| PublishedFont {
+                    provider: provider.clone(),
+                    family_id: "gf:test".to_owned(),
+                    family_name: "Test".to_owned(),
+                    artifact_id: artifact_id.clone(),
+                    source_commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                    license: "OFL-1.1".to_owned(),
+                    artifact: artifact.clone(),
+                })
         }
 
         fn unregister_font(
@@ -1130,5 +1273,203 @@ mod tests {
             .expect_err("only providers this build knows, and this computer, are proven");
 
         assert_eq!(refusal, OwnershipRefusal::UnknownProvider);
+    }
+
+    /// The name of the installed file, which is all an adoption is given.
+    fn file_name(installed: &Installed) -> String {
+        installed
+            .path
+            .file_name()
+            .expect("a managed file name")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    // A rebuild of the ledger asks about files, not rows. With nothing recorded about it, a font
+    // from this computer is still shown to be FontNest's by its own name and bytes.
+    #[test]
+    fn a_font_no_record_lists_is_adopted_on_what_the_file_itself_shows() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let Some(installed) = import(root.path()) else {
+            return;
+        };
+
+        let adopted = authorize_adoption(&file_name(&installed), &installed.environment)
+            .expect("a file that proves itself may be recorded");
+
+        assert_eq!(adopted.published, None, "nothing but the file vouches");
+        assert_eq!(adopted.proof.content_hash, installed.source_hash);
+        assert_eq!(
+            adopted.proof.registry_value_name,
+            installed.registry_value_name
+        );
+        assert_eq!(
+            adopted.family_name,
+            validate_font(&installed.bytes)
+                .expect("the font parses")
+                .family_name
+        );
+        // Spelled the way installation spells it, so the row is the row an install writes.
+        assert_eq!(adopted.installed_path, installed.path);
+    }
+
+    #[test]
+    fn a_font_the_provider_published_is_adopted_as_the_providers() {
+        let (_temp, installed) = installed!(temp);
+
+        let adopted = authorize_adoption(&file_name(&installed), &installed.environment)
+            .expect("a file the provider's record names may be recorded");
+
+        let published = adopted.published.expect("the provider's record names it");
+        assert_eq!(published.provider, PROVIDER);
+        assert_eq!(published.artifact_id, ARTIFACT);
+        assert_eq!(adopted.proof.content_hash, installed.source_hash);
+    }
+
+    // Adopting writes a row and nothing else, so a font that was never registered, or whose
+    // registration somebody removed, can still be listed and then taken back.
+    #[test]
+    fn a_font_with_no_registration_is_still_adopted() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let Some(mut installed) = import(root.path()) else {
+            return;
+        };
+        installed.environment.registry.clear();
+
+        let adopted = authorize_adoption(&file_name(&installed), &installed.environment);
+
+        assert!(adopted.is_ok(), "{adopted:?}");
+    }
+
+    #[test]
+    fn a_name_fontnest_does_not_write_is_not_adopted() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let Some(installed) = import(root.path()) else {
+            return;
+        };
+        let directory = installed.path.parent().expect("a font directory");
+        for name in ["SomebodyElses.ttf", "FontNest-nothexdigits-Mine.ttf"] {
+            std::fs::write(directory.join(name), &installed.bytes).expect("somebody's font");
+
+            let refusal = authorize_adoption(name, &installed.environment)
+                .expect_err("only a name FontNest writes can vouch for a file");
+
+            assert_eq!(refusal, OwnershipRefusal::NotManagedName, "{name}");
+        }
+    }
+
+    // The name is a claim about the bytes. A file anybody could name this way has to hold what the
+    // name says, or the name proves nothing.
+    #[test]
+    fn a_file_whose_name_states_another_digest_is_not_adopted() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let Some(installed) = import(root.path()) else {
+            return;
+        };
+        let name = "FontNest-000000000000-Mine.ttf";
+        let planted = installed
+            .path
+            .parent()
+            .expect("a font directory")
+            .join(name);
+        std::fs::write(&planted, &installed.bytes).expect("a planted font");
+
+        let refusal = authorize_adoption(name, &installed.environment)
+            .expect_err("the bytes do not hash to what the name states");
+
+        assert_eq!(refusal, OwnershipRefusal::ContentMismatch);
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_font_is_not_adopted() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let Some(installed) = import(root.path()) else {
+            return;
+        };
+        let bytes = b"named like a font, and its name even states its own digest";
+        let name = managed_file_name("Mine.ttf", &content_hash(bytes)).expect("a managed name");
+        let planted = installed
+            .path
+            .parent()
+            .expect("a font directory")
+            .join(&name);
+        std::fs::write(&planted, bytes).expect("a planted file");
+
+        let refusal = authorize_adoption(&name, &installed.environment)
+            .expect_err("a file FontNest could not have installed is not one it installed");
+
+        assert_eq!(refusal, OwnershipRefusal::ContentMismatch);
+    }
+
+    #[test]
+    fn a_font_registered_to_another_file_is_not_adopted() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let Some(mut installed) = import(root.path()) else {
+            return;
+        };
+        installed.environment.registry.insert(
+            installed.registry_value_name.clone(),
+            r"C:\Windows\Fonts\arial.ttf".to_owned(),
+        );
+
+        let refusal = authorize_adoption(&file_name(&installed), &installed.environment)
+            .expect_err("the name this font registers under belongs to another file");
+
+        assert_eq!(refusal, OwnershipRefusal::RegistryMismatch);
+    }
+
+    #[test]
+    fn a_second_name_for_a_file_keeps_it_from_being_adopted() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let Some(installed) = import(root.path()) else {
+            return;
+        };
+        let link = root.path().join("second-name.ttf");
+        if std::fs::hard_link(&installed.path, &link).is_err() {
+            return; // Some filesystems refuse hard links, which is the safe answer anyway.
+        }
+
+        let refusal = authorize_adoption(&file_name(&installed), &installed.environment)
+            .expect_err("a managed font is written once and never linked");
+
+        assert_eq!(refusal, OwnershipRefusal::Redirected);
+    }
+
+    #[test]
+    fn a_link_under_a_managed_name_is_not_adopted() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let Some(installed) = import(root.path()) else {
+            return;
+        };
+        let target = root.path().join("target.ttf");
+        std::fs::write(&target, &installed.bytes).expect("the link target");
+        std::fs::remove_file(&installed.path).expect("the real font makes way for a link");
+        if !link_file(&target, &installed.path) {
+            return; // Creating a symlink needs a privilege Windows does not grant by default.
+        }
+
+        let refusal = authorize_adoption(&file_name(&installed), &installed.environment)
+            .expect_err("a link would have the ledger claim a file somewhere else");
+
+        assert_eq!(refusal, OwnershipRefusal::Redirected);
+    }
+
+    #[test]
+    fn a_font_folder_that_is_not_the_per_user_one_is_not_adopted_from() {
+        let root = tempfile::tempdir().expect("a temporary directory");
+        let Some(mut installed) = import(root.path()) else {
+            return;
+        };
+        let elsewhere = root.path().join("Fonts");
+        std::fs::create_dir_all(&elsewhere).expect("another directory");
+        let name = file_name(&installed);
+        std::fs::copy(&installed.path, elsewhere.join(&name)).expect("the copied font");
+        installed.environment.font_directory = elsewhere;
+        installed.environment.registry.clear();
+
+        let refusal = authorize_adoption(&name, &installed.environment)
+            .expect_err("only the per-user font directory holds fonts FontNest may claim");
+
+        assert_eq!(refusal, OwnershipRefusal::Protected);
     }
 }

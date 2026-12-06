@@ -21,6 +21,8 @@ import type { ImportOutcome } from '$lib/bindings/ImportOutcome';
 import type { ImportPlan } from '$lib/bindings/ImportPlan';
 import type { FontRemovalReport } from '$lib/bindings/FontRemovalReport';
 import type { FontRestoreReport } from '$lib/bindings/FontRestoreReport';
+import type { LedgerRebuildPlan } from '$lib/bindings/LedgerRebuildPlan';
+import type { LedgerRebuildReport } from '$lib/bindings/LedgerRebuildReport';
 import type { ManagedFontInventory } from '$lib/bindings/ManagedFontInventory';
 import type { LoadedPreferences } from '$lib/bindings/LoadedPreferences';
 import type { ManagedStorageStatus } from '$lib/bindings/ManagedStorageStatus';
@@ -195,6 +197,22 @@ export function restoreManagedFont(id: string, copyId: string): Promise<FontRest
  */
 export function discardManagedFont(id: string, copyId: string): Promise<FontDiscardReport> {
 	return invoke<FontDiscardReport>('discard_managed_font', { id, copyId });
+}
+
+/**
+ * Works out what rebuilding a damaged font ledger would record, without rebuilding anything. Rust
+ * refuses unless the session is read-only because the ledger is damaged.
+ */
+export function ledgerRebuildPlan(): Promise<LedgerRebuildPlan> {
+	return invoke<LedgerRebuildPlan>('ledger_rebuild_plan');
+}
+
+/**
+ * Rebuilds the damaged font ledger as the reviewed plan describes. The plan is named, so a
+ * rebuild that would no longer record what was reviewed is refused instead of carried out.
+ */
+export function rebuildLedger(planId: string): Promise<LedgerRebuildReport> {
+	return invoke<LedgerRebuildReport>('rebuild_ledger', { planId });
 }
 
 // Customization. Rust reads and checks every theme, layout, key binding, template and mod; the

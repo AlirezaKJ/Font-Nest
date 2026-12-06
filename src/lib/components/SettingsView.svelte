@@ -4,6 +4,8 @@
 </script>
 
 <script lang="ts">
+	import { tick } from 'svelte';
+
 	import {
 		appUpdater,
 		checkForUpdates,
@@ -23,6 +25,8 @@
 		setAsideBytes,
 		sourceLabel
 	} from '$lib/fonts/managed';
+	import { rebuildLines } from '$lib/fonts/ledger-rebuild';
+	import type { LedgerRebuild } from '$lib/fonts/ledger-rebuild.svelte';
 	import type { ManagedAction } from '$lib/fonts/managed-operations.svelte';
 
 	import type { KeyBinding } from '$lib/bindings/KeyBinding';
@@ -51,6 +55,8 @@
 		onRemove,
 		onRestore,
 		onDiscard,
+		ledgerDamaged,
+		rebuild,
 		customization,
 		bindings,
 		onToast
@@ -75,6 +81,10 @@
 		onRemove: (font: ManagedFontSummary) => void;
 		onRestore: (font: QuarantinedFontSummary) => void;
 		onDiscard: (font: QuarantinedFontSummary) => void;
+		/** Whether this session is read-only because the font ledger is damaged. */
+		ledgerDamaged: boolean;
+		/** The review and confirmation of a rebuild, which is the way out of that. */
+		rebuild: LedgerRebuild;
 		customization: Customization;
 		bindings: KeyBinding[];
 		onToast: (message: string, tone: 'success' | 'error') => void;
@@ -85,6 +95,43 @@
 	// Deleting is the one thing here that cannot be undone, so it asks in place rather than behind
 	// a dialog that would make it feel like every other action.
 	let confirmingId = $state<string | null>(null);
+
+	// The review takes the place of the button that asked for it, and the button comes back when
+	// the review is put away. Focus follows, so the keyboard is never left on something that has
+	// gone.
+	let returnFocusToReview = false;
+	let managedTitle = $state<HTMLElement>();
+	let wasDamaged = false;
+
+	function focusOnArrival(node: HTMLElement) {
+		node.focus();
+	}
+
+	function focusOnReturn(node: HTMLElement) {
+		if (!returnFocusToReview) return;
+		returnFocusToReview = false;
+		node.focus();
+	}
+
+	function putReviewAway() {
+		returnFocusToReview = true;
+		rebuild.dismiss();
+	}
+
+	async function confirmRebuild() {
+		// If the rebuild is refused the review goes and its button comes back.
+		returnFocusToReview = true;
+		await rebuild.confirm();
+		await tick();
+		returnFocusToReview = false;
+	}
+
+	// Once the ledger is rebuilt the whole notice goes. The heading of the list that replaces it
+	// is where a reader would look next.
+	$effect(() => {
+		if (wasDamaged && !ledgerDamaged) managedTitle?.focus();
+		wasDamaged = ledgerDamaged;
+	});
 
 	let updatePercent = $derived(progressPercent($appUpdater.downloaded, $appUpdater.total));
 	let updateBusy = $derived(
@@ -293,125 +340,216 @@
 
 		<section class="setting-row managed-row" aria-labelledby="managed-title">
 			<div>
-				<h2 id="managed-title">Fonts FontNest installed</h2>
-				<p>{inventorySummary(inventory)}</p>
-				<p class="managed-note">
-					Removing a font takes it out of service and sets the file aside inside
-					FontNest’s own data. Nothing is deleted, so a removal can be undone.
-				</p>
+				<h2 id="managed-title" tabindex="-1" bind:this={managedTitle}>
+					Fonts FontNest installed
+				</h2>
+				{#if ledgerDamaged}
+					<p>
+						FontNest keeps a ledger of the fonts it installed. That ledger is damaged,
+						so FontNest cannot list them, and installing and removing fonts are switched
+						off.
+					</p>
+					<p class="managed-note">The fonts themselves are untouched and keep working.</p>
+				{:else}
+					<p>{inventorySummary(inventory)}</p>
+					<p class="managed-note">
+						Removing a font takes it out of service and sets the file aside inside
+						FontNest’s own data. Nothing is deleted, so a removal can be undone.
+					</p>
+				{/if}
 			</div>
 
-			<div class="managed-lists">
-				{#if inventory.installed.length}
-					<ul class="managed-list">
-						{#each byFamily(inventory.installed) as [family, fonts] (family)}
-							<li class="family">
-								<p class="family-name">{family}</p>
-								<ul>
-									{#each fonts as font (font.id)}
-										<li class="managed-font">
-											<span class="font-name">{font.displayName}</span>
-											<span class="font-source">{sourceLabel(font)}</span>
-											<button
-												type="button"
-												disabled={pending.has(font.id)}
-												onclick={() => onRemove(font)}
-											>
-												{pending.get(font.id) === 'remove'
-													? 'Removing…'
-													: 'Remove'}
-											</button>
-											{@render problem(font.id)}
-										</li>
-									{/each}
-								</ul>
-							</li>
-						{/each}
-					</ul>
-				{/if}
+			{#if ledgerDamaged}
+				<!-- Only the person, here, rebuilds the ledger. The rebuild is not a command a key,
+				     the palette or a mod can name, and nothing is rebuilt before the review. -->
+				<div class="rebuild">
+					{#if rebuild.plan && (rebuild.phase === 'reviewed' || rebuild.phase === 'rebuilding')}
+						{@const busy = rebuild.phase === 'rebuilding'}
+						<div
+							class="rebuild-review"
+							role="group"
+							aria-labelledby="rebuild-review-title"
+							tabindex="-1"
+							use:focusOnArrival
+						>
+							<h3 id="rebuild-review-title">What a rebuild would record</h3>
+							<ul>
+								{#each rebuildLines(rebuild.plan) as line (line)}
+									<li>{line}</li>
+								{/each}
+							</ul>
+							<p class="rebuild-keeps">
+								No font is installed, moved or removed. The damaged ledger is kept,
+								untouched, in FontNest’s data folder.
+							</p>
+							<div class="rebuild-actions">
+								<button
+									type="button"
+									class="secondary-action"
+									aria-disabled={busy}
+									onclick={putReviewAway}
+								>
+									Not now
+								</button>
+								<button
+									type="button"
+									class="primary-action"
+									aria-disabled={busy}
+									onclick={() => void confirmRebuild()}
+								>
+									<span class="label" aria-hidden={busy}
+										>Rebuild the font ledger</span
+									>
+									<span class="label" aria-hidden={!busy}>Rebuilding…</span>
+								</button>
+							</div>
+						</div>
+					{:else}
+						{@const busy = rebuild.phase === 'checking'}
+						<div class="rebuild-note">
+							<Icon name="alert" size={17} />
+							<span>
+								FontNest can rebuild the ledger from the copy it saved and from the
+								fonts in your font folder. A font is listed only when the file
+								itself shows FontNest installed it.
+							</span>
+						</div>
+						<div class="rebuild-actions">
+							<button
+								type="button"
+								class="secondary-action"
+								aria-disabled={busy}
+								use:focusOnReturn
+								onclick={() => void rebuild.review()}
+							>
+								<span class="label" aria-hidden={busy}>
+									See what a rebuild would record
+								</span>
+								<span class="label" aria-hidden={!busy}>Checking your fonts…</span>
+							</button>
+						</div>
+					{/if}
 
-				{#if inventory.quarantined.length}
-					<div class="set-aside">
-						<p class="set-aside-title">
-							Set aside · {formatBytes(setAsideBytes(inventory.quarantined))}
+					{#if rebuild.problem}
+						<p class="problem">
+							<Icon name="alert" size={15} />
+							<span>{rebuild.problem}</span>
 						</p>
+					{/if}
+				</div>
+			{:else}
+				<div class="managed-lists">
+					{#if inventory.installed.length}
 						<ul class="managed-list">
-							{#each inventory.quarantined as font (font.id)}
-								<li class="managed-font set-aside-font">
-									<div class="set-aside-row">
-										<span class="font-name">{font.displayName}</span>
-										<span class="font-source">
-											{sourceLabel(font)} · removed {removedAgo(
-												font.removedAt
-											)} ·
-											{formatBytes(font.sizeBytes)}
-										</span>
-										<button
-											type="button"
-											disabled={pending.has(font.id)}
-											onclick={() => {
-												confirmingId = null;
-												onRestore(font);
-											}}
-										>
-											{pending.get(font.id) === 'restore'
-												? 'Putting back…'
-												: 'Put back'}
-										</button>
-										<button
-											type="button"
-											class="discard"
-											disabled={pending.has(font.id)}
-											onclick={() =>
-												(confirmingId =
-													confirmingId === font.id ? null : font.id)}
-										>
-											{pending.get(font.id) === 'discard'
-												? 'Deleting…'
-												: 'Delete'}
-										</button>
-									</div>
-
-									{@render problem(font.id)}
-
-									{#if confirmingId === font.id}
-										<div
-											class="confirm"
-											role="group"
-											aria-label="Confirm deletion"
-										>
-											<p>
-												Deleting takes {font.displayName} off this computer for
-												good. It is the one thing FontNest cannot undo, and it
-												frees
-												{formatBytes(font.sizeBytes)}.
-											</p>
-											<div class="confirm-actions">
+							{#each byFamily(inventory.installed) as [family, fonts] (family)}
+								<li class="family">
+									<p class="family-name">{family}</p>
+									<ul>
+										{#each fonts as font (font.id)}
+											<li class="managed-font">
+												<span class="font-name">{font.displayName}</span>
+												<span class="font-source">{sourceLabel(font)}</span>
 												<button
 													type="button"
-													onclick={() => (confirmingId = null)}
+													disabled={pending.has(font.id)}
+													onclick={() => onRemove(font)}
 												>
-													Keep it
+													{pending.get(font.id) === 'remove'
+														? 'Removing…'
+														: 'Remove'}
 												</button>
-												<button
-													type="button"
-													class="discard"
-													onclick={() => {
-														confirmingId = null;
-														onDiscard(font);
-													}}
-												>
-													Delete permanently
-												</button>
-											</div>
-										</div>
-									{/if}
+												{@render problem(font.id)}
+											</li>
+										{/each}
+									</ul>
 								</li>
 							{/each}
 						</ul>
-					</div>
-				{/if}
-			</div>
+					{/if}
+
+					{#if inventory.quarantined.length}
+						<div class="set-aside">
+							<p class="set-aside-title">
+								Set aside · {formatBytes(setAsideBytes(inventory.quarantined))}
+							</p>
+							<ul class="managed-list">
+								{#each inventory.quarantined as font (font.id)}
+									<li class="managed-font set-aside-font">
+										<div class="set-aside-row">
+											<span class="font-name">{font.displayName}</span>
+											<span class="font-source">
+												{sourceLabel(font)} · removed {removedAgo(
+													font.removedAt
+												)} ·
+												{formatBytes(font.sizeBytes)}
+											</span>
+											<button
+												type="button"
+												disabled={pending.has(font.id)}
+												onclick={() => {
+													confirmingId = null;
+													onRestore(font);
+												}}
+											>
+												{pending.get(font.id) === 'restore'
+													? 'Putting back…'
+													: 'Put back'}
+											</button>
+											<button
+												type="button"
+												class="discard"
+												disabled={pending.has(font.id)}
+												onclick={() =>
+													(confirmingId =
+														confirmingId === font.id ? null : font.id)}
+											>
+												{pending.get(font.id) === 'discard'
+													? 'Deleting…'
+													: 'Delete'}
+											</button>
+										</div>
+
+										{@render problem(font.id)}
+
+										{#if confirmingId === font.id}
+											<div
+												class="confirm"
+												role="group"
+												aria-label="Confirm deletion"
+											>
+												<p>
+													Deleting takes {font.displayName} off this computer
+													for good. It is the one thing FontNest cannot undo,
+													and it frees
+													{formatBytes(font.sizeBytes)}.
+												</p>
+												<div class="confirm-actions">
+													<button
+														type="button"
+														onclick={() => (confirmingId = null)}
+													>
+														Keep it
+													</button>
+													<button
+														type="button"
+														class="discard"
+														onclick={() => {
+															confirmingId = null;
+															onDiscard(font);
+														}}
+													>
+														Delete permanently
+													</button>
+												</div>
+											</div>
+										{/if}
+									</li>
+								{/each}
+							</ul>
+						</div>
+					{/if}
+				</div>
+			{/if}
 		</section>
 
 		<section class="setting-row" aria-labelledby="updates-title">
@@ -709,7 +847,8 @@
 		margin-left: auto;
 	}
 
-	.managed-font .problem {
+	.managed-font .problem,
+	.rebuild .problem {
 		display: flex;
 		max-width: 62ch;
 		flex-basis: 100%;
@@ -755,6 +894,92 @@
 	.confirm-actions {
 		display: flex;
 		gap: var(--space-sm);
+	}
+
+	/* The heading takes focus once the list comes back, and is not a control. */
+	#managed-title:focus {
+		outline: none;
+	}
+
+	.rebuild {
+		display: grid;
+		min-width: 0;
+		align-self: start;
+		gap: 12px;
+	}
+
+	.rebuild-note {
+		display: flex;
+		align-items: flex-start;
+		gap: 9px;
+		padding: 12px;
+		border: 1px solid var(--color-border);
+		border-radius: var(--radius-md);
+		color: var(--color-warning);
+		background: var(--color-panel);
+		font-size: var(--text-body-sm);
+		line-height: 1.45;
+	}
+
+	/* Optically centered on the first line of the note. */
+	.rebuild-note :global(svg) {
+		flex: none;
+		margin-top: 1px;
+	}
+
+	.rebuild-note span {
+		max-width: 56ch;
+		color: var(--color-text);
+	}
+
+	.rebuild-review {
+		padding: 12px;
+		border: 1px solid var(--color-border);
+		border-radius: var(--radius-md);
+		background: var(--color-panel);
+	}
+
+	/* Takes focus when it arrives. The ring follows the Focus outlines setting like every other. */
+	.rebuild-review:focus-visible {
+		outline: 2px solid var(--focus-ring);
+		outline-offset: 2px;
+	}
+
+	.rebuild-review h3 {
+		margin: 0;
+		font-size: var(--text-body-sm);
+		font-weight: 650;
+		line-height: 1.4;
+	}
+
+	.rebuild-review ul {
+		display: grid;
+		max-width: 58ch;
+		gap: var(--space-xs);
+		margin: var(--space-sm) 0 0;
+		padding: 0;
+		font-size: var(--text-body-sm);
+		line-height: 1.5;
+		list-style: none;
+	}
+
+	.rebuild-review .rebuild-keeps {
+		max-width: 58ch;
+		margin: var(--space-md) 0 0;
+	}
+
+	.rebuild-review .rebuild-actions {
+		margin-top: var(--space-md);
+	}
+
+	.rebuild-actions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 8px;
+	}
+
+	.rebuild .problem {
+		font-size: var(--text-body-sm);
 	}
 
 	.set-aside-title {
@@ -831,7 +1056,8 @@
 		gap: 8px;
 	}
 
-	.update-actions button {
+	.update-actions button,
+	.rebuild-actions button {
 		min-height: 36px;
 		padding: 0 12px;
 		border-radius: var(--radius-md);
@@ -840,7 +1066,24 @@
 		cursor: pointer;
 	}
 
-	.update-actions button:disabled {
+	/* Both labels share one cell, so a button is as wide as its longer label and does not
+	   jump when it turns busy. Only the one that applies is shown or read out. */
+	.rebuild-actions button {
+		display: inline-grid;
+		place-items: center;
+	}
+
+	.rebuild-actions .label {
+		grid-area: 1 / 1;
+	}
+
+	.rebuild-actions .label[aria-hidden='true'] {
+		visibility: hidden;
+	}
+
+	/* Busy rather than disabled, so the button keeps the focus it had when it was pressed. */
+	.update-actions button:disabled,
+	.rebuild-actions button[aria-disabled='true'] {
 		cursor: wait;
 		opacity: 0.58;
 	}
@@ -851,7 +1094,7 @@
 		background: var(--color-control);
 	}
 
-	.secondary-action:hover:not(:disabled) {
+	.secondary-action:hover:not(:disabled, [aria-disabled='true']) {
 		background: var(--color-selected);
 	}
 
@@ -861,7 +1104,7 @@
 		background: var(--color-accent);
 	}
 
-	.primary-action:hover {
+	.primary-action:hover:not([aria-disabled='true']) {
 		filter: brightness(1.04);
 	}
 

@@ -15,7 +15,8 @@ use crate::dto::{
     UninstallGoogleFontRequest,
 };
 use crate::font_platform::{
-    FontPlatformError, PlatformInstallation, ValidatedFontMetadata, is_occupied, validate_font,
+    FontPlatformError, MANAGED_FILE_PREFIX, PlatformInstallation, ValidatedFontMetadata,
+    is_occupied, managed_file_name, validate_font,
 };
 use crate::local_fonts::{PreviewStore, preview_url};
 use crate::managed_installations::{
@@ -26,7 +27,7 @@ use crate::managed_operations::OperationTurn;
 // Artifacts are published as Git blobs, so the digest that verifies a download is the same one
 // that later proves an installed file still holds the bytes it was installed with.
 use crate::managed_ownership::{
-    ManagedEnvironment, OwnershipRefusal, ProviderArtifact, SystemEnvironment,
+    ManagedEnvironment, OwnershipRefusal, ProviderArtifact, PublishedFont, SystemEnvironment,
     content_hash as git_blob_sha,
 };
 use crate::managed_uninstall::{UninstallError, uninstall_family};
@@ -669,7 +670,11 @@ pub(crate) const fn refusal_summary(refusal: OwnershipRefusal) -> FontRemovalRef
     match refusal {
         OwnershipRefusal::UnknownProvider => FontRemovalRefusal::UnknownSource,
         OwnershipRefusal::FontDirectoryUnavailable => FontRemovalRefusal::LocationUnavailable,
-        OwnershipRefusal::LedgerPathMismatch => FontRemovalRefusal::RecordMismatch,
+        // A removal starts from a row, never from a bare file name, so it cannot be refused for
+        // the name. If one ever were, the record is what the name disagreed with.
+        OwnershipRefusal::LedgerPathMismatch | OwnershipRefusal::NotManagedName => {
+            FontRemovalRefusal::RecordMismatch
+        }
         OwnershipRefusal::Missing => FontRemovalRefusal::Missing,
         OwnershipRefusal::Redirected => FontRemovalRefusal::Redirected,
         OwnershipRefusal::OutsideManagedRoot => FontRemovalRefusal::OutsideFontFolder,
@@ -701,6 +706,52 @@ pub fn manifest_artifact(provider: &str, artifact_id: &str) -> Option<ProviderAr
             content_hash: artifact.git_blob_sha.clone(),
             size_bytes: artifact.size_bytes,
         })
+}
+
+/// Which font in the bundled manifest installs under exactly this managed file name.
+///
+/// A rebuild of the ledger asks this about a file it found in the per-user font folder, to learn
+/// what the provider's own record says the file must hold and which family it belongs to. The
+/// answer comes from the manifest compiled into the binary, so nothing on the computer can make
+/// it say more than the provider published.
+#[must_use]
+pub fn manifest_font_named(managed_name: &str) -> Option<PublishedFont> {
+    // A managed name carries the start of the artifact's digest, which rules out all but a
+    // handful of artifacts before any name is built to compare.
+    let digest_prefix = managed_name
+        .strip_prefix(MANAGED_FILE_PREFIX)?
+        .split('-')
+        .next()
+        .filter(|prefix| !prefix.is_empty())?;
+    let manifest = bundled_manifest().ok()?;
+    manifest.families.iter().find_map(|family| {
+        family
+            .artifacts
+            .iter()
+            .filter(|artifact| {
+                artifact
+                    .git_blob_sha
+                    .get(..digest_prefix.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(digest_prefix))
+            })
+            .find(|artifact| {
+                managed_file_name(&artifact.file_name, &artifact.git_blob_sha)
+                    .is_ok_and(|name| name == managed_name)
+            })
+            .map(|artifact| PublishedFont {
+                provider: PROVIDER_ID.to_owned(),
+                family_id: family.id.clone(),
+                family_name: family.family.clone(),
+                artifact_id: artifact.id.clone(),
+                source_commit: manifest.source_commit.clone(),
+                license: family.license.clone(),
+                artifact: ProviderArtifact {
+                    file_name: artifact.file_name.clone(),
+                    content_hash: artifact.git_blob_sha.clone(),
+                    size_bytes: artifact.size_bytes,
+                },
+            })
+    })
 }
 
 fn installation_repository(app_data_dir: &Path) -> ManagedInstallationRepository {

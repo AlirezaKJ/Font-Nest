@@ -14,6 +14,8 @@ mod font_origin;
 mod font_platform;
 mod font_variations;
 mod google_fonts;
+mod ledger_backup;
+mod ledger_rebuild;
 mod local_fonts;
 mod local_import;
 #[cfg(test)]
@@ -241,6 +243,8 @@ pub fn run() {
             commands::uninstall_google_font,
             commands::managed_storage_status,
             commands::managed_font_inventory,
+            commands::ledger_rebuild_plan,
+            commands::rebuild_ledger,
             commands::remove_managed_font,
             commands::restore_managed_font,
             commands::discard_managed_font,

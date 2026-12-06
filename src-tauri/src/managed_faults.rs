@@ -37,11 +37,16 @@ use crate::font_platform::{
 };
 use crate::managed_installations::LEDGER_FILE_NAME;
 use crate::managed_ownership::{
-    ManagedEnvironment, ProviderArtifact, content_hash, registers_the_same_file, registration_names,
+    ManagedEnvironment, ProviderArtifact, PublishedFont, content_hash, registers_the_same_file,
+    registration_names,
 };
 
 /// The provider the published artifacts of a [`FakeComputer`] belong to.
 pub(crate) const PROVIDER: &str = "google-fonts";
+
+/// The revision and the licence the stand-in's manifest states for everything it publishes.
+pub(crate) const PUBLISHED_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+pub(crate) const PUBLISHED_LICENSE: &str = "OFL-1.1";
 
 /// One thing an operation asks the computer to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,6 +182,12 @@ impl FakeComputer {
         );
     }
 
+    /// Empties the provider's manifest, as for a build that no longer lists these fonts. What is
+    /// installed stays installed; only the record of where it came from is gone.
+    pub(crate) fn withdraw_published_fonts(&self) {
+        self.artifacts.borrow_mut().clear();
+    }
+
     /// Arranges for `fault` to happen once, the `occurrence`th time its step comes up, counting
     /// from zero.
     pub(crate) fn arm(&self, fault: Fault, occurrence: usize) {
@@ -265,6 +276,32 @@ impl ManagedEnvironment for FakeComputer {
 
     fn registered_font_path(&self, value_name: &str) -> Option<String> {
         self.registry.borrow().get(value_name).cloned()
+    }
+
+    // The manifest read backwards: whichever published artifact installs under this name. An
+    // artifact here is `<family>:<style>`, and the family is named after its identifier.
+    fn published_font_named(&self, managed_file_name: &str) -> Option<PublishedFont> {
+        self.artifacts
+            .borrow()
+            .iter()
+            .find(|(_, artifact)| {
+                font_platform::managed_file_name(&artifact.file_name, &artifact.content_hash)
+                    .is_ok_and(|name| name == managed_file_name)
+            })
+            .map(|(artifact_id, artifact)| {
+                let family_id = artifact_id
+                    .rsplit_once(':')
+                    .map_or(artifact_id.as_str(), |(family, _)| family);
+                PublishedFont {
+                    provider: PROVIDER.to_owned(),
+                    family_id: family_id.to_owned(),
+                    family_name: family_id.to_owned(),
+                    artifact_id: artifact_id.clone(),
+                    source_commit: PUBLISHED_COMMIT.to_owned(),
+                    license: PUBLISHED_LICENSE.to_owned(),
+                    artifact: artifact.clone(),
+                }
+            })
     }
 
     // The rules of `font_platform::unregister_user_font`.
@@ -484,7 +521,7 @@ pub(crate) fn mend_ledger(app_data_dir: &Path) {
 /// The fonts are two Windows ships, so the suite runs where the application installs fonts and
 /// skips itself on a machine that has neither.
 #[cfg(windows)]
-mod suite {
+pub(crate) mod suite {
     use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
@@ -522,7 +559,7 @@ mod suite {
 
     /// The managed operations, each as the request a person makes.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum Operation {
+    pub(crate) enum Operation {
         /// Install both fonts of the family from the provider.
         Install,
         /// Import both fonts from files on this computer.
@@ -537,7 +574,7 @@ mod suite {
 
     /// What a request came to, as the person who made it would see it.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum Reported {
+    pub(crate) enum Reported {
         /// Everything asked for is the case.
         Done,
         /// Some of it is not, and the operation said so.
@@ -583,14 +620,14 @@ mod suite {
 
     /// The installations and set-aside copies the ledger records, by identifier.
     #[derive(Debug, Clone, Default, PartialEq, Eq)]
-    struct Books {
-        installed: BTreeSet<String>,
-        set_aside: BTreeSet<String>,
+    pub(crate) struct Books {
+        pub(crate) installed: BTreeSet<String>,
+        pub(crate) set_aside: BTreeSet<String>,
     }
 
     /// Everything a managed operation can change, as it stands.
     #[derive(Debug, Clone, PartialEq, Eq)]
-    struct State {
+    pub(crate) struct State {
         books: Books,
         open_entries: i64,
         font_folder: BTreeSet<String>,
@@ -598,35 +635,35 @@ mod suite {
         quarantine: BTreeSet<PathBuf>,
     }
 
-    struct TestFont {
-        artifact_id: &'static str,
-        file_name: &'static str,
-        bytes: Vec<u8>,
+    pub(crate) struct TestFont {
+        pub(crate) artifact_id: &'static str,
+        pub(crate) file_name: &'static str,
+        pub(crate) bytes: Vec<u8>,
     }
 
     impl TestFont {
-        fn hash(&self) -> String {
+        pub(crate) fn hash(&self) -> String {
             content_hash(&self.bytes)
         }
 
         /// The identifier the ledger gives this font when the provider installs it.
-        fn provider_id(&self) -> String {
+        pub(crate) fn provider_id(&self) -> String {
             format!("{PROVIDER}:{}", self.artifact_id)
         }
 
         /// The identifier the ledger gives this font when it is imported from a file.
-        fn imported_id(&self) -> String {
+        pub(crate) fn imported_id(&self) -> String {
             format!("{LOCAL_PROVIDER}:{}", self.hash())
         }
     }
 
     /// One account on one computer: its folders, its ledger, and the fonts a case works with.
-    struct World {
+    pub(crate) struct World {
         _profile: tempfile::TempDir,
-        app_data_dir: PathBuf,
-        computer: FakeComputer,
-        repository: ManagedInstallationRepository,
-        fonts: Vec<TestFont>,
+        pub(crate) app_data_dir: PathBuf,
+        pub(crate) computer: FakeComputer,
+        pub(crate) repository: ManagedInstallationRepository,
+        pub(crate) fonts: Vec<TestFont>,
         /// The files an import is given.
         chosen: Vec<PathBuf>,
         /// The copy a put back or a delete names, from when it was set aside.
@@ -635,7 +672,7 @@ mod suite {
 
     impl World {
         /// `None` on a machine without the fonts that stand in for a provider's.
-        fn new() -> Option<Self> {
+        pub(crate) fn new() -> Option<Self> {
             let profile = tempfile::tempdir().expect("a temporary directory");
             let app_data_dir = profile
                 .path()
@@ -673,7 +710,7 @@ mod suite {
         }
 
         /// Starts `FontNest`, which settles whatever the last run left unfinished.
-        fn launch(&self) -> ManagedStorage {
+        pub(crate) fn launch(&self) -> ManagedStorage {
             let session = self.launch_as_it_comes();
             assert_eq!(
                 session.recovery_reason(),
@@ -684,12 +721,12 @@ mod suite {
         }
 
         /// Starts `FontNest` without assuming the session it gets may change anything.
-        fn launch_as_it_comes(&self) -> ManagedStorage {
+        pub(crate) fn launch_as_it_comes(&self) -> ManagedStorage {
             ManagedStorage::initialize_on(&self.app_data_dir, &self.computer)
         }
 
         /// Brings the computer to where `operation` starts from.
-        fn arrange(&self, operation: Operation) {
+        pub(crate) fn arrange(&self, operation: Operation) {
             let session = self.launch();
             let earlier: &[Operation] = match operation {
                 Operation::Install | Operation::Import => &[],
@@ -707,7 +744,7 @@ mod suite {
         }
 
         /// Makes the request, and says what came of it.
-        fn ask(&self, session: &ManagedStorage, operation: Operation) -> Reported {
+        pub(crate) fn ask(&self, session: &ManagedStorage, operation: Operation) -> Reported {
             let done = until_the_process_ends(|| {
                 session
                     .run_operation(|turn| self.perform(turn, operation))
@@ -853,7 +890,7 @@ mod suite {
             }
         }
 
-        fn books(&self) -> Books {
+        pub(crate) fn books(&self) -> Books {
             Books {
                 installed: self
                     .repository
@@ -873,7 +910,7 @@ mod suite {
         }
 
         /// How many journal entries are waiting for the next launch.
-        fn open_entries(&self) -> i64 {
+        pub(crate) fn open_entries(&self) -> i64 {
             ledger(&self.app_data_dir)
                 .query_row(
                     "SELECT COUNT(*) FROM managed_operations WHERE state = 'open'",
@@ -884,7 +921,7 @@ mod suite {
         }
 
         /// The name of every file in the font folder.
-        fn font_folder(&self) -> BTreeSet<String> {
+        pub(crate) fn font_folder(&self) -> BTreeSet<String> {
             files_in(self.computer.font_directory())
                 .into_iter()
                 .filter_map(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
@@ -892,14 +929,14 @@ mod suite {
         }
 
         /// Every file set aside, wherever under the quarantine it is.
-        fn quarantine(&self) -> BTreeSet<PathBuf> {
+        pub(crate) fn quarantine(&self) -> BTreeSet<PathBuf> {
             files_in(&self.app_data_dir.join(QUARANTINE_DIRECTORY))
                 .into_iter()
                 .flat_map(|operation| files_in(&operation))
                 .collect()
         }
 
-        fn state(&self) -> State {
+        pub(crate) fn state(&self) -> State {
             State {
                 books: self.books(),
                 open_entries: self.open_entries(),
@@ -911,7 +948,7 @@ mod suite {
 
         /// Checks the computer against the ledger, both ways: everything the ledger records is
         /// there as recorded, and nothing is there that the ledger does not record.
-        fn assert_settled(&self, when: &str) {
+        pub(crate) fn assert_settled(&self, when: &str) {
             assert_eq!(self.open_entries(), 0, "{when}: nothing is left unfinished");
 
             let mut fonts = BTreeSet::new();

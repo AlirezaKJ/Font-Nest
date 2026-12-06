@@ -20,8 +20,9 @@ Customization comes in two kinds, and neither can touch a font.
   never do them itself.
 
 A fixed floor stays out of reach of both: the origin and protection labels, the install review and
-the remove, restore and discard confirmations, the read-only notice, the title bar with its window
-controls, the reset chord and the way to Settings, and readable text.
+the remove, restore and discard confirmations, the ledger rebuild review, the read-only notice,
+the title bar with its window controls, the reset chord and the way to Settings, and readable
+text.
 
 ## Why mods run in Rust
 

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 use crate::font_identity::IdentityKey;
 use crate::managed_operations::{JournalClaim, JournalClaims, OperationTurn};
@@ -203,7 +203,7 @@ const EXPECTED_SHAPE: &[(&str, &[&str])] = &[
 /// font state is read-only until a launch that finds the ledger sound.
 #[derive(Debug, thiserror::Error)]
 pub enum LedgerError {
-    #[error("the managed-installation ledger directory could not be created")]
+    #[error("the managed-installation ledger's folder or files could not be prepared")]
     Storage(#[from] std::io::Error),
     #[error("the managed-installation ledger could not be opened, read or written")]
     Unavailable(#[source] rusqlite::Error),
@@ -497,6 +497,91 @@ impl ManagedInstallationRepository {
         verify_shape(&connection)
     }
 
+    /// Writes a whole copy of the ledger to `destination`, which must not exist yet, checks it,
+    /// and has the disk hold it before returning.
+    ///
+    /// `SQLite` builds the copy from one consistent read of the ledger (`VACUUM INTO`), so it is
+    /// never half of a change, and it is one file with no write-ahead log beside it. The copy is
+    /// then checked the way a ledger is checked at startup ([`Self::verify_copy`]) and flushed, so
+    /// a caller that goes on to give the file a name others read is naming a copy that is whole.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`LedgerError`] when the ledger cannot be read, the copy cannot be written, or
+    /// the copy does not pass. Whatever was written is still at `destination`; it is the caller's
+    /// to remove.
+    pub fn write_copy(&self, destination: &Path) -> Result<(), LedgerError> {
+        let target = destination.to_str().ok_or_else(|| {
+            LedgerError::Storage(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the path of the copy is not valid Unicode",
+            ))
+        })?;
+        self.open()?.execute("VACUUM INTO ?1", params![target])?;
+        Self::verify_copy(destination)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(destination)?
+            .sync_all()?;
+        Ok(())
+    }
+
+    /// Checks that the file at `path` is an intact ledger at exactly this build's schema, without
+    /// changing it: the file is opened read-only and nothing is migrated.
+    ///
+    /// This is the check a copy has to pass at the moment it is made. A copy that is read back
+    /// later goes through [`Self::initialize`] instead, in a copy of its own, because by then it
+    /// may be at an older schema.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LedgerError::SchemaTooNew`] or [`LedgerError::Damaged`] when the file is not that,
+    /// and the `SQLite` error when it cannot be read.
+    pub fn verify_copy(path: &Path) -> Result<(), LedgerError> {
+        let connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let version = schema_version(&connection)?;
+        if version > SCHEMA_VERSION {
+            return Err(LedgerError::SchemaTooNew {
+                found: version,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        if version < SCHEMA_VERSION {
+            return Err(LedgerError::Damaged(format!(
+                "the copy is at schema version {version}, not {SCHEMA_VERSION}"
+            )));
+        }
+        verify_structure(&connection)?;
+        verify_shape(&connection)
+    }
+
+    /// Fills a ledger that was only just made with what a rebuild could prove: the fonts that are
+    /// installed, and the ones still set aside. One transaction, so a rebuilt ledger holds all of
+    /// it or is not a rebuilt ledger.
+    ///
+    /// Nothing is written to the journal. A rebuilt ledger starts with none: an entry carried over
+    /// from an earlier record would have the next launch undo work on a computer that has moved
+    /// on since.
+    ///
+    /// # Errors
+    ///
+    /// Returns the `SQLite` error when the ledger cannot be written, which includes two fonts
+    /// that claim one identifier.
+    pub fn record_rebuilt(
+        &self,
+        installed: &[ManagedInstallationRecord],
+        set_aside: &[QuarantinedFont],
+    ) -> Result<(), rusqlite::Error> {
+        let mut connection = self.open()?;
+        let transaction = connection.transaction()?;
+        insert_records(&transaction, installed)?;
+        insert_set_aside(&transaction, set_aside)?;
+        transaction.commit()
+    }
+
     pub fn installed_artifact_ids(
         &self,
         provider: &str,
@@ -728,34 +813,9 @@ impl ManagedInstallationRepository {
                 statement.execute(params![installation_id])?;
             }
         }
-        {
-            // The font stops being claimed and starts being recoverable at the same moment. A
-            // quarantined file nothing remembers is a file nobody can put back.
-            let mut statement = transaction.prepare(
-                "INSERT OR REPLACE INTO quarantined_fonts (
-                    id, provider, family_id, artifact_id, family_name, display_name, source_hash,
-                    installed_path, registry_value_name, quarantine_path, license, license_path,
-                    removed_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            )?;
-            for font in quarantined {
-                statement.execute(params![
-                    font.id,
-                    font.provider,
-                    font.family_id,
-                    font.artifact_id,
-                    font.family_name,
-                    font.display_name,
-                    font.source_hash,
-                    font.installed_path,
-                    font.registry_value_name,
-                    font.quarantine_path,
-                    font.license,
-                    font.license_path,
-                    font.removed_at,
-                ])?;
-            }
-        }
+        // The font stops being claimed and starts being recoverable at the same moment. A
+        // quarantined file nothing remembers is a file nobody can put back.
+        insert_set_aside(&transaction, quarantined)?;
         transaction.execute("DELETE FROM managed_operations WHERE id = ?1", params![id])?;
         transaction.commit()
     }
@@ -1167,6 +1227,44 @@ fn insert_records(
             record.license_path,
             installed_at,
             record.operation_id,
+        ])?;
+    }
+
+    Ok(())
+}
+
+/// Lists fonts as set aside. A font that is set aside again replaces the row it had: the ledger
+/// remembers one copy per font.
+fn insert_set_aside(
+    transaction: &rusqlite::Transaction<'_>,
+    fonts: &[QuarantinedFont],
+) -> Result<(), rusqlite::Error> {
+    if fonts.is_empty() {
+        return Ok(());
+    }
+
+    let mut statement = transaction.prepare(
+        "INSERT OR REPLACE INTO quarantined_fonts (
+            id, provider, family_id, artifact_id, family_name, display_name, source_hash,
+            installed_path, registry_value_name, quarantine_path, license, license_path,
+            removed_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+    )?;
+    for font in fonts {
+        statement.execute(params![
+            font.id,
+            font.provider,
+            font.family_id,
+            font.artifact_id,
+            font.family_name,
+            font.display_name,
+            font.source_hash,
+            font.installed_path,
+            font.registry_value_name,
+            font.quarantine_path,
+            font.license,
+            font.license_path,
+            font.removed_at,
         ])?;
     }
 

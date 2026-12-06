@@ -10,8 +10,8 @@ the same change (see `CLAUDE.md`). If you find it disagreeing with the code, fix
 wrong.
 
 Last checked against the code: 2026-12-06 for managed fonts (install, import, removal, the ledger,
-read-only mode and startup recovery), 2026-12-05 for Discover, 2026-11-30 for the catalogue scan,
-2026-11-27 for the rest (v0.1.5, with customization).
+its saved copies and rebuilding it, read-only mode and startup recovery), 2026-12-05 for Discover,
+2026-11-30 for the catalogue scan, 2026-11-27 for the rest (v0.1.5, with customization).
 
 ## The shape
 
@@ -51,7 +51,8 @@ Two halves with one boundary between them:
    through `run_managed_operation`, which waits for the command's turn (see One operation at a
    time). The test `every_command_that_changes_managed_fonts_waits_for_its_turn` lists the commands
    that do. A command that cannot otherwise fail still returns `Result` so the window check can
-   refuse it.
+   refuse it. `rebuild_ledger` is the one command that writes the ledger without that gate: it
+   exists for a session that is not writable (see Rebuilding a damaged ledger).
 2. Register it in `lib.rs`. The test `every_command_checks_its_window_before_anything_else` in
    `commands.rs` reads both files: it fails for a command whose first statement is not the window
    check, and for a registered command it cannot find in `commands.rs`.
@@ -84,14 +85,15 @@ picks a free port at launch. Release builds never trust a dev origin.
 
 The web view names things by opaque ID, never by path:
 
-| ID                         | Shape / source                                   | Resolved by                  |
-| -------------------------- | ------------------------------------------------ | ---------------------------- |
-| `face:<32 hex>`            | `font_identity.rs`                               | the in-memory catalogue only |
-| `family:<32 hex>`          | `font_identity.rs`                               | the in-memory catalogue only |
-| Google family/artifact IDs | must pass `is_safe_id` and exist in the manifest | the bundled manifest         |
-| Managed record IDs         | `<provider>:<artifact>`, `is_installation_id`    | a lookup in the ledger       |
-| `copy:<32 hex>`            | `QuarantinedFont::copy_id`, a path digest        | compared to the row's own    |
-| Export IDs                 | alphanumeric or `-`, at most 64 chars            | never touch the filesystem   |
+| ID                         | Shape / source                                   | Resolved by                           |
+| -------------------------- | ------------------------------------------------ | ------------------------------------- |
+| `face:<32 hex>`            | `font_identity.rs`                               | the in-memory catalogue only          |
+| `family:<32 hex>`          | `font_identity.rs`                               | the in-memory catalogue only          |
+| Google family/artifact IDs | must pass `is_safe_id` and exist in the manifest | the bundled manifest                  |
+| Managed record IDs         | `<provider>:<artifact>`, `is_installation_id`    | a lookup in the ledger                |
+| `copy:<32 hex>`            | `QuarantinedFont::copy_id`, a path digest        | compared to the row's own             |
+| `rebuild:<32 hex>`         | `ledger_rebuild::is_plan_id`, a digest of a plan | compared to the plan worked out again |
+| Export IDs                 | alphanumeric or `-`, at most 64 chars            | never touch the filesystem            |
 
 Paths cross in exactly these places:
 
@@ -188,21 +190,24 @@ that to anything. The machine font directory that imports refuse to copy from is
   this build reads is there (`EXPECTED_SHAPE`, which a test holds to what the migrations build).
   A ledger that fails any of these is `LedgerError::Damaged`, and so is one that turns out to hold
   a value of the wrong kind wherever it is read later. Trouble reaching the file (busy, I/O) is
-  `Unavailable` instead: trying again can fix that, and never damage. A damaged ledger is left
-  exactly as found and nothing in it is acted on.
+  `Unavailable` instead: trying again can fix that, and never damage. FontNest never changes or
+  deletes a damaged ledger and acts on nothing in it. It stays where it is until the person
+  confirms a rebuild, which moves it aside untouched (see Rebuilding a damaged ledger).
 - The ledger is a claim, not a proof. Anyone can edit the file, so nothing that removes a font
   trusts a path stored in it (see Removal).
 
 ### Writer lock and read-only mode
 
 At startup `ManagedStorage::initialize` (`managed_storage.rs`) decides whether this session may
-change managed fonts. It runs four checks in order, and the first that fails makes the whole
-session read-only with that reason:
+change managed fonts. It runs four checks in order (`Session::start`, then `Session::open` once
+the lock is held), and the first that fails makes the whole session read-only with that reason:
 
 1. Take `<app data>/fontnest.lock` (an exclusive handle on Windows; a placeholder that excludes
-   nothing elsewhere). `Locked` when another FontNest has it.
+   nothing elsewhere). `Locked` when another FontNest has it. A read-only session holds no lock.
 2. Verify and migrate the ledger (see The ledger). `SchemaTooNew`, `LedgerDamaged`, or
-   `LedgerUnavailable` when it cannot be reached.
+   `LedgerUnavailable` when it cannot be reached. Just before this, with the lock held, a rebuilt
+   ledger that an earlier run confirmed and did not live to put in place is put in place
+   (`ledger_rebuild::finish_staged`), so the ledger that is verified is the one that will be used.
 3. Check the two folders a managed font is ever written to or taken from
    (`verify_managed_folders`). The per-user font folder may be absent (the first install makes
    it), but if it is there it must be a folder, and what it resolves to must still classify as
@@ -219,7 +224,11 @@ session read-only with that reason:
 Install, uninstall, remove, restore, discard and import then refuse via `ensure_writable()`.
 `managed_storage_status` tells the interface why, so it can explain instead of offering actions
 that will be refused. The decision is made once: a ledger that starts failing later fails each
-operation on its own.
+operation on its own. The one exception is a session whose ledger was damaged. A rebuild the
+person confirmed ends by running `Session::open` again: the same checks, in the same order, with
+the lock the rebuild took. So does asking for a rebuild, or for its plan, when the ledger turns
+out to be sound after all because another FontNest rebuilt it. Those are the only ways a session
+becomes writable after it started.
 
 ### The computer behind `ManagedEnvironment`
 
@@ -408,6 +417,94 @@ all of them: recovery stops and returns the `LedgerError`, and the session is re
 Writer lock and read-only mode). That covers a journal that cannot be read, an entry that cannot
 be closed after its undo, and an attempt that cannot be counted.
 
+### Saved copies of the ledger
+
+`ledger_backup.rs` keeps copies of the ledger in `<app data>/ledger-backups/`, so that a damaged
+ledger is not the only record of what FontNest installed.
+
+- A copy is saved after every managed operation, with the turn still held
+  (`ManagedStorage::run_operation`), so copies are written in the order the operations ran. One
+  is also saved at a start that settled an unfinished operation, finished a rebuild, or found no
+  copy at all, and after a rebuild. A read-only session saves none.
+- A copy is `VACUUM INTO` a hidden `.writing.sqlite3`, checked as a ledger
+  (`ManagedInstallationRepository::verify_copy`: integrity, foreign keys, schema), synced, then
+  renamed to `ledger-<session>-<written>.sqlite3`. A write that was cut short never carries a
+  copy's name.
+- Each session keeps only its newest copy, and the newest copy of each of the last 4 sessions is
+  kept (`SESSIONS_KEPT`). Only files with a copy's name are ever pruned. The folder must be a
+  plain folder, and a file over 64 MiB is not taken for a copy.
+- A copy that cannot be saved is logged and costs nothing else. The operation it followed has
+  already finished.
+- A copy is a claim, like the ledger. Anyone who can write the app data folder can write one, and
+  an old one describes a computer that has changed. Nothing reads a copy except a rebuild, which
+  proves every row.
+
+### Rebuilding a damaged ledger
+
+A session that is read-only because its ledger is damaged (`LedgerDamaged`) can rebuild it. No
+other session can: `ManagedStorage::rebuild_plan` and `rebuild_ledger` refuse with `NotDamaged`.
+It happens only when the person confirms it in Settings, in two steps.
+
+**The plan** (`ledger_rebuild_plan`, `ledger_rebuild::plan`) only reads:
+
+1. Take the writer lock for as long as the plan takes, and ask the ledger again whether it is
+   damaged (`begin_rebuild`). A second FontNest may have rebuilt it since this one started. A
+   ledger that has become sound is opened, not rebuilt over, and one that cannot be read just now
+   is not treated as damaged.
+2. Check the font folder and the quarantine the way startup does (`verify_managed_folders`).
+3. Read the newest saved copy that is a sound ledger. Each copy is copied into
+   `<app data>/ledger-rebuild/` and opened there, never in place. A copy written by a newer build
+   stops the rebuild (`SavedByNewerVersion`): this build would work from less, and its own copies
+   would push the newer ones out. No sound copy is not an error.
+4. Put every installed row of that copy to `managed_ownership::authorize_uninstall`, the proof a
+   removal demands. A row that does not pass now is left out. A set-aside row is kept only while
+   its file is a plain file inside `<app data>/quarantine/` whose hash is the one the row states.
+5. Look through the per-user font folder for files with a managed name that no kept row covers,
+   and put each to `managed_ownership::authorize_adoption`. That is the same proof with no row
+   behind it: a name FontNest derives, directly in the font folder, not a link and not linked
+   twice, holding the bytes its name says (or the bytes the bundled manifest publishes under
+   exactly that name), registered under nothing but itself or not registered, and classified as
+   user-installed. A font that passes is recorded as the provider's when the manifest names the
+   file, and as a local import otherwise. One that does not pass is counted and left where it is.
+6. Name the plan: `rebuild:` plus a digest of where it came from and every row it would write.
+
+So a saved copy only suggests what to check, and a rebuild with no copy is the same procedure
+with nothing suggested. The web view gets the plan's ID and counts (`LedgerRebuildPlan`), never a
+path or a file name.
+
+**The rebuild** (`rebuild_ledger`, `ManagedStorage::rebuild_ledger`) holds the operation queue's
+turn and the writer lock throughout:
+
+1. Refuse a plan ID that is not one (`is_plan_id`). Do steps 1 to 6 again and refuse with
+   `PlanChanged` unless the ID is the one the person confirmed, so what is recorded is what was
+   on screen.
+2. Build a new ledger from this build's migrations in the working folder, write the rows
+   (`record_rebuilt`), and write it out as one checked file, `fontnest.sqlite3.rebuilding`.
+3. Rename that to `fontnest.sqlite3.rebuilt`. That name is the record that a rebuild was
+   confirmed. From here `finish_staged` owns the swap, now or at the next start.
+4. `finish_staged` verifies the waiting file, then moves the damaged ledger's `-wal`, `-shm` and
+   `-journal` and then the ledger itself into `<app data>/ledger-damaged/<time>/`, and renames
+   the waiting file into the ledger's place. The sidecars go first because SQLite would replay a
+   log it found beside the new file. If a file will not move, the ones already moved are put
+   back and the waiting file keeps waiting. A waiting file that is not a sound ledger is moved
+   aside too and never used. Nothing in `ledger-damaged/` is ever overwritten or deleted.
+5. Run `Session::open` again (see Writer lock and read-only mode) and save a copy.
+
+A rebuilt ledger carries no journal entries. An entry in a saved copy describes work on a
+computer that has moved on, and startup recovery would undo it by removing whatever is at the
+paths it names. A rebuild changes nothing on the computer except FontNest's own files in the app
+data folder: no font is installed, moved, registered or unregistered.
+
+A waiting `fontnest.sqlite3.rebuilt` is trusted exactly as far as a ledger is. Somebody who can
+write the app data folder can plant one, as they can edit the ledger, and what it says is a claim
+that removal proves again.
+
+`rebuild_ledger` does not call `ensure_writable()` or `run_managed_operation`, because it runs
+only in a session that is not writable. Its gate is `begin_rebuild`. Neither command is a
+`CommandId`, so no key, palette entry or mod can reach them, and the only caller is the
+confirmation in Settings (`SettingsView`, driven by `LedgerRebuild` in
+`src/lib/fonts/ledger-rebuild.svelte.ts`).
+
 ## Online catalogue and network
 
 - The Google Fonts catalogue is a pinned snapshot, `src-tauri/resources/google-fonts.json`,
@@ -436,6 +533,9 @@ be closed after its undo, and an attempt that cannot be counted.
 | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- | ----------------------------------------------------------------------------------- |
 | Managed installs, journal, quarantine records, font IDs                                                                                              | Rust        | `<app data>/fontnest.sqlite3`                                                       |
 | Writer lock                                                                                                                                          | Rust        | `<app data>/fontnest.lock`                                                          |
+| Saved copies of the ledger, the newest of each of the last 4 sessions                                                                                | Rust        | `<app data>/ledger-backups/` (`ledger_backup.rs`)                                   |
+| Damaged ledgers a rebuild moved aside, kept as they were                                                                                             | Rust        | `<app data>/ledger-damaged/<time>/` (`ledger_rebuild.rs`)                           |
+| A rebuilt ledger waiting to take the ledger's place, and the rebuild's working files                                                                 | Rust        | `<app data>/fontnest.sqlite3.rebuilt`, `.rebuilding`, `<app data>/ledger-rebuild/`  |
 | Set-aside font files                                                                                                                                 | Rust        | `<app data>/quarantine/<operation>/`                                                |
 | Preserved licences                                                                                                                                   | Rust        | `<app data>/licenses/google-fonts/`                                                 |
 | Downloaded Google artifacts                                                                                                                          | Rust        | `<app cache>/google-fonts/`                                                         |
@@ -457,6 +557,7 @@ be closed after its undo, and an attempt that cannot be counted.
 | Current view, selection, toasts, import review, inventory                                                                                            | Frontend    | `src/routes/+page.svelte`                                                           |
 | Which managed operation has the turn                                                                                                                 | Rust memory | `OperationQueue` in `ManagedStorage`                                                |
 | Which managed fonts are busy in Settings, and why one could not be changed                                                                           | Frontend    | `ManagedOperations` (`src/lib/fonts/managed-operations.svelte.ts`), not saved       |
+| The rebuild plan under review in Settings                                                                                                            | Frontend    | `LedgerRebuild` (`src/lib/fonts/ledger-rebuild.svelte.ts`), not saved               |
 | Context menu                                                                                                                                         | Frontend    | `src/lib/context-menu/store.svelte.ts`                                              |
 | Update state, release notes                                                                                                                          | Frontend    | `svelte/store` writables in `app-updater.ts` and `release-notes/loader.ts`          |
 
@@ -604,13 +705,19 @@ and metrics, outlines and window controls are disabled. `pnpm desktop` runs the 
 - `google_fonts.rs`: manifest, paging, verified download and cache, preview, install, uninstall.
 - `local_import.rs`: import review and local install.
 - `managed_storage.rs`: the startup checks (writer lock, ledger, the font folder and quarantine,
-  recovery), the writable gate, the way into the queue.
+  recovery), the writable gate, the way into the queue, when a copy of the ledger is saved, and
+  the gate a rebuild goes through before the checks run again.
+- `ledger_backup.rs`: saved copies of the ledger: writing, naming, listing and pruning them.
+- `ledger_rebuild.rs`: what a rebuild of a damaged ledger would record, building the new ledger,
+  and swapping it in while the damaged one is moved aside.
 - `managed_operations.rs`: the queue operations wait in, the turn the journal asks for, and what
   unfinished journal entries hold.
 - `managed_installations.rs`: the SQLite ledger, its integrity checks, migrations, journal,
   quarantine rows, font IDs, set-aside copy IDs.
-- `managed_ownership.rs`: the read-only ownership proof, and `ManagedEnvironment`, the one way a
-  managed operation reaches the font folder, the registry and GDI.
+- `managed_ownership.rs`: the read-only ownership proof, with a ledger row
+  (`authorize_uninstall`) or without one (`authorize_adoption`, for a rebuild), and
+  `ManagedEnvironment`, the one way a managed operation reaches the font folder, the registry and
+  GDI.
 - `managed_faults.rs` (tests only): a computer a test owns (`FakeComputer`), ledger faults, and
   the fault-injection suite for managed operations.
 - `managed_uninstall.rs`: uninstall, restore, discard, putting fonts back during recovery.
@@ -644,7 +751,9 @@ and metrics, outlines and window controls are disabled. `pnpm desktop` runs the 
 - `lib/preferences/`: loading, saving, and the one-time `localStorage` migration.
 - `lib/session.ts`: parsing and reconciling the stored session.
 - `lib/fonts/`: `FontFace` lifetimes, import flow, managed-font helpers and the operations running
-  on them (`managed-operations.svelte.ts`), weights, origins, parser export assembly.
+  on them (`managed-operations.svelte.ts`), reviewing and confirming a rebuild of the ledger
+  (`ledger-rebuild.svelte.ts`, with its wording in `ledger-rebuild.ts`), weights, origins, parser
+  export assembly.
 - `lib/discover/`: preview queue, weight choice, recovery notice.
 - `lib/release-notes/`: changelog parsing, loading, unseen-release tracking.
 - `lib/app-updater.ts`: the update state machine.
@@ -694,6 +803,11 @@ and metrics, outlines and window controls are disabled. `pnpm desktop` runs the 
   and changes nothing; the next launch settles the computer (font folder, registry and quarantine
   all compared against the ledger, both ways); the same request then goes through, and once more
   does nothing; and the launch after that finds nothing to do. Recovery is broken the same way.
+- `ledger_rebuild.rs` rebuilds on the same stand-in computer (`managed_faults::suite::World`): from
+  a saved copy, from the font folder alone, from a copy somebody edited to name another file, with
+  a font or a set-aside copy gone or changed, with a journal in the copy, with a rebuild cut short
+  before the swap, and with a ledger another program holds open. The swap itself
+  (`finish_staged`) is tested on plain files, sidecars included.
 
 ## Known gaps
 
@@ -728,3 +842,14 @@ Places where the code does not yet meet the rules above. Delete a line when you 
 - A staged copy left by a crash under an earlier build is named after that build's process ID
   (`.<name>.<pid>.tmp`), which recovery cannot know, so it stays in the user font folder. It is
   hidden and never registered.
+- FontNest never writes to a damaged ledger, but opening it to check it lets SQLite remove or
+  replace a `-wal` or `-shm` file beside it. What is kept untouched, and moved aside by a rebuild,
+  is the ledger file itself and whichever sidecars are still there.
+- A rebuild keeps a set-aside copy only when the saved copy it starts from lists it. A file in
+  the quarantine that no saved copy lists is not looked for, so it stays there with nothing
+  listing it, and with no saved copy every set-aside font is left that way.
+- A font adopted by a rebuild has no licence path recorded, and one imported from a file that a
+  provider also publishes byte for byte is recorded as the provider's.
+- A rebuilt ledger starts with an empty `font_identities` table. The IDs are derived, so they do
+  not change, but when each font was first seen starts again from the next scan.
+- Nothing prunes `<app data>/ledger-damaged/`. Each rebuild adds one folder holding one ledger.

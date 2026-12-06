@@ -69,6 +69,16 @@ a bundled copy when you are offline.
   checked against FontNest's list before anything is installed, and a family that shares its name
   with one already on your computer still stops at the review, which tells you why.
 
+- A damaged font ledger is no longer a dead end. When FontNest finds its record of the fonts it
+  installed damaged, Settings offers to rebuild it, and shows you first what the new one would
+  list: the fonts from the last copy FontNest saved that are still on this computer exactly as it
+  left them, and any font in your font folder whose file shows FontNest installed it. Anything it
+  cannot be sure of is left out and stays where it is. Nothing is rebuilt until you say so, no font
+  is installed, moved or removed, and the damaged ledger is kept in FontNest's data folder rather
+  than deleted. Afterwards installing and removing work again without a restart. To make this
+  possible FontNest now saves a copy of the ledger after every install, import and removal, and
+  keeps the latest from each of its last four sessions.
+
 ### Changed
 
 - Your settings are FontNest's own now, not the web view's. They used to live in browser storage,

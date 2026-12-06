@@ -1009,7 +1009,7 @@ mod tests {
     };
     use crate::managed_operations::{OperationQueue, OperationTurn};
     use crate::managed_ownership::{
-        ManagedEnvironment, OwnershipRefusal, ProviderArtifact, content_hash,
+        ManagedEnvironment, OwnershipRefusal, ProviderArtifact, PublishedFont, content_hash,
     };
     use std::sync::Barrier;
 
@@ -1046,6 +1046,10 @@ mod tests {
 
         fn registered_font_path(&self, value_name: &str) -> Option<String> {
             self.registry.borrow().get(value_name).cloned()
+        }
+
+        fn published_font_named(&self, _managed_file_name: &str) -> Option<PublishedFont> {
+            unreachable!("a removal starts from a ledger row, never from a file name")
         }
 
         fn unregister_font(

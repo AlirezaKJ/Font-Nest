@@ -50,6 +50,7 @@
 	import { type LibrarySortOrder, filterFamilies } from '$lib/library/filters';
 	import { LibrarySettings } from '$lib/library/settings.svelte';
 	import { EMPTY_INVENTORY } from '$lib/fonts/managed';
+	import { LedgerRebuild } from '$lib/fonts/ledger-rebuild.svelte';
 	import { ManagedOperations } from '$lib/fonts/managed-operations.svelte';
 	import { importLocalFontPreview, releaseLocalFontPreview } from '$lib/fonts/local-fonts';
 	import {
@@ -67,7 +68,7 @@
 		type Session
 	} from '$lib/session';
 	import * as preferencesStore from '$lib/preferences/store';
-	import { managedFontInventory } from '$lib/tauri/commands';
+	import { managedFontInventory, managedStorageStatus } from '$lib/tauri/commands';
 	import {
 		dispatchModEvent,
 		fontFaceFilePath,
@@ -116,7 +117,10 @@
 	// rather than kept up to date in the background.
 	$effect(() => {
 		if (view !== 'settings') return;
-		untrack(() => managedOperations.forgetProblems());
+		untrack(() => {
+			managedOperations.forgetProblems();
+			ledgerRebuild.reset();
+		});
 		void refreshManagedInventory();
 	});
 
@@ -222,6 +226,13 @@
 	const managedOperations = new ManagedOperations({
 		toast: (message, tone) => showToast(message, tone),
 		refreshInventory: () => refreshManagedInventory(),
+		refreshCatalogue: () => refreshCatalogue()
+	});
+	// A damaged ledger cannot be listed, so Settings offers to rebuild it where the list would be.
+	let ledgerDamaged = $state(false);
+	const ledgerRebuild = new LedgerRebuild({
+		toast: (message, tone) => showToast(message, tone),
+		refreshStorage: () => refreshManagedInventory(),
 		refreshCatalogue: () => refreshCatalogue()
 	});
 	let prefersReducedMotion = $state(false);
@@ -907,6 +918,14 @@
 		// an older read can come back later than it and list a font that has gone since.
 		const read = ++managedInventoryReads;
 		try {
+			const status = await managedStorageStatus();
+			if (read !== managedInventoryReads) return;
+			ledgerDamaged = status.reason === 'ledgerDamaged';
+			if (ledgerDamaged) {
+				// There is no list to read, and Settings says why instead of failing to read it.
+				managedInventory = EMPTY_INVENTORY;
+				return;
+			}
 			const inventory = await managedFontInventory();
 			if (read === managedInventoryReads) managedInventory = inventory;
 		} catch (error) {
@@ -1142,6 +1161,8 @@
 				onRemove={(font) => void managedOperations.remove(font)}
 				onRestore={(font) => void managedOperations.restore(font)}
 				onDiscard={(font) => void managedOperations.discard(font)}
+				{ledgerDamaged}
+				rebuild={ledgerRebuild}
 				{customization}
 				bindings={customization.snapshot.keys.bindings}
 				onToast={showToast}

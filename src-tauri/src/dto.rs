@@ -594,6 +594,50 @@ pub struct ManagedFontInventory {
     pub quarantined: Vec<QuarantinedFontSummary>,
 }
 
+/// What rebuilding a damaged font ledger would record, worked out without changing anything.
+///
+/// Every font counted here was proven against the computer as it is now. The saved copy only
+/// suggested which fonts to check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/bindings/")]
+pub struct LedgerRebuildPlan {
+    /// Names exactly this plan. Confirming sends it back, and a rebuild that would no longer
+    /// record the same thing is refused.
+    pub plan_id: String,
+    /// When the saved copy the plan starts from was written, in seconds since the Unix epoch.
+    /// `None` when no saved copy is a sound ledger, so only the font folder was looked at.
+    #[ts(type = "number | null")]
+    pub saved_copy_at: Option<i64>,
+    /// Fonts the rebuilt ledger will list as installed by `FontNest`.
+    pub installed: u32,
+    /// How many of those the saved copy did not list: they were found in the font folder, and
+    /// the file itself shows `FontNest` installed it.
+    pub adopted: u32,
+    /// Fonts the saved copy lists that are gone or changed, and so are left out.
+    pub left_out: u32,
+    /// Files in the font folder that carry a `FontNest` name and could not be shown to be its own.
+    pub unproven: u32,
+    /// Set-aside copies the rebuilt ledger will still offer to put back.
+    pub set_aside: u32,
+    /// Set-aside copies the saved copy lists that are gone or changed.
+    pub set_aside_left_out: u32,
+}
+
+/// What rebuilding the font ledger did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/bindings/")]
+pub struct LedgerRebuildReport {
+    /// Fonts the rebuilt ledger lists as installed by `FontNest`.
+    pub installed: u32,
+    /// Set-aside copies it still offers to put back.
+    pub set_aside: u32,
+    /// Whether the session may change managed fonts now. The checks a start makes were made
+    /// again on the rebuilt ledger, so this can still say no, with the reason.
+    pub status: ManagedStorageStatus,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CommandError {
     pub code: &'static str,
@@ -879,12 +923,54 @@ impl CommandError {
             },
             ManagedStorageRecovery::LedgerDamaged => Self {
                 code: "managed_storage_damaged",
-                message: "FontNest's font ledger is damaged, so installing and removing fonts is switched off. Fonts that are already installed stay as they are.",
+                message: "FontNest's font ledger is damaged, so installing and removing fonts is switched off. Fonts that are already installed stay as they are. You can rebuild the ledger in Settings.",
             },
             ManagedStorageRecovery::ManagedFolderUnusable => Self {
                 code: "managed_storage_folder_unusable",
                 message: "FontNest cannot use the folder fonts are installed into, or the one removed fonts are set aside in, so installing and removing fonts is switched off.",
             },
+        }
+    }
+
+    pub const fn invalid_ledger_rebuild_request() -> Self {
+        Self {
+            code: "invalid_ledger_rebuild_request",
+            message: "That is not a rebuild FontNest worked out. Review it again.",
+        }
+    }
+
+    pub const fn ledger_rebuild_not_needed() -> Self {
+        Self {
+            code: "ledger_rebuild_not_needed",
+            message: "FontNest's font ledger is not damaged, so there is nothing to rebuild.",
+        }
+    }
+
+    pub const fn ledger_rebuild_changed() -> Self {
+        Self {
+            code: "ledger_rebuild_changed",
+            message: "The fonts on this computer changed after you reviewed the rebuild. Review it again.",
+        }
+    }
+
+    pub const fn ledger_rebuild_newer_copy() -> Self {
+        Self {
+            code: "ledger_rebuild_newer_copy",
+            message: "A saved copy of the font ledger was written by a newer FontNest. Update FontNest, then rebuild the ledger.",
+        }
+    }
+
+    pub const fn ledger_rebuild_folder_unusable() -> Self {
+        Self {
+            code: "ledger_rebuild_folder_unusable",
+            message: "FontNest cannot use the folder fonts are installed into, or the one removed fonts are set aside in, so it cannot rebuild the font ledger.",
+        }
+    }
+
+    pub const fn ledger_rebuild_failed() -> Self {
+        Self {
+            code: "ledger_rebuild_failed",
+            message: "FontNest could not rebuild its font ledger. No font was changed.",
         }
     }
 

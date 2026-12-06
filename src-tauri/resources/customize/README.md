@@ -258,5 +258,5 @@ working version running and the reason in Settings.
 
 No theme, layout, key or mod can hide or restyle the labels that say whether a font is a system
 font, protected, installed by FontNest, a duplicate or a conflict; the install review; the
-remove, restore and discard confirmations; the read-only notice; the window controls; the reset
-chord; or the way to Settings.
+remove, restore and discard confirmations; the review FontNest shows before it rebuilds a damaged
+font ledger; the read-only notice; the window controls; the reset chord; or the way to Settings.

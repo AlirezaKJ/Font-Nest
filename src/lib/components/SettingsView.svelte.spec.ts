@@ -1,12 +1,15 @@
-import { fireEvent, render, screen, within } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import type { ComponentProps } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { LedgerRebuildPlan } from '$lib/bindings/LedgerRebuildPlan';
 import type { ManagedFontSummary } from '$lib/bindings/ManagedFontSummary';
 import type { QuarantinedFontSummary } from '$lib/bindings/QuarantinedFontSummary';
 import { Customization } from '$lib/customize/store.svelte';
+import { LedgerRebuild } from '$lib/fonts/ledger-rebuild.svelte';
 import type { ManagedAction } from '$lib/fonts/managed-operations.svelte';
+import { ledgerRebuildPlan, rebuildLedger } from '$lib/tauri/commands';
 
 import SettingsView from './SettingsView.svelte';
 
@@ -34,6 +37,21 @@ function setAside(displayName: string): QuarantinedFontSummary {
 	};
 }
 
+vi.mock('$lib/tauri/commands', async (original) => ({
+	...(await original<typeof import('$lib/tauri/commands')>()),
+	ledgerRebuildPlan: vi.fn(),
+	rebuildLedger: vi.fn()
+}));
+
+/** A rebuild with nothing behind it, for the views that never ask for one. */
+function idleRebuild() {
+	return new LedgerRebuild({
+		toast: vi.fn(),
+		refreshStorage: vi.fn(async () => {}),
+		refreshCatalogue: vi.fn(async () => {})
+	});
+}
+
 function mount(overrides: Partial<ComponentProps<typeof SettingsView>> = {}) {
 	const spies = { onRemove: vi.fn(), onRestore: vi.fn(), onDiscard: vi.fn() };
 	render(SettingsView, {
@@ -54,6 +72,8 @@ function mount(overrides: Partial<ComponentProps<typeof SettingsView>> = {}) {
 		},
 		pending: new SvelteMap<string, ManagedAction>(),
 		problems: new SvelteMap<string, string>(),
+		ledgerDamaged: false,
+		rebuild: idleRebuild(),
 		customization: new Customization(),
 		bindings: [],
 		onToast: vi.fn(),
@@ -185,5 +205,146 @@ describe('Quick install', () => {
 
 		expect(screen.queryByText(/after you review and confirm them/)).toBeNull();
 		expect(screen.getByText(/skips the review, never the checks/)).toBeTruthy();
+	});
+});
+
+/**
+ * A damaged ledger cannot be listed, so the list makes way for the one thing that can be done
+ * about it. Nothing is rebuilt until the person has read what the new ledger would record.
+ */
+describe('a damaged font ledger', () => {
+	const PLAN: LedgerRebuildPlan = {
+		planId: 'rebuild:0123456789abcdef0123456789abcdef',
+		savedCopyAt: null,
+		installed: 2,
+		adopted: 2,
+		leftOut: 0,
+		unproven: 1,
+		setAside: 0,
+		setAsideLeftOut: 0
+	};
+
+	function damaged() {
+		const host = {
+			toast: vi.fn(),
+			refreshStorage: vi.fn(async () => {}),
+			refreshCatalogue: vi.fn(async () => {})
+		};
+		mount({
+			ledgerDamaged: true,
+			rebuild: new LedgerRebuild(host),
+			inventory: { installed: [], quarantined: [] }
+		});
+		return host;
+	}
+
+	beforeEach(() => {
+		vi.mocked(ledgerRebuildPlan).mockReset();
+		vi.mocked(rebuildLedger).mockReset();
+	});
+
+	it('says the fonts are untouched instead of saying none are installed', () => {
+		damaged();
+
+		expect(screen.getByText(/That ledger is damaged/)).toBeTruthy();
+		expect(
+			screen.getByText('The fonts themselves are untouched and keep working.')
+		).toBeTruthy();
+		expect(screen.queryByText(/has not installed any fonts/)).toBeNull();
+		// The way to rebuild is not the first thing offered.
+		expect(screen.queryByRole('button', { name: 'Rebuild the font ledger' })).toBeNull();
+	});
+
+	it('shows what a rebuild would record before offering to do it', async () => {
+		damaged();
+		vi.mocked(ledgerRebuildPlan).mockResolvedValue(PLAN);
+
+		await fireEvent.click(
+			screen.getByRole('button', { name: 'See what a rebuild would record' })
+		);
+
+		const review = await screen.findByRole('group', { name: 'What a rebuild would record' });
+		expect(within(review).getByText(/starts from your font folder alone/)).toBeTruthy();
+		expect(
+			within(review).getByText('2 fonts will be listed as installed by FontNest.')
+		).toBeTruthy();
+		expect(within(review).getByText(/could not be shown to be FontNest’s/)).toBeTruthy();
+		expect(within(review).getByText(/The damaged ledger is kept, untouched/)).toBeTruthy();
+		expect(rebuildLedger).not.toHaveBeenCalled();
+		// The review takes the place of the button that asked for it, so focus goes with it, and
+		// it does not land on the button that rebuilds.
+		expect(document.activeElement).toBe(review);
+	});
+
+	it('rebuilds only what was reviewed, and only when asked', async () => {
+		const host = damaged();
+		vi.mocked(ledgerRebuildPlan).mockResolvedValue(PLAN);
+		vi.mocked(rebuildLedger).mockResolvedValue({
+			installed: 2,
+			setAside: 0,
+			status: {
+				writable: true,
+				reason: null,
+				recoveredOperations: 0,
+				quarantinedOperations: 0
+			}
+		});
+		await fireEvent.click(
+			screen.getByRole('button', { name: 'See what a rebuild would record' })
+		);
+
+		await fireEvent.click(
+			await screen.findByRole('button', { name: 'Rebuild the font ledger' })
+		);
+
+		await waitFor(() => expect(host.refreshCatalogue).toHaveBeenCalled());
+		expect(rebuildLedger).toHaveBeenCalledWith(PLAN.planId);
+		expect(host.toast).toHaveBeenCalledWith(
+			'The font ledger was rebuilt and lists 2 fonts. Installing and removing fonts work again.',
+			'success'
+		);
+	});
+
+	it('puts the review away on Not now and gives the button its focus back', async () => {
+		damaged();
+		vi.mocked(ledgerRebuildPlan).mockResolvedValue(PLAN);
+		await fireEvent.click(
+			screen.getByRole('button', { name: 'See what a rebuild would record' })
+		);
+
+		await fireEvent.click(await screen.findByRole('button', { name: 'Not now' }));
+
+		const again = await screen.findByRole('button', {
+			name: 'See what a rebuild would record'
+		});
+		expect(screen.queryByRole('group', { name: 'What a rebuild would record' })).toBeNull();
+		expect(rebuildLedger).not.toHaveBeenCalled();
+		expect(document.activeElement).toBe(again);
+	});
+
+	it('says why beside the button when a rebuild is refused', async () => {
+		damaged();
+		vi.mocked(ledgerRebuildPlan).mockRejectedValue({
+			code: 'ledger_rebuild_newer_copy',
+			message:
+				'A saved copy of the font ledger was written by a newer FontNest. Update FontNest, then rebuild the ledger.'
+		});
+
+		await fireEvent.click(
+			screen.getByRole('button', { name: 'See what a rebuild would record' })
+		);
+
+		expect(await screen.findByText(/written by a newer FontNest/)).toBeTruthy();
+		expect(
+			screen.getByRole('button', { name: 'See what a rebuild would record' })
+		).toBeTruthy();
+	});
+
+	it('does not steal focus when Settings opens', () => {
+		damaged();
+
+		expect(document.activeElement).not.toBe(
+			screen.getByRole('button', { name: 'See what a rebuild would record' })
+		);
 	});
 });
