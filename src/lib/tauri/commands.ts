@@ -12,9 +12,11 @@ import type { FontGlyphOutlineRequest } from '$lib/bindings/FontGlyphOutlineRequ
 import type { FontParserJsonEvent } from '$lib/bindings/FontParserJsonEvent';
 import type { FontParserJsonRequest } from '$lib/bindings/FontParserJsonRequest';
 import type { GoogleFontFamilyDetails } from '$lib/bindings/GoogleFontFamilyDetails';
+import type { GoogleFontGlyphOutlineRequest } from '$lib/bindings/GoogleFontGlyphOutlineRequest';
 import type { GoogleFontInstallResult } from '$lib/bindings/GoogleFontInstallResult';
 import type { GoogleFontPage } from '$lib/bindings/GoogleFontPage';
 import type { GoogleFontPageRequest } from '$lib/bindings/GoogleFontPageRequest';
+import type { GoogleFontParserJsonRequest } from '$lib/bindings/GoogleFontParserJsonRequest';
 import type { GoogleFontPreview } from '$lib/bindings/GoogleFontPreview';
 import type { GoogleFontUninstallResult } from '$lib/bindings/GoogleFontUninstallResult';
 import type { ImportOutcome } from '$lib/bindings/ImportOutcome';
@@ -97,6 +99,34 @@ export function getGoogleFontDetails(familyId: string): Promise<GoogleFontFamily
 
 export function prepareGoogleFontPreview(artifactId: string): Promise<GoogleFontPreview> {
 	return invoke<GoogleFontPreview>('prepare_google_font_preview', { artifactId });
+}
+
+/**
+ * Reads the metrics, names, axes and character coverage of a Google Fonts file that is not
+ * installed. Rust fetches and verifies the file, or uses the copy the preview already holds; the
+ * answer has the shape an installed face gives, with the artifact ID where the face ID would be.
+ */
+export function inspectGoogleFontFace(artifactId: string): Promise<FontFaceInspection> {
+	return invoke<FontFaceInspection>('inspect_google_font_face', { artifactId });
+}
+
+export function inspectGoogleFontGlyphOutline(
+	request: GoogleFontGlyphOutlineRequest
+): Promise<FontGlyphOutline> {
+	return invoke<FontGlyphOutline>('inspect_google_font_glyph_outline', { request });
+}
+
+/**
+ * Streams the parser snapshot of a Google Fonts file that is not installed, in the same ordered
+ * chunks as an installed face's. It is cancelled with `cancelFontFaceParserExport`.
+ */
+export function exportGoogleFontParserJson(
+	request: GoogleFontParserJsonRequest,
+	onEvent: (event: FontParserJsonEvent) => void
+): Promise<void> {
+	const channel = new Channel<FontParserJsonEvent>();
+	channel.onmessage = onEvent;
+	return invoke<void>('export_google_font_parser_json', { request, onEvent: channel });
 }
 
 /** Whether this session may install, update, or remove managed fonts, and why not when it may not. */

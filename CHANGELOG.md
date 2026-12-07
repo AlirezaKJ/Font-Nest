@@ -69,6 +69,19 @@ a bundled copy when you are offline.
   checked against FontNest's list before anything is installed, and a family that shares its name
   with one already on your computer still stops at the review, which tells you why.
 
+- You can look closely at a font in Discover before you install it. Open a family there and
+  choose Open preview, and it opens in the same inspector your installed fonts use: the type
+  tester, every style, variable axes, the character grid, glyph outlines, metrics, names and the
+  parser export. The family is also saved as a tab in the sidebar next to your library fonts, with
+  its own icon and a "not installed" note so you can tell the two apart, and the tab is still
+  there the next time you open FontNest. To keep a family for later without opening it, press the
+  plus at the end of its row, the same as in your library; the list stays where it is. Each file
+  is downloaded and checked only when the part of
+  the page that needs it comes into view, and nothing is installed by looking. The preview has an
+  Install button of its own, which opens the same review as the one on the row and follows Quick
+  install the same way. Once the family is installed the tab stays as it was, says Installed, and
+  Show in Library takes you to the copy on your computer.
+
 - A damaged font ledger is no longer a dead end. When FontNest finds its record of the fonts it
   installed damaged, Settings offers to rebuild it, and shows you first what the new one would
   list: the fonts from the last copy FontNest saved that are still on this computer exactly as it
@@ -150,6 +163,13 @@ a bundled copy when you are offline.
   time. It used to note the problem in its log and carry on.
 
 ### Fixed
+
+- Discover read a family's ExtraBold and UltraBold styles as plain Bold, so the specimen could be
+  drawn in the wrong cut when you set its weight to 700 or 800. Each style now counts as the
+  weight it is.
+
+- Two notes under the glyph drawing in the inspector showed stray symbols where an ellipsis and a
+  dash should have been. They read properly now.
 
 - A font that lost its Windows registration could not be removed. FontNest refused, saying Windows
   no longer had it registered, and since the file was still sitting in your font folder there was

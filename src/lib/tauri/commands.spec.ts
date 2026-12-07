@@ -5,9 +5,12 @@ import {
 	cancelFontFaceParserExport,
 	checkForAppUpdate,
 	exportFontFaceParserJson,
+	exportGoogleFontParserJson,
 	getGoogleFontDetails,
 	inspectFontFace,
 	inspectFontGlyphOutline,
+	inspectGoogleFontFace,
+	inspectGoogleFontGlyphOutline,
 	installGoogleFont,
 	uninstallGoogleFont,
 	installAppUpdate,
@@ -156,6 +159,50 @@ describe('Google Fonts commands', () => {
 		expect(invoke).toHaveBeenNthCalledWith(2, 'prepare_google_font_preview', {
 			artifactId: 'gf:inter:regular'
 		});
+	});
+
+	// A font that is not installed is named by its artifact ID and nothing else: no path, no
+	// URL and no bytes go to Rust, which fetches and verifies the file itself.
+	it('inspects a file that is not installed through its opaque artifact ID', async () => {
+		const artifactId = 'gf:inter:047c92f6e221';
+		vi.mocked(invoke).mockResolvedValueOnce({ faceId: artifactId });
+		vi.mocked(invoke).mockResolvedValueOnce({ faceId: artifactId, codepoint: 65 });
+
+		await inspectGoogleFontFace(artifactId);
+		await inspectGoogleFontGlyphOutline({
+			artifactId,
+			codepoint: 65,
+			variations: [{ tag: 'wght', value: 650 }]
+		});
+
+		expect(invoke).toHaveBeenNthCalledWith(1, 'inspect_google_font_face', { artifactId });
+		expect(invoke).toHaveBeenNthCalledWith(2, 'inspect_google_font_glyph_outline', {
+			request: { artifactId, codepoint: 65, variations: [{ tag: 'wght', value: 650 }] }
+		});
+	});
+
+	it('streams the parser snapshot of a file that is not installed over a channel', async () => {
+		const artifactId = 'gf:inter:047c92f6e221';
+		const events: unknown[] = [];
+		vi.mocked(invoke).mockImplementation(async (_command, args) => {
+			const channel = (args as { onEvent: { onmessage: (message: unknown) => void } })
+				.onEvent;
+			channel.onmessage({ event: 'chunk', data: { index: 0, text: '{"parser"' } });
+			channel.onmessage({ event: 'finished' });
+		});
+
+		await exportGoogleFontParserJson({ artifactId, exportId: 'export-2' }, (event) =>
+			events.push(event)
+		);
+
+		expect(invoke).toHaveBeenCalledWith('export_google_font_parser_json', {
+			request: { artifactId, exportId: 'export-2' },
+			onEvent: expect.anything()
+		});
+		expect(events).toEqual([
+			{ event: 'chunk', data: { index: 0, text: '{"parser"' } },
+			{ event: 'finished' }
+		]);
 	});
 
 	it('installs only explicitly selected manifest artifacts', async () => {

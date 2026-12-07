@@ -71,20 +71,50 @@ pub struct PreviewStore {
     inner: Arc<Mutex<PreviewStoreInner>>,
 }
 
+/// A registration in the [`PreviewStore`]: the handle the web view fetches it by, and the bytes
+/// behind that handle for a caller that reads them in the backend.
+#[derive(Debug, Clone)]
+pub struct HeldPreview {
+    pub handle: String,
+    pub bytes: Arc<Vec<u8>>,
+}
+
 impl PreviewStore {
     fn insert(&self, bytes: Vec<u8>) -> String {
-        self.register(None, bytes, false)
+        self.register(None, bytes, false).handle
     }
 
     /// Registers bytes that can be requested again under the same `key`, reusing the
-    /// handle already held for that key instead of registering a second copy.
+    /// registration already held for that key instead of making a second copy.
     ///
     /// Provider artifacts are content addressed: the key is the digest that verified the
     /// download, so the same bytes always answer with the same handle and re-previewing a
     /// family the user already looked at costs nothing. Reuse also refreshes the entry, so
     /// a font still being looked at is not the one evicted next.
-    pub fn insert_keyed(&self, key: &str, bytes: Vec<u8>) -> String {
+    pub fn insert_keyed(&self, key: &str, bytes: Vec<u8>) -> HeldPreview {
         self.register(Some(key), bytes, false)
+    }
+
+    /// The registration held under `key`, or `None` once it has been evicted.
+    ///
+    /// Finding it refreshes the entry, the same as registering the bytes again would, so a font
+    /// being inspected glyph by glyph is not the next one evicted.
+    pub fn keyed(&self, key: &str) -> Option<HeldPreview> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let index = inner
+            .entries
+            .iter()
+            .position(|entry| entry.key.as_deref() == Some(key))?;
+        let entry = inner.entries.remove(index)?;
+        let held = HeldPreview {
+            handle: entry.handle.clone(),
+            bytes: Arc::clone(&entry.bytes),
+        };
+        inner.entries.push_back(entry);
+        Some(held)
     }
 
     /// Lets go of every pinned entry whose key is not in `keep`. They stay registered and age out
@@ -101,7 +131,7 @@ impl PreviewStore {
         }
     }
 
-    fn register(&self, key: Option<&str>, bytes: Vec<u8>, pinned: bool) -> String {
+    fn register(&self, key: Option<&str>, bytes: Vec<u8>, pinned: bool) -> HeldPreview {
         let size = bytes.len();
         let mut inner = self
             .inner
@@ -114,18 +144,26 @@ impl PreviewStore {
                 .iter()
                 .position(|entry| entry.key.as_deref() == Some(key));
             if let Some(mut entry) = held.and_then(|index| inner.entries.remove(index)) {
-                let handle = entry.handle.clone();
+                let held = HeldPreview {
+                    handle: entry.handle.clone(),
+                    bytes: Arc::clone(&entry.bytes),
+                };
                 entry.pinned |= pinned;
                 inner.entries.push_back(entry);
-                return handle;
+                return held;
             }
         }
 
-        let handle = generate_handle();
-        inner.entries.push_back(PreviewEntry {
-            handle: handle.clone(),
-            key: key.map(ToOwned::to_owned),
+        // The caller keeps its own reference, so the bytes it was handed stay readable even if
+        // the caps below evict this entry straight away.
+        let held = HeldPreview {
+            handle: generate_handle(),
             bytes: Arc::new(bytes),
+        };
+        inner.entries.push_back(PreviewEntry {
+            handle: held.handle.clone(),
+            key: key.map(ToOwned::to_owned),
+            bytes: Arc::clone(&held.bytes),
             pinned,
         });
         inner.total_bytes = inner.total_bytes.saturating_add(size);
@@ -142,7 +180,7 @@ impl PreviewStore {
             };
             inner.total_bytes = inner.total_bytes.saturating_sub(evicted.bytes.len());
         }
-        handle
+        held
     }
 
     /// Returns the validated bytes for a handle, or `None` for an unknown or
@@ -218,7 +256,7 @@ fn validate_and_store(
 
     let format = sfnt_format(&bytes, is_collection).to_owned();
     let handle = match pinned_key {
-        Some(key) => store.register(Some(key), bytes, true),
+        Some(key) => store.register(Some(key), bytes, true).handle,
         None => store.insert(bytes),
     };
     let preview_family = format!("FontNestPreview-{}", &handle[..16]);
@@ -567,8 +605,15 @@ mod tests {
         let again = store.insert_keyed("sha-of-inter-regular", vec![1_u8; 32]);
         let other = store.insert_keyed("sha-of-inter-italic", vec![2_u8; 32]);
 
-        assert_eq!(first, again, "the same artifact reuses its handle");
-        assert_ne!(first, other);
+        assert_eq!(
+            first.handle, again.handle,
+            "the same artifact reuses its handle"
+        );
+        assert_ne!(first.handle, other.handle);
+        assert!(
+            std::sync::Arc::ptr_eq(&first.bytes, &again.bytes),
+            "and its bytes"
+        );
         let inner = store.inner.lock().expect("registry lock");
         assert_eq!(inner.entries.len(), 2, "no second copy of the same bytes");
     }
@@ -576,13 +621,16 @@ mod tests {
     #[test]
     fn asking_for_a_keyed_preview_again_keeps_it_out_of_the_eviction_queue() {
         let store = PreviewStore::default();
-        let kept = store.insert_keyed("still-on-screen", vec![3_u8; 16]);
+        let kept = store.insert_keyed("still-on-screen", vec![3_u8; 16]).handle;
         for _ in 0..(MAX_PREVIEW_ENTRIES - 1) {
             store.insert(vec![9_u8; 16]);
         }
         // Requesting it again moves it to the newest end, so the fonts registered
         // around it are evicted first.
-        assert_eq!(store.insert_keyed("still-on-screen", vec![3_u8; 16]), kept);
+        assert_eq!(
+            store.insert_keyed("still-on-screen", vec![3_u8; 16]).handle,
+            kept
+        );
         for _ in 0..(MAX_PREVIEW_ENTRIES - 1) {
             store.insert(vec![9_u8; 16]);
         }
@@ -591,6 +639,64 @@ mod tests {
             store.get(&kept).is_some(),
             "a preview that is still being asked for must survive"
         );
+    }
+
+    #[test]
+    fn a_keyed_preview_is_found_by_its_key_with_the_bytes_behind_its_handle() {
+        let store = PreviewStore::default();
+        assert!(store.keyed("sha-of-inter-regular").is_none());
+
+        let registered = store.insert_keyed("sha-of-inter-regular", vec![7_u8; 24]);
+        let found = store
+            .keyed("sha-of-inter-regular")
+            .expect("a registered key is found");
+
+        assert_eq!(found.handle, registered.handle);
+        assert_eq!(found.bytes.as_slice(), [7_u8; 24].as_slice());
+        assert!(
+            store.keyed("sha-of-inter-italic").is_none(),
+            "another artifact's key finds nothing"
+        );
+        // A picked file has no key, so nothing can ask for it by one.
+        store.insert(vec![7_u8; 24]);
+        assert!(store.keyed("").is_none());
+    }
+
+    #[test]
+    fn looking_a_keyed_preview_up_keeps_it_out_of_the_eviction_queue() {
+        let store = PreviewStore::default();
+        let kept = store.insert_keyed("being-inspected", vec![3_u8; 16]).handle;
+        for _ in 0..(MAX_PREVIEW_ENTRIES - 1) {
+            store.insert(vec![9_u8; 16]);
+        }
+        assert!(store.keyed("being-inspected").is_some());
+        for _ in 0..(MAX_PREVIEW_ENTRIES - 1) {
+            store.insert(vec![9_u8; 16]);
+        }
+
+        assert!(
+            store.get(&kept).is_some(),
+            "a font read glyph by glyph must not be evicted between reads"
+        );
+        for _ in 0..MAX_PREVIEW_ENTRIES {
+            store.insert(vec![9_u8; 16]);
+        }
+        assert!(
+            store.keyed("being-inspected").is_none(),
+            "once evicted, the key finds nothing"
+        );
+    }
+
+    #[test]
+    fn bytes_handed_back_outlive_their_eviction() {
+        let store = PreviewStore::default();
+        let held = store.insert_keyed("evicted-while-read", vec![5_u8; 16]);
+        for _ in 0..MAX_PREVIEW_ENTRIES {
+            store.insert(vec![9_u8; 16]);
+        }
+
+        assert!(store.get(&held.handle).is_none());
+        assert_eq!(held.bytes.as_slice(), [5_u8; 16].as_slice());
     }
 
     #[test]

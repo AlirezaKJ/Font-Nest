@@ -10,10 +10,16 @@ export type Preferences = { theme: ThemePreference, density: DensityPreference, 
 /**
  * Whether the catalogue views' controls panel, on the right, is folded down to its rail.
  */
-controlsCollapsed: boolean, pinnedFamilyIds: Array<string>, 
+controlsCollapsed: boolean, 
 /**
- * Whether pressing Install on a Discover row installs the whole family straight away instead
- * of opening the review first. Off until the person turns it on in Settings.
+ * The saved previews, in the order the navigation shows them. Each is an installed family's
+ * ID or a Discover family's; the interface tells them apart by shape and drops any other.
+ */
+pinnedFamilyIds: Array<string>, 
+/**
+ * Whether pressing Install on a Discover row, or in the preview of a Discover family,
+ * installs the whole family straight away instead of opening the review first. Off until
+ * the person turns it on in Settings.
  */
 quickInstall: boolean, 
 /**

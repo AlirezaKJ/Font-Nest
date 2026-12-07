@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{StreamExt, TryStreamExt};
@@ -18,7 +18,7 @@ use crate::font_platform::{
     FontPlatformError, MANAGED_FILE_PREFIX, PlatformInstallation, ValidatedFontMetadata,
     is_occupied, managed_file_name, validate_font,
 };
-use crate::local_fonts::{PreviewStore, preview_url};
+use crate::local_fonts::{HeldPreview, PreviewStore, preview_url};
 use crate::managed_installations::{
     BeginError, ManagedInstallationRecord, ManagedInstallationRepository, OperationKind,
     OperationStep,
@@ -263,6 +263,49 @@ pub async fn prepare_preview(
     cache_dir: &Path,
     preview_store: &PreviewStore,
 ) -> Result<GoogleFontPreview, GoogleFontsError> {
+    let (artifact, held) = held_artifact(artifact_id, cache_dir, preview_store).await?;
+    let font_family = format!("FontNestRemote{}", &artifact.git_blob_sha[..12]);
+
+    Ok(GoogleFontPreview {
+        artifact_id: artifact.id,
+        font_family,
+        preview_url: preview_url(&held.handle),
+    })
+}
+
+/// The verified bytes of a provider artifact, for the backend to read: the inspector's metrics,
+/// names, glyph outlines and parser snapshot of a font that is not installed.
+///
+/// They are the same bytes [`prepare_preview`] registers, verified the same way, so what the
+/// inspector reports about a file is about the file the web view is drawing. Nothing here is
+/// handed to the web view; it gets only what the parser read.
+///
+/// # Errors
+///
+/// `InvalidRequest` for an ID this build's manifest does not list. Otherwise whatever stopped the
+/// download or its verification: `Download`, `Integrity` or `FontValidation`.
+pub async fn artifact_bytes(
+    artifact_id: &str,
+    cache_dir: &Path,
+    preview_store: &PreviewStore,
+) -> Result<Arc<Vec<u8>>, GoogleFontsError> {
+    held_artifact(artifact_id, cache_dir, preview_store)
+        .await
+        .map(|(_, held)| held.bytes)
+}
+
+/// Finds a provider artifact in the bundled manifest and returns it with its verified bytes, held
+/// in the preview store under the digest that verified them.
+///
+/// The store is asked first. An entry is registered under an artifact's digest only here, after
+/// [`cached_font`] has checked the bytes against that digest and parsed them, so one found under
+/// it needs neither a download nor a second read of the cache. That keeps the inspector quick: it
+/// asks about the same file once per glyph the person looks at.
+async fn held_artifact(
+    artifact_id: &str,
+    cache_dir: &Path,
+    preview_store: &PreviewStore,
+) -> Result<(GoogleFontArtifact, HeldPreview), GoogleFontsError> {
     if !is_safe_id(artifact_id) {
         return Err(GoogleFontsError::InvalidRequest);
     }
@@ -274,15 +317,12 @@ pub async fn prepare_preview(
         .find(|artifact| artifact.id == artifact_id)
         .cloned()
         .ok_or(GoogleFontsError::InvalidRequest)?;
+    if let Some(held) = preview_store.keyed(&artifact.git_blob_sha) {
+        return Ok((artifact, held));
+    }
     let downloaded = cached_font(&artifact, cache_dir).await?;
-    let font_family = format!("FontNestRemote{}", &artifact.git_blob_sha[..12]);
-    let handle = preview_store.insert_keyed(&artifact.git_blob_sha, downloaded.bytes);
-
-    Ok(GoogleFontPreview {
-        artifact_id: artifact.id,
-        font_family,
-        preview_url: preview_url(&handle),
-    })
+    let held = preview_store.insert_keyed(&artifact.git_blob_sha, downloaded.bytes);
+    Ok((artifact, held))
 }
 
 /// What an install is waiting to do once everything it needs is on this computer.
@@ -1621,13 +1661,14 @@ mod shipped_manifest_tests {
     use std::collections::{BTreeSet, HashMap, HashSet};
 
     use super::{
-        BUNDLED_MANIFEST, GoogleFontPageRequest, GoogleFontsManifest, MANIFEST_SCHEMA_VERSION,
-        MAX_CATALOGUE_PAGE_SIZE, MAX_INSTALL_ARTIFACTS, MAX_INSTALL_BYTES, PROVIDER_ID,
-        catalogue_page, family_is_variable, is_valid_page_request, manifest_artifact,
-        parse_manifest, selected_artifacts,
+        BUNDLED_MANIFEST, GoogleFontPageRequest, GoogleFontsError, GoogleFontsManifest,
+        MANIFEST_SCHEMA_VERSION, MAX_CATALOGUE_PAGE_SIZE, MAX_INSTALL_ARTIFACTS, MAX_INSTALL_BYTES,
+        PROVIDER_ID, artifact_bytes, catalogue_page, family_is_variable, is_valid_page_request,
+        manifest_artifact, parse_manifest, selected_artifacts,
     };
     use crate::dto::GoogleFontPageRequest as GoogleFontPageRequestDto;
     use crate::font_platform::managed_file_name;
+    use crate::local_fonts::PreviewStore;
     use crate::managed_ownership::ProviderArtifact;
 
     /// A snapshot that lost most of its catalogue is a broken refresh, not a smaller Google Fonts.
@@ -1704,6 +1745,69 @@ mod shipped_manifest_tests {
                 .flat_map(|family| &family.artifacts)
                 .all(|artifact| u32::try_from(artifact.size_bytes).is_ok())
         );
+    }
+
+    // A saved preview is kept by its family ID, in the same list as the installed families'
+    // (`family:<32 hex>`), and the interface tells the two apart by the shape of the ID. So every
+    // shipped family has to carry the provider's prefix, and none may look like a catalogue ID.
+    #[test]
+    fn every_shipped_family_id_is_recognisably_a_google_fonts_id() {
+        for family in &shipped().families {
+            assert!(
+                family
+                    .id
+                    .strip_prefix("gf:")
+                    .is_some_and(|slug| !slug.is_empty() && !slug.contains(':')),
+                "{} is not `gf:<slug>`",
+                family.id
+            );
+        }
+    }
+
+    // The inspector asks about the same file once for its tables and again for every glyph the
+    // person looks at. A file the preview store already holds is answered from there: this runs
+    // with no cache folder and must not reach for the network.
+    #[test]
+    fn a_held_artifact_is_read_from_the_preview_store() {
+        let manifest = shipped();
+        let artifact = &manifest.families[0].artifacts[0];
+        let store = PreviewStore::default();
+        let held = store.insert_keyed(&artifact.git_blob_sha, b"verified earlier".to_vec());
+        let nowhere = tempfile::tempdir().expect("a folder");
+
+        let bytes = tauri::async_runtime::block_on(artifact_bytes(
+            &artifact.id,
+            &nowhere.path().join("never-created"),
+            &store,
+        ))
+        .expect("the held bytes");
+
+        assert!(std::sync::Arc::ptr_eq(&bytes, &held.bytes));
+        assert!(!nowhere.path().join("never-created").exists());
+    }
+
+    #[test]
+    fn an_artifact_the_manifest_does_not_list_is_refused_before_anything_is_fetched() {
+        let store = PreviewStore::default();
+        let nowhere = tempfile::tempdir().expect("a folder");
+
+        for artifact_id in [
+            "",
+            "gf:inter:000000000000",
+            "gf:no-such-family:0123456789ab",
+            "../secret",
+            "C:\\Windows\\Fonts\\arial.ttf",
+            "face:0123456789abcdef0123456789abcdef",
+        ] {
+            let refused =
+                tauri::async_runtime::block_on(artifact_bytes(artifact_id, nowhere.path(), &store))
+                    .expect_err("an unknown artifact");
+
+            assert!(
+                matches!(refused, GoogleFontsError::InvalidRequest),
+                "{artifact_id:?} was not refused as an invalid request"
+            );
+        }
     }
 
     #[test]

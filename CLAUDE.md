@@ -46,7 +46,9 @@ code does not meet them yet.
     before anything parses them. The Google Fonts API key is build-time only and never ships.
 12. Face-exact surfaces (glyphs, character grid, metrics) render under the synthetic family name
     the backend returned for that preview, never the installed family name, so a duplicate or a
-    system fallback can't stand in for the selected face.
+    system fallback can't stand in for the selected face. A Discover family is not installed, so
+    its preview draws every surface that way: each file under its own synthetic name, with
+    `font-synthesis: none`, and nothing by the family's name.
 13. Durable state is Rust-owned and versioned, in the app data folder (`fontnest.sqlite3`,
     `preferences.json`, `window-state.json`); JSON is written through a temp file and a rename.
     A document or ledger a newer build wrote is never written over (`versioned_document`).
@@ -80,10 +82,11 @@ code does not meet them yet.
     an entry that names a file, registration or set-aside copy an open entry still holds. A request
     made twice is not an error, and Put back and Delete act only on the exact copy they name
     (`copyId`).
-22. Only the person's own press of Install on a Discover row skips the install review, and only
-    while they have Quick install on in Settings. No command, key, palette entry or mod reaches
-    that path, and it never skips a check: the files are verified (invariant 11) and the install
-    journaled (invariant 6) exactly as after the review.
+22. Only the person's own press of Install, on a Discover row or in the preview of a Discover
+    family, skips the install review, and only while they have Quick install on in Settings. No
+    command, key, palette entry or mod reaches that path, and it never skips a check: the files
+    are verified (invariant 11) and the install journaled (invariant 6) exactly as after the
+    review.
 23. A session may change managed fonts only after startup has, in this order, taken the writer
     lock, put in place a rebuilt ledger an earlier run confirmed and did not finish
     (`ledger_rebuild::finish_staged`), verified the ledger (`integrity_check`,

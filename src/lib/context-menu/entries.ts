@@ -10,7 +10,10 @@ export function cssFontStack(familyName: string): string {
 }
 
 /** The full rule for one face: family, weight, and posture together. */
-export function cssFaceDeclaration(familyName: string, face: FontFaceSummary): string {
+export function cssFaceDeclaration(
+	familyName: string,
+	face: Pick<FontFaceSummary, 'weight' | 'style'>
+): string {
 	const style = face.style === 'normal' ? 'normal' : face.style;
 	return [
 		`font-family: "${escapeCssString(familyName)}";`,
@@ -148,24 +151,35 @@ export function familyContextMenu(options: FamilyMenuOptions): ContextMenuReques
 
 export type FaceMenuOptions = {
 	familyName: string;
-	face: FontFaceSummary;
+	face: Pick<
+		FontFaceSummary,
+		'postScriptName' | 'styleName' | 'style' | 'weight' | 'format' | 'fileName'
+	>;
 	native: boolean;
-	onRevealFile: () => void;
-	onCopyFilePath: () => void;
+	/**
+	 * Left out for a face that is not a file on this computer, such as one still in the
+	 * Discover catalogue: there is nothing to show in a file manager and no path to copy.
+	 */
+	onRevealFile?: () => void;
+	onCopyFilePath?: () => void;
 	onCopy: CopyHandler;
 };
 
 export function faceContextMenu(options: FaceMenuOptions): ContextMenuRequest {
-	const { face } = options;
-	const entries: ContextMenuEntry[] = [
-		{
+	const { face, onRevealFile, onCopyFilePath } = options;
+	const entries: ContextMenuEntry[] = [];
+	// The catalogue does not carry a PostScript name, so a face read from it has none to copy.
+	if (face.postScriptName) {
+		entries.push({
 			kind: 'action',
 			id: 'copy-postscript',
 			label: 'Copy PostScript name',
 			icon: 'copy',
 			hint: face.postScriptName,
 			run: () => options.onCopy('PostScript name', face.postScriptName)
-		},
+		});
+	}
+	entries.push(
 		{
 			kind: 'action',
 			id: 'copy-style',
@@ -189,9 +203,9 @@ export function faceContextMenu(options: FaceMenuOptions): ContextMenuRequest {
 			hint: face.fileName,
 			run: () => options.onCopy('File name', face.fileName)
 		}
-	];
+	);
 
-	if (options.native) {
+	if (options.native && onRevealFile && onCopyFilePath) {
 		entries.push({ kind: 'separator', id: 'file-rule' });
 		entries.push(
 			{
@@ -199,14 +213,14 @@ export function faceContextMenu(options: FaceMenuOptions): ContextMenuRequest {
 				id: 'reveal',
 				label: 'Show in file manager',
 				icon: 'folder',
-				run: options.onRevealFile
+				run: onRevealFile
 			},
 			{
 				kind: 'action',
 				id: 'copy-path',
 				label: 'Copy file path',
 				icon: 'copy',
-				run: options.onCopyFilePath
+				run: onCopyFilePath
 			}
 		);
 	}
@@ -224,23 +238,47 @@ export type DiscoverFamilyMenuOptions = {
 	license: string;
 	installed: boolean;
 	expanded: boolean;
+	/** Whether the family is already among the saved previews in the sidebar. */
+	saved: boolean;
 	onToggleExpanded: () => void;
+	onOpenPreview: () => void;
+	onClosePreview: () => void;
 	onUseAsPreviewText: () => void;
 	onCopy: CopyHandler;
 };
 
 export function discoverFamilyContextMenu(options: DiscoverFamilyMenuOptions): ContextMenuRequest {
+	const entries: ContextMenuEntry[] = [
+		{
+			kind: 'action',
+			id: 'toggle',
+			label: options.expanded ? 'Close details' : 'Open family',
+			icon: 'chevron',
+			run: options.onToggleExpanded
+		},
+		{
+			kind: 'action',
+			id: 'preview',
+			label: options.saved ? 'Open saved preview' : 'Save and preview',
+			icon: 'bookmark',
+			run: options.onOpenPreview
+		}
+	];
+	if (options.saved) {
+		entries.push({
+			kind: 'action',
+			id: 'close-preview',
+			label: 'Remove from saved previews',
+			icon: 'close',
+			run: options.onClosePreview
+		});
+	}
+
 	return {
 		title: options.familyName,
 		subtitle: options.installed ? 'Managed by FontNest' : `${options.category} · available`,
 		entries: tidyEntries([
-			{
-				kind: 'action',
-				id: 'toggle',
-				label: options.expanded ? 'Close details' : 'Open family',
-				icon: 'chevron',
-				run: options.onToggleExpanded
-			},
+			...entries,
 			{ kind: 'separator', id: 'copy-rule' },
 			{
 				kind: 'action',
@@ -278,6 +316,12 @@ export function discoverFamilyContextMenu(options: DiscoverFamilyMenuOptions): C
 export type SavedPreviewMenuOptions = {
 	familyName: string;
 	active: boolean;
+	/**
+	 * Says where a preview of a Discover family stands, since its tab looks like any other:
+	 * `available` while it is only in the catalogue, `installed` once FontNest has installed it.
+	 * Left out for a family from the library, which is installed by definition.
+	 */
+	catalogue?: 'available' | 'installed';
 	onOpen: () => void;
 	onClose: () => void;
 	onCopy: CopyHandler;
@@ -286,7 +330,12 @@ export type SavedPreviewMenuOptions = {
 export function savedPreviewContextMenu(options: SavedPreviewMenuOptions): ContextMenuRequest {
 	return {
 		title: options.familyName,
-		subtitle: 'Saved preview',
+		subtitle:
+			options.catalogue === 'available'
+				? 'Saved preview · Google Fonts, not installed'
+				: options.catalogue === 'installed'
+					? 'Saved preview · Google Fonts, installed'
+					: 'Saved preview',
 		entries: tidyEntries([
 			{
 				kind: 'action',

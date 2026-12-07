@@ -7,10 +7,12 @@ import {
 	cssCharacterEscape,
 	cssFaceDeclaration,
 	cssFontStack,
+	discoverFamilyContextMenu,
 	faceContextMenu,
 	familyContextMenu,
 	glyphContextMenu,
-	htmlCharacterReference
+	htmlCharacterReference,
+	savedPreviewContextMenu
 } from './entries';
 import { isAction, tidyEntries, type ContextMenuEntry } from './types';
 
@@ -142,6 +144,68 @@ describe('face context menu', () => {
 			'copy-declaration',
 			'copy-file-name'
 		]);
+	});
+
+	// A Discover file is not on this computer: there is no path to hand out and nothing to show
+	// in a file manager, and the catalogue does not carry its PostScript name.
+	it('offers nothing about a file on disk for a face that is not installed', () => {
+		const ids = actionIds(
+			faceContextMenu({
+				familyName: 'Inter',
+				face: { ...FACE, postScriptName: '', fileName: 'Inter[opsz,wght].ttf' },
+				native: true,
+				onCopy: noop
+			}).entries
+		);
+
+		expect(ids).toEqual(['copy-style', 'copy-declaration', 'copy-file-name']);
+	});
+});
+
+describe('Discover family context menu', () => {
+	function discoverOptions(saved: boolean) {
+		return {
+			familyName: 'Inter',
+			category: 'Sans serif',
+			license: 'OFL-1.1',
+			installed: false,
+			expanded: false,
+			saved,
+			onToggleExpanded: noop,
+			onOpenPreview: noop,
+			onClosePreview: noop,
+			onUseAsPreviewText: noop,
+			onCopy: noop
+		};
+	}
+
+	it('opens the preview, and offers to remove it only once it is saved', () => {
+		const fresh = discoverFamilyContextMenu(discoverOptions(false));
+		const saved = discoverFamilyContextMenu(discoverOptions(true));
+
+		expect(actionIds(fresh.entries).slice(0, 2)).toEqual(['toggle', 'preview']);
+		expect(actionIds(fresh.entries)).not.toContain('close-preview');
+		expect(actionIds(saved.entries)).toContain('close-preview');
+	});
+});
+
+describe('saved preview context menu', () => {
+	function subtitle(catalogue?: 'available' | 'installed') {
+		return savedPreviewContextMenu({
+			familyName: 'Inter',
+			active: false,
+			catalogue,
+			onOpen: noop,
+			onClose: noop,
+			onCopy: noop
+		}).subtitle;
+	}
+
+	// The tab looks like any other, so the menu says in words whether the font is installed.
+	it('says whether a Discover family is installed', () => {
+		expect(subtitle()).toBe('Saved preview');
+		expect(subtitle('available')).toBe('Saved preview · Google Fonts, not installed');
+		expect(subtitle('installed')).toBe('Saved preview · Google Fonts, installed');
 	});
 });
 

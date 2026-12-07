@@ -9,9 +9,10 @@ Keep it current. If you change something fundamental, update this file and the I
 the same change (see `CLAUDE.md`). If you find it disagreeing with the code, fix whichever is
 wrong.
 
-Last checked against the code: 2026-12-06 for managed fonts (install, import, removal, the ledger,
-its saved copies and rebuilding it, read-only mode and startup recovery), 2026-12-05 for Discover,
-2026-11-30 for the catalogue scan, 2026-11-27 for the rest (v0.1.5, with customization).
+Last checked against the code: 2026-12-07 for Discover, the inspector and saved previews,
+2026-12-06 for managed fonts (install, import, removal, the ledger, its saved copies and rebuilding
+it, read-only mode and startup recovery), 2026-11-30 for the catalogue scan, 2026-11-27 for the
+rest (v0.1.5, with customization).
 
 ## The shape
 
@@ -45,8 +46,9 @@ Two halves with one boundary between them:
 ### Adding a command
 
 1. Implement it in `commands.rs`. Start with `ensure_trusted_window(&window)?`, then validate
-   every argument (`validate_face_id`, `validate_export_id`, `google_fonts::is_safe_id`,
-   `google_fonts::is_valid_page_request`, `preferences::session_is_within_bounds`, and so on).
+   every argument (`validate_face_id`, `validate_artifact_id`, `validate_export_id`,
+   `validate_glyph_selection`, `google_fonts::is_safe_id`, `google_fonts::is_valid_page_request`,
+   `preferences::session_is_within_bounds`, and so on).
    If it mutates managed fonts, call `ManagedStorage::ensure_writable()` next and do the work
    through `run_managed_operation`, which waits for the command's turn (see One operation at a
    time). The test `every_command_that_changes_managed_fonts_waits_for_its_turn` lists the commands
@@ -95,6 +97,13 @@ The web view names things by opaque ID, never by path:
 | `rebuild:<32 hex>`         | `ledger_rebuild::is_plan_id`, a digest of a plan | compared to the plan worked out again |
 | Export IDs                 | alphanumeric or `-`, at most 64 chars            | never touch the filesystem            |
 
+A Google family ID is `gf:<slug>` and an artifact ID is `gf:<slug>:<12 hex>`. The inspector names
+a file that is not installed by its artifact ID, in the place an installed face's `face:` ID would
+go, and Rust answers with the artifact ID standing where the face ID would. A saved preview holds a
+family ID of either kind; the frontend tells them apart by shape (`isDiscoverFamilyId` in
+`src/lib/discover/family-ids.ts`, the characters and length `is_safe_id` accepts, with no second
+colon), and Rust checks each one again when a command names it.
+
 Paths cross in exactly these places:
 
 - **In**, from a file dialog the person used: `validate_font_file` (preview a picked file),
@@ -117,6 +126,22 @@ a URL on the `fontnest-preview` protocol (`http://fontnest-preview.localhost/<ha
 | Picked local file | `validate_font_file(path)`    | must be a file, 64 MiB cap, then `validate_and_register`                                                                                  |
 | Google preview    | `prepare_google_font_preview` | artifact must be in the manifest; bytes from cache or download must match its size and Git blob hash; then `font_platform::validate_font` |
 
+A font that is not installed is also read in the backend, for the inspector. The bytes never
+cross: only what the parser read does, in the shapes an installed face answers with.
+
+| Command                                      | Reads                                                         |
+| -------------------------------------------- | ------------------------------------------------------------- |
+| `inspect_google_font_face(artifactId)`       | metrics, names, axes and character coverage                   |
+| `inspect_google_font_glyph_outline(request)` | one glyph's outline at the axis values asked for              |
+| `export_google_font_parser_json(request)`    | the bounded parser snapshot, streamed and cancellable as ever |
+
+All three get their bytes from `google_fonts::artifact_bytes`, which is the read
+`prepare_google_font_preview` makes (`held_artifact`): the artifact must be in the manifest, and
+the bytes come from the preview store if it holds them under the artifact's Git blob digest, else
+from the cache or a download that matched the manifest's size and digest and then parsed. An entry
+is registered under that digest only after that check, so finding one needs no second
+verification, and what the inspector reports is about the file the web view is drawing.
+
 - `validate_and_register` rejects a whole collection if any face fails: every face must parse,
   have glyphs, and carry family and PostScript names.
 - `serve_preview_bytes` (`lib.rs`) answers 404 to any handle that is not 40 hex chars or is
@@ -124,12 +149,25 @@ a URL on the `fontnest-preview` protocol (`http://fontnest-preview.localhost/<ha
 - The store holds at most 24 entries / 192 MiB and evicts the oldest. Fonts a theme draws the
   interface in are registered with `validate_and_register_pinned`; eviction skips them until
   `unpin_except` lets them go when the theme changes. Google previews are keyed by
-  their Git blob digest, so asking twice reuses the same entry.
+  their Git blob digest, so asking twice reuses the same entry, and `PreviewStore::keyed` hands the
+  backend the bytes held under a digest (reading an entry refreshes it, so a font being inspected
+  glyph by glyph is not the next one evicted).
 - Each registration gets a synthetic family name (`FontNestPreview-<hex>` for local and installed,
   `FontNestRemote<hex>` for Google). Face-exact surfaces (glyphs, character grid, metrics) render
   under that name so the OS can never pick a duplicate installed family or fall back to a system
-  font. The type tester and weight rows use the installed family name on purpose, because they
-  compare cuts across a family.
+  font. For an installed family the type tester and weight rows use the installed family name on
+  purpose, because they compare cuts across a family. A variable installed family is the
+  exception: its tester draws through the loaded file, the only way its axes interpolate.
+- A Discover family has no installed name to draw by, so every surface of its inspector is drawn
+  from its own files: the tester, the title, the weight rows and specimen templates as well as the
+  face-exact ones. `FaceFonts` (`src/lib/inspector/face-fonts.svelte.ts`) loads each file under
+  the synthetic name Rust returned for it, three at a time, and only when a part of the page is
+  about to draw it; nothing is fetched for a saved tab until it is opened. For a static family the
+  tester picks the upright file nearest the chosen weight (`nearestFace`), and a variable family
+  draws through its one file. Either way it draws with `font-synthesis: none`, so the web view
+  cannot fake a bold or an italic the family does not ship, and a surface whose file has not
+  arrived is held back rather than shown in a fallback font. Closing the page releases every face
+  it loaded. The browser dev build has no files to load and draws by name.
 - On the frontend, `src/lib/fonts/local-fonts.ts` reference-counts `FontFace` objects and removes
   them when the last holder lets go. `session-fonts.ts` registers newly installed Google fonts
   under their real family name for the current session, so Library shows them without a restart.
@@ -157,7 +195,9 @@ a URL on the `fontnest-preview` protocol (`http://fontnest-preview.localhost/<ha
 - `font_variations.rs` detects variable faces cheaply from the `fvar` table entry.
 - `font_inspection.rs` produces metrics, glyph outlines, and the parser JSON export. The export is
   bounded: over 4 MiB it is rebuilt without per-glyph and per-codepoint arrays rather than cut, and
-  at most 8 exports run at once, each cancellable.
+  at most 8 exports run at once, each cancellable. It reads bytes and a face index and knows
+  nothing about where they came from, so the same code answers for an installed face and for a
+  verified Google Fonts file (see Font bytes to the screen).
 
 ## Managed fonts: install, remove, restore
 
@@ -554,6 +594,7 @@ confirmation in Settings (`SettingsView`, driven by `LedgerRebuild` in
 | Library search, filters, sort, specimen, display limit                                                                                               | Frontend    | `LibrarySettings` (`src/lib/library/settings.svelte.ts`), saved through the session |
 | Discover filters and sort                                                                                                                            | Frontend    | local to `DiscoverView`, not saved                                                  |
 | Discover search (the title bar's box searches whichever catalogue is on screen)                                                                      | Frontend    | `discoverSearch` in `+page.svelte`, passed to `DiscoverView`, not saved             |
+| Which Discover family the inspector has open, and each saved Discover tab's name and whether it is installed                                         | Frontend    | `discoverPreviewId` and `discoverPins` in `+page.svelte`, not saved                 |
 | Current view, selection, toasts, import review, inventory                                                                                            | Frontend    | `src/routes/+page.svelte`                                                           |
 | Which managed operation has the turn                                                                                                                 | Rust memory | `OperationQueue` in `ManagedStorage`                                                |
 | Which managed fonts are busy in Settings, and why one could not be changed                                                                           | Frontend    | `ManagedOperations` (`src/lib/fonts/managed-operations.svelte.ts`), not saved       |
@@ -574,6 +615,11 @@ dev build keeps its throwaway settings there.
   field has a serde default, and Rust bounds what it hands back (2,000-character specimen, 500
   pins). An unparseable file is moved to `preferences.json.unreadable` and defaults take over. An
   older version loads normally and the next save writes it forward.
+- `pinnedFamilyIds` is the saved previews, in the order the navigation shows them. It holds
+  installed family IDs and Discover family IDs side by side, so saving a Discover family added no
+  field and no new store. The frontend keeps only entries shaped like one or the other
+  (`isSavedPreviewId` in `+page.svelte`). An entry whose family is gone (uninstalled, or no longer
+  in the bundled catalogue) keeps its place in the list and shows no tab.
 - A document from a newer build belongs to that build. `versioned_document` reads only its
   `version` stamp, before the rest is parsed, so a shape this build cannot read is still
   recognized and never moved aside. `preferences::load` then reports `NewerVersion` with defaults,
@@ -624,7 +670,7 @@ The design and its reasoning are in `docs/CUSTOMIZATION.md`; the guide people re
 - **Keys and commands.** `customize_keys::CommandId` is the one list of commands. The frontend maps
   each to a handler in `+page.svelte` (`commandHandlers`); keys, the command palette
   (`CommandPalette.svelte`) and mod requests all go through it. Nothing in it installs a font
-  straight away; see the Discover row in Frontend shell. `chordFromEvent`
+  straight away; see Quick install in Frontend shell. `chordFromEvent`
   (`src/lib/customize/keys.ts`) normalizes a key press the same way Rust normalizes `keys.json`.
 - **Mods.** `ModHost` is a handle to the `fontnest-mods` thread. Commands send it jobs over a
   bounded channel and wait for the answer in `spawn_blocking`. Each enabled mod gets a QuickJS
@@ -660,9 +706,44 @@ The design and its reasoning are in `docs/CUSTOMIZATION.md`; the guide people re
   artifact ID of the family, and Rust leaves out what the ledger already has. A family whose name
   is in the installed catalogue opens the review either way, and the review says why. The row's
   state (`installing`, `installed`) is `rowInstalls` in `DiscoverView`, for this visit only.
-- Quick install skips the review, never a check, and only for the person's own press on a row.
-  It is a setting, not customization: no command in `CommandId` installs from Discover, so no key,
-  palette entry or mod can reach it (invariant 22), and invariants 18 and 19 are unchanged.
+- One inspector serves both sources. `FontPreviewView` takes an `InspectedFamily`
+  (`src/lib/inspector/family.ts`): an installed `FontFamilySummary` already is one, and
+  `inspectDiscoverFamily` builds one from a Discover family's details, with a `catalogue` part
+  (provider, licence, subsets, version, download size, how many files are installed) that the
+  view reads to tell the two apart. It asks its questions through a `FaceInspector`
+  (`inspectors.ts`): `installedFaceInspector` calls the face commands, `createGoogleFaceInspector`
+  the Google ones, and lines up every question about a file behind the first one, so drawing a face
+  and reading its tables fetch it once. A Discover family shows no file path, reveal or copy-path
+  action; there is no path to name.
+- A Discover family opens in the inspector from its expanded row (Open preview) or its context
+  menu, which also saves it as a tab. The save button at the end of every Discover row
+  (`toggleDiscoverPinned`) adds or removes the tab without opening anything or moving the list,
+  as the one on a Library row does. `discoverPreviewId` in `+page.svelte` says which one is open;
+  while it is set, the `preview` view draws `DiscoverPreviewView` instead of the installed family,
+  and leaving the view clears it. The session saves `discover` in its place, so a launch never
+  starts by fetching a font. Saved tabs of both kinds are one list in `AppNavigation`, reordered
+  together. A Discover tab's name and whether FontNest has installed it are read from the bundled
+  catalogue and the ledger (`get_google_font_details`) after each scan, never from a download. One
+  that is not installed carries a different icon and says "not installed" in its tooltip and
+  accessible name. Installing does not turn the tab into a Library one: it stays the catalogue
+  copy, the header's chip changes to Installed, and Show in Library searches the library for the
+  family's name.
+- `DiscoverPreviewView` adds the header's Install button, drawn only where installing can work
+  and while some file is not installed. It follows the row's rule exactly: the review opens unless
+  `quickInstall` is on and no installed family has that name, and either way `install_google_font`
+  gets every artifact ID of the family. After it the faces are marked installed in place, so the
+  page keeps the face the person was reading.
+- The install review and the removal confirmation are one component each wherever they appear.
+  `ReviewDialog.svelte` is the fixed surface (title, message, facts, confirm and cancel), and
+  `InstallReviewDialog.svelte` fills it with the install review's wording; Discover's rows, its
+  expanded family and the inspector all open that same dialog. The wording an install shares
+  (`asksBeforeInstalling`, the outcome and read-only notices) is `src/lib/discover/install.ts`.
+- Quick install skips the review, never a check, and only for the person's own press of Install on
+  a row or in a Discover family's preview. It is a setting, not customization: no command in
+  `CommandId` installs from Discover, so no key, palette entry or mod can reach it (invariant 22),
+  and invariants 18 and 19 are unchanged. With a Discover preview open, `view.preview` does
+  nothing, `selection.togglePinned` saves or closes that tab, and a mod is told no family is
+  selected.
 - After an install Discover does not wait for the installed catalogue. It calls `onInstalled` (a
   full rescan) once, in the background, when the last install still running finishes and at least
   one of them changed the computer.
@@ -682,9 +763,12 @@ The design and its reasoning are in `docs/CUSTOMIZATION.md`; the guide people re
 
 `pnpm dev` runs the UI without Tauri. Detection is `'__TAURI_INTERNALS__' in window`, written
 inline wherever it is needed. In that mode the library is `src/lib/catalogue/browser-catalogue.ts`
-(ten sample families with real-format IDs and one faked conflict), Discover uses sample families,
+(ten sample families with real-format IDs and one faked conflict), Discover uses sample families
+(`src/lib/discover/sample-families.ts`, which the Discover inspector and saved tabs read too),
 settings use `localStorage`, the changelog is fetched directly, the updater reports unsupported,
-and metrics, outlines and window controls are disabled. `pnpm desktop` runs the real app.
+and metrics, outlines, installing and window controls are disabled. A Discover family in the
+inspector is drawn by name there, since there are no files to load. `pnpm desktop` runs the real
+app.
 
 ## Module map
 
@@ -693,16 +777,18 @@ and metrics, outlines and window controls are disabled. `pnpm desktop` runs the 
 - `lib.rs`: app wiring, managed state, the `fontnest-preview` handler, command registry, startup.
 - `commands.rs`: the IPC surface, window trust check, argument validation, error mapping.
 - `dto.rs`: IPC types and `CommandError`.
-- `local_fonts.rs`: the preview trust boundary (validation, `PreviewStore`, face extraction, URLs).
+- `local_fonts.rs`: the preview trust boundary (validation, `PreviewStore` and reading back what
+  it holds by key, face extraction, URLs).
 - `catalogue.rs`: fontdb scan, family grouping, face ID to source lookup.
 - `font_identity.rs`: stable opaque IDs.
 - `font_origin.rs`: origin classification (`systemDefault`, `machineInstalled`, `userInstalled`,
   `unknown`).
 - `font_variations.rs`: variable-font detection.
-- `font_inspection.rs`: metrics, outlines, bounded parser export.
+- `font_inspection.rs`: metrics, outlines, bounded parser export, from bytes of either source.
 - `font_platform.rs`: Windows file, registry and GDI steps; stubs elsewhere. The file-only halves
   of an install take the font folder as an argument.
-- `google_fonts.rs`: manifest, paging, verified download and cache, preview, install, uninstall.
+- `google_fonts.rs`: manifest, paging, verified download and cache, preview, the verified bytes
+  the inspector reads (`artifact_bytes`), install, uninstall.
 - `local_import.rs`: import review and local install.
 - `managed_storage.rs`: the startup checks (writer lock, ledger, the font folder and quarantine,
   recovery), the writable gate, the way into the queue, when a copy of the ledger is saved, and
@@ -742,9 +828,11 @@ and metrics, outlines and window controls are disabled. `pnpm desktop` runs the 
 
 - `routes/+page.svelte`: the shell and persistence. `routes/fonts.css`, `layout.css`: interface
   typefaces and global styles.
-- `lib/components/`: views (`LibraryView`, `DiscoverView`, `FontPreviewView`, `ConflictsView`,
-  `SettingsView`, `PatchNotesView`), navigation, title bar, the catalogue controls panel
-  (`CataloguePanel` inside the generic `ViewPanel`), modals, controls.
+- `lib/components/`: views (`LibraryView`, `DiscoverView`, `FontPreviewView`, which is the
+  inspector for both sources, `DiscoverPreviewView`, which loads a Discover family into it and adds
+  Install, `ConflictsView`, `SettingsView`, `PatchNotesView`), navigation, title bar, the catalogue
+  controls panel (`CataloguePanel` inside the generic `ViewPanel`), the review dialogs
+  (`ReviewDialog`, `InstallReviewDialog`), modals, controls.
 - `lib/tauri/commands.ts`: one typed wrapper per command.
 - `lib/bindings/`: generated from Rust.
 - `lib/library/`: library settings, filtering and sorting, specimen helpers.
@@ -754,7 +842,12 @@ and metrics, outlines and window controls are disabled. `pnpm desktop` runs the 
   on them (`managed-operations.svelte.ts`), reviewing and confirming a rebuild of the ledger
   (`ledger-rebuild.svelte.ts`, with its wording in `ledger-rebuild.ts`), weights, origins, parser
   export assembly.
-- `lib/discover/`: preview queue, weight choice, recovery notice.
+- `lib/discover/`: preview queue, weight choice, recovery notice, what an install says and when it
+  asks first (`install.ts`), the shape of a Discover family ID (`family-ids.ts`), the browser
+  build's sample families.
+- `lib/inspector/`: what the inspector is shown (`family.ts`), who answers its questions
+  (`inspectors.ts`), and the files a Discover family's page is drawn in
+  (`face-fonts.svelte.ts`).
 - `lib/release-notes/`: changelog parsing, loading, unseen-release tracking.
 - `lib/app-updater.ts`: the update state machine.
 - `lib/context-menu/`: menu store, action, entries, placement, clipboard.
@@ -785,6 +878,14 @@ and metrics, outlines and window controls are disabled. `pnpm desktop` runs the 
       default binding for focusing search, and the command it runs still focuses search.
     - `window-state.spec.ts`: the minimum size matches `tauri.conf.json`; the window is restored
       before it is shown.
+- The Discover inspector. `DiscoverPreviewView.svelte.spec.ts` holds its Install to the row's
+  rule: the review opens unless Quick install is on and no installed family has the name, and
+  every artifact ID is sent either way. `inspectors.spec.ts` checks that a Discover family asks
+  only the Google commands and gets a name and a protocol URL back, never bytes. In Rust,
+  `every_shipped_family_id_is_recognisably_a_google_fonts_id` keeps the bundled catalogue inside
+  the shape the frontend tells a saved Discover tab by, and
+  `a_held_artifact_is_read_from_the_preview_store` runs with no cache folder to prove a held file
+  is not fetched again.
 - Rust: `pnpm rust:test`. CI runs on `windows-latest` (`.github/workflows/rust.yml`). Some tests
   need `C:\Windows\Fonts\arial.ttf` (and `arialbd.ttf`) and skip elsewhere. `managed_uninstall`
   tests tamper with the SQLite file directly to prove a doctored ledger cannot remove an arbitrary
@@ -853,3 +954,6 @@ Places where the code does not yet meet the rules above. Delete a line when you 
 - A rebuilt ledger starts with an empty `font_identities` table. The IDs are derived, so they do
   not change, but when each font was first seen starts again from the next scan.
 - Nothing prunes `<app data>/ledger-damaged/`. Each rebuild adds one folder holding one ledger.
+- Two requests for the same Google Fonts file that both find it missing each download it. The
+  inspector avoids that for its own questions on the frontend (`createGoogleFaceInspector`), and
+  either download is verified, but Rust does not yet share one fetch between callers.

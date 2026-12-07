@@ -9,14 +9,22 @@
 	import type { GoogleFontFamilySummary } from '$lib/bindings/GoogleFontFamilySummary';
 	import type { GoogleFontInstallResult } from '$lib/bindings/GoogleFontInstallResult';
 	import type { GoogleFontPage } from '$lib/bindings/GoogleFontPage';
-	import type { ManagedStorageRecovery } from '$lib/bindings/ManagedStorageRecovery';
 	import type { ManagedStorageStatus } from '$lib/bindings/ManagedStorageStatus';
 	import { contextMenu } from '$lib/context-menu/action';
 	import { writeClipboardText } from '$lib/context-menu/clipboard';
 	import { discoverFamilyContextMenu } from '$lib/context-menu/entries';
+	import {
+		UNREADABLE_STORAGE_STATUS,
+		asksBeforeInstalling,
+		formatDownloadSize,
+		installBlockedNotice,
+		installOutcomeMessage,
+		livePreviewFailedMessage
+	} from '$lib/discover/install';
 	import { KeyedTaskQueue, pickPreviewEvictionCandidate } from '$lib/discover/preview-queue';
 	import { pickPreviewArtifact } from '$lib/discover/preview-weights';
 	import { managedRecoveryNotice } from '$lib/discover/recovery-notice';
+	import { SAMPLE_FAMILIES, sampleDetails } from '$lib/discover/sample-families';
 	import { removalRefusalNote } from '$lib/fonts/removal-refusals';
 	import {
 		activateInstalledGoogleFont,
@@ -34,6 +42,8 @@
 	import CataloguePanel, { type FilterGroup, type PanelStatus } from './CataloguePanel.svelte';
 	import type { DiscoverFilterOption } from './DiscoverFilterMenu.svelte';
 	import Icon from './Icon.svelte';
+	import InstallReviewDialog from './InstallReviewDialog.svelte';
+	import ReviewDialog from './ReviewDialog.svelte';
 
 	type FilterKey = 'category' | 'subset' | 'technology' | 'availability' | 'sort';
 	type SpecimenMode = 'names' | 'custom';
@@ -50,20 +60,6 @@
 	const WEIGHT_NOTE_LINGER_MS = 2600;
 	const DEFAULT_SORT = 'trending';
 	const SKELETON_ROWS = [0, 1, 2, 3];
-
-	// Why FontNest is running as a read-only catalogue this session. The backend refuses managed
-	// operations in every one of these cases, so Discover explains it up front instead of letting
-	// the refusal arrive as a failed install.
-	const MANAGED_STORAGE_NOTICES: Record<ManagedStorageRecovery, string> = {
-		ledgerUnavailable:
-			'FontNest could not open its font ledger, so installing is off until it recovers',
-		schemaTooNew: 'This font ledger comes from a newer FontNest. Update FontNest to install',
-		locked: 'Another FontNest is already managing fonts on this computer',
-		ledgerDamaged:
-			'The font ledger is damaged, so installing is off. You can rebuild it in Settings',
-		managedFolderUnusable:
-			'FontNest cannot use the folder fonts are installed into or set aside in, so installing is off'
-	};
 
 	const CATEGORY_OPTIONS: DiscoverFilterOption[] = [
 		{ value: 'all', label: 'All categories' },
@@ -103,89 +99,18 @@
 		{ value: 'styles', label: 'Most styles' }
 	];
 
-	const SAMPLE_FAMILIES: GoogleFontFamilySummary[] = [
-		{
-			id: 'gf:inter',
-			family: 'Inter',
-			category: 'sans-serif',
-			subsets: ['latin', 'latin-ext', 'cyrillic'],
-			license: 'OFL-1.1',
-			artifactCount: 2,
-			previewArtifactId: 'gf:inter:preview',
-			variable: true,
-			lastModified: '2026-06-18',
-			installed: true
-		},
-		{
-			id: 'gf:jetbrains-mono',
-			family: 'JetBrains Mono',
-			category: 'monospace',
-			subsets: ['latin', 'latin-ext', 'cyrillic'],
-			license: 'OFL-1.1',
-			artifactCount: 2,
-			previewArtifactId: 'gf:jetbrains-mono:preview',
-			variable: true,
-			lastModified: '2026-05-22',
-			installed: false
-		},
-		{
-			id: 'gf:noto-sans',
-			family: 'Noto Sans',
-			category: 'sans-serif',
-			subsets: ['latin', 'greek', 'cyrillic', 'devanagari'],
-			license: 'OFL-1.1',
-			artifactCount: 4,
-			previewArtifactId: 'gf:noto-sans:preview',
-			variable: true,
-			lastModified: '2026-04-03',
-			installed: false
-		},
-		{
-			id: 'gf:playfair-display',
-			family: 'Playfair Display',
-			category: 'serif',
-			subsets: ['latin', 'latin-ext', 'vietnamese'],
-			license: 'OFL-1.1',
-			artifactCount: 2,
-			previewArtifactId: 'gf:playfair-display:preview',
-			variable: true,
-			lastModified: '2026-03-14',
-			installed: false
-		},
-		{
-			id: 'gf:roboto',
-			family: 'Roboto',
-			category: 'sans-serif',
-			subsets: ['latin', 'greek', 'cyrillic'],
-			license: 'Apache-2.0',
-			artifactCount: 8,
-			previewArtifactId: 'gf:roboto:preview',
-			variable: false,
-			lastModified: '2026-02-11',
-			installed: false
-		},
-		{
-			id: 'gf:source-serif-4',
-			family: 'Source Serif 4',
-			category: 'serif',
-			subsets: ['latin', 'latin-ext', 'vietnamese'],
-			license: 'OFL-1.1',
-			artifactCount: 2,
-			previewArtifactId: 'gf:source-serif-4:preview',
-			variable: true,
-			lastModified: '2026-01-28',
-			installed: false
-		}
-	];
-
 	let {
 		search,
 		onSearch,
 		installedFamilyNames,
+		savedFamilyIds,
 		previewText,
 		onPreviewText,
 		quickInstall,
 		onInstalled,
+		onOpenPreview,
+		onClosePreview,
+		onToggleSaved,
 		onToast,
 		controlsCollapsed,
 		onToggleControls
@@ -194,11 +119,18 @@
 		search: string;
 		onSearch: (value: string) => void;
 		installedFamilyNames: string[];
+		/** The families saved as previews in the sidebar, by ID. */
+		savedFamilyIds: string[];
 		previewText: string;
 		onPreviewText: (value: string) => void;
 		/** Whether Install on a row installs straight away rather than opening the review. */
 		quickInstall: boolean;
 		onInstalled: () => void | Promise<void>;
+		/** Opens the family in the inspector and saves it as a preview in the sidebar. */
+		onOpenPreview: (familyId: string, familyName: string) => void;
+		onClosePreview: (familyId: string) => void;
+		/** Saves the family as a preview in the sidebar, or takes it out. The list stays put. */
+		onToggleSaved: (familyId: string, familyName: string) => void;
 		onToast: (message: string, tone: 'success' | 'error') => void;
 		/** Whether the controls panel on the right is folded to its rail. The route remembers it. */
 		controlsCollapsed: boolean;
@@ -238,8 +170,6 @@
 	let discoverScroll = $state<HTMLElement>();
 	/** The query the list was last loaded for, so a search reloads it once it settles. */
 	let searchedFor: string | null = null;
-	let installDialog = $state<HTMLDialogElement>();
-	let removalDialog = $state<HTMLDialogElement>();
 	let searchTimer: ReturnType<typeof setTimeout> | undefined;
 	let weightTimer: ReturnType<typeof setTimeout> | undefined;
 	let weightNoteTimer: ReturnType<typeof setTimeout> | undefined;
@@ -259,13 +189,9 @@
 	let installsInFlight = 0;
 	let installedSinceRescan = false;
 
-	let installBlockedNotice = $derived(
-		managedStorage && !managedStorage.writable && managedStorage.reason
-			? MANAGED_STORAGE_NOTICES[managedStorage.reason]
-			: ''
-	);
+	let blockedNotice = $derived(installBlockedNotice(managedStorage));
 	let recoveryNotice = $derived(managedRecoveryNotice(managedStorage));
-	let canInstall = $derived(nativeMode && !installBlockedNotice);
+	let canInstall = $derived(nativeMode && !blockedNotice);
 	// The row buttons are drawn only where they can work, like every other control.
 	let rowActions = $derived(canInstall);
 	let localFamilyNames = $derived(
@@ -327,14 +253,7 @@
 					if (!destroyed) managedStorage = status;
 				})
 				.catch(() => {
-					// A status FontNest cannot read is itself a reason not to offer installation.
-					if (!destroyed)
-						managedStorage = {
-							writable: false,
-							reason: 'ledgerUnavailable',
-							recoveredOperations: 0,
-							quarantinedOperations: 0
-						};
+					if (!destroyed) managedStorage = UNREADABLE_STORAGE_STATUS;
 				});
 		}
 		void loadCatalogue(true);
@@ -351,24 +270,6 @@
 		searchedFor = query;
 		if (searchTimer) clearTimeout(searchTimer);
 		searchTimer = setTimeout(() => void loadCatalogue(true), 220);
-	});
-
-	$effect(() => {
-		if (!installDialog) return;
-		if (confirmingInstall && !installDialog.open) {
-			installDialog.showModal();
-		} else if (!confirmingInstall && installDialog.open) {
-			installDialog.close();
-		}
-	});
-
-	$effect(() => {
-		if (!removalDialog) return;
-		if (confirmingRemoval && !removalDialog.open) {
-			removalDialog.showModal();
-		} else if (!confirmingRemoval && removalDialog.open) {
-			removalDialog.close();
-		}
 	});
 
 	$effect(() => {
@@ -784,11 +685,9 @@
 			selectedArtifactIds = [];
 			confirmingInstall = false;
 			onToast(
-				!livePreviewReady
-					? `${result.familyName} was installed, but its live preview could not be activated in this session.`
-					: result.installedArtifactIds.length
-						? `${result.familyName} was installed for your Windows account.`
-						: `${result.familyName} is already managed by FontNest.`,
+				livePreviewReady
+					? installOutcomeMessage(result)
+					: livePreviewFailedMessage(result.familyName),
 				livePreviewReady ? 'success' : 'error'
 			);
 		} catch (error) {
@@ -807,12 +706,12 @@
 	 */
 	async function installFromRow(family: GoogleFontFamilySummary) {
 		if (!canInstall || rowInstalls.has(family.id)) return;
-		if (asksBeforeInstalling(family)) await openInstallReview(family);
+		if (asksFirst(family)) await openInstallReview(family);
 		else await quickInstallFamily(family);
 	}
 
-	function asksBeforeInstalling(family: GoogleFontFamilySummary): boolean {
-		return !quickInstall || localFamilyNames.has(family.family.toLocaleLowerCase());
+	function asksFirst(family: GoogleFontFamilySummary): boolean {
+		return asksBeforeInstalling(quickInstall, family.family, localFamilyNames);
 	}
 
 	async function openInstallReview(family: GoogleFontFamilySummary) {
@@ -845,24 +744,14 @@
 			);
 			changed = result.installedArtifactIds.length > 0;
 			markInstalled(result);
-			onToast(
-				changed
-					? `${result.familyName} was installed for your Windows account.`
-					: `${result.familyName} is already managed by FontNest.`,
-				'success'
-			);
+			onToast(installOutcomeMessage(result), 'success');
 			// The row says Installed as soon as Windows has the font. Drawing it in this window under
 			// its own name follows, and only a failure there is worth interrupting for.
 			const landed = new Set(result.installedArtifactIds);
 			void activateInstalledGoogleFont(
 				result.familyName,
 				artifacts.filter((artifact) => landed.has(artifact.id))
-			).catch(() =>
-				onToast(
-					`${result.familyName} was installed, but its live preview could not be activated in this session.`,
-					'error'
-				)
-			);
+			).catch(() => onToast(livePreviewFailedMessage(result.familyName), 'error'));
 		} catch (error) {
 			rowInstalls.delete(family.id);
 			onToast(
@@ -957,37 +846,6 @@
 		}
 	}
 
-	function sampleDetails(family: GoogleFontFamilySummary): GoogleFontFamilyDetails {
-		return {
-			id: family.id,
-			family: family.family,
-			category: family.category,
-			subsets: family.subsets,
-			license: family.license,
-			lastModified: family.lastModified,
-			version: 'Browser fixture',
-			previewArtifactId: family.previewArtifactId,
-			artifacts: [
-				{
-					id: `${family.id}:regular`,
-					fileName: `${family.family.replaceAll(' ', '')}${family.variable ? '[wght]' : '-Regular'}.ttf`,
-					style: family.variable ? 'Variable' : 'Regular',
-					format: 'TrueType',
-					sizeBytes: 480_000,
-					installed: family.installed
-				},
-				{
-					id: `${family.id}:italic`,
-					fileName: `${family.family.replaceAll(' ', '')}-Italic${family.variable ? '[wght]' : ''}.ttf`,
-					style: family.variable ? 'Variable Italic' : 'Italic',
-					format: 'TrueType',
-					sizeBytes: 510_000,
-					installed: family.installed
-				}
-			]
-		};
-	}
-
 	function optionLabel(options: DiscoverFilterOption[], value: string) {
 		return options.find((option) => option.value === value)?.label ?? value;
 	}
@@ -1006,7 +864,10 @@
 			license: family.license,
 			installed: family.installed,
 			expanded: selectedFamilyId === family.id,
+			saved: savedFamilyIds.includes(family.id),
 			onToggleExpanded: () => void selectFamily(family.id),
+			onOpenPreview: () => onOpenPreview(family.id, family.family),
+			onClosePreview: () => onClosePreview(family.id),
 			onUseAsPreviewText: () => {
 				onPreviewText(family.family);
 				specimenMode = 'custom';
@@ -1022,11 +883,6 @@
 	function commandErrorMessage(error: unknown, fallback: string): string {
 		if (typeof error === 'object' && error && 'message' in error) return String(error.message);
 		return fallback;
-	}
-
-	function formatBytes(bytes: number): string {
-		if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
-		return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 	}
 </script>
 
@@ -1115,10 +971,15 @@
 				<div class="specimen-list" aria-label="Google Fonts families">
 					{#each families as family (family.id)}
 						{@const rowState = rowInstalls.get(family.id)}
+						{@const saved = savedFamilyIds.includes(family.id)}
+						<!-- A family managed before this visit has no Install; its row already
+						     says Managed. -->
+						{@const showsInstall =
+							rowActions && (rowState !== undefined || !family.installed)}
 						<article
 							use:contextMenu={() => familyMenu(family)}
 							class:selected={selectedFamilyId === family.id}
-							class:has-row-action={rowActions}
+							class:has-row-action={showsInstall}
 							class="specimen-entry"
 						>
 							<button
@@ -1189,10 +1050,9 @@
 
 							<!-- Beside the row button rather than inside it, since a button cannot hold
 							     another. One element through every state, so keyboard focus stays on it
-							     while the family installs. A family managed before this visit has
-							     nothing here; its row already says Managed. -->
-							{#if rowActions && (rowState || !family.installed)}
-								{@const asks = !rowState && asksBeforeInstalling(family)}
+							     while the family installs. -->
+							{#if showsInstall}
+								{@const asks = !rowState && asksFirst(family)}
 								<div class="row-action">
 									<button
 										type="button"
@@ -1236,6 +1096,22 @@
 								</div>
 							{/if}
 
+							<!-- The same control a library row has, in the same place. Saving keeps
+							     the list where it is; Open preview is the way into the inspector. -->
+							<button
+								type="button"
+								class:saved
+								class="row-save"
+								aria-pressed={saved}
+								aria-label={saved
+									? `Remove ${family.family} from saved previews`
+									: `Save ${family.family} to previews`}
+								title={saved ? 'Saved to previews' : 'Save to previews'}
+								onclick={() => onToggleSaved(family.id, family.family)}
+							>
+								<Icon name={saved ? 'check' : 'plus'} size={15} />
+							</button>
+
 							{#if selectedFamilyId === family.id}
 								<section
 									id={`family-details-${family.id}`}
@@ -1257,12 +1133,23 @@
 												>
 												<p>{details.subsets.slice(0, 8).join(' · ')}</p>
 											</div>
-											<div class="detail-facts">
-												<span>{details.version}</span>
-												<span>Updated {details.lastModified}</span>
-												{#if localFamilyPresent && !family.installed}<span
-														>Found locally</span
-													>{/if}
+											<div class="detail-side">
+												<div class="detail-facts">
+													<span>{details.version}</span>
+													<span>Updated {details.lastModified}</span>
+													{#if localFamilyPresent && !family.installed}<span
+															>Found locally</span
+														>{/if}
+												</div>
+												<button
+													type="button"
+													class="detail-action"
+													onclick={() =>
+														onOpenPreview(family.id, family.family)}
+												>
+													Open preview
+													<Icon name="chevron" size={14} />
+												</button>
 											</div>
 										</div>
 
@@ -1285,7 +1172,7 @@
 													<small
 														>{artifact.installed
 															? 'Installed'
-															: formatBytes(
+															: formatDownloadSize(
 																	artifact.sizeBytes
 																)}</small
 													>
@@ -1296,13 +1183,13 @@
 										<footer class="install-footer">
 											<div>
 												<strong
-													>{selectedArtifactIds.length} selected · {formatBytes(
+													>{selectedArtifactIds.length} selected · {formatDownloadSize(
 														selectedBytes
 													)}</strong
 												>
-												{#if installBlockedNotice}
+												{#if blockedNotice}
 													<small class="install-blocked"
-														>{installBlockedNotice}</small
+														>{blockedNotice}</small
 													>
 												{:else}
 													<small
@@ -1374,117 +1261,36 @@
 </section>
 
 {#if details}
-	<dialog
-		bind:this={installDialog}
-		class="install-dialog"
-		aria-labelledby="install-dialog-title"
-		onclose={() => (confirmingInstall = false)}
-		oncancel={(event) => {
-			if (installing) event.preventDefault();
-			else confirmingInstall = false;
-		}}
-		onclick={(event) => {
-			if (event.target === installDialog && !installing) confirmingInstall = false;
-		}}
-	>
-		<div class="dialog-icon"><Icon name="font" size={20} /></div>
-		<h2 id="install-dialog-title">Install {details.family}?</h2>
-		<p>
-			FontNest will download and verify {selectedArtifactIds.length}
-			{selectedArtifactIds.length === 1 ? 'file' : 'files'}, then register them for your
-			Windows account.
-		</p>
-		{#if localFamilyPresent && !selectedFamily?.installed}
-			<!-- The reason Quick install stopped to ask, so it is said here, not only in the row. -->
-			<p class="dialog-note">
-				<Icon name="alert" size={15} />
-				<span
-					>A family named {details.family} is already on this computer from another source.
-					Installing adds FontNest’s copy beside it, and apps may pick either one.</span
-				>
-			</p>
-		{/if}
-		<dl>
-			<div>
-				<dt>Source</dt>
-				<dd>Google Fonts</dd>
-			</div>
-			<div>
-				<dt>Licence</dt>
-				<dd>{details.license}</dd>
-			</div>
-			<div>
-				<dt>Scope</dt>
-				<dd>Current user</dd>
-			</div>
-			<div>
-				<dt>Download</dt>
-				<dd>{formatBytes(selectedBytes)}</dd>
-			</div>
-		</dl>
-		<div class="dialog-actions">
-			<button type="button" disabled={installing} onclick={() => (confirmingInstall = false)}
-				>Cancel</button
-			>
-			<button
-				type="button"
-				class="confirm-action"
-				disabled={installing || !canInstall}
-				onclick={confirmInstall}
-			>
-				{installing ? 'Installing securely…' : 'Install font files'}
-			</button>
-		</div>
-	</dialog>
+	<InstallReviewDialog
+		open={confirmingInstall}
+		familyName={details.family}
+		license={details.license}
+		fileCount={selectedArtifactIds.length}
+		downloadBytes={selectedBytes}
+		duplicatesLocalFamily={localFamilyPresent && !selectedFamily?.installed}
+		{installing}
+		{canInstall}
+		onConfirm={() => void confirmInstall()}
+		onCancel={() => (confirmingInstall = false)}
+	/>
 
-	<dialog
-		bind:this={removalDialog}
-		class="install-dialog"
-		aria-labelledby="removal-dialog-title"
-		onclose={() => (confirmingRemoval = false)}
-		oncancel={(event) => {
-			if (removing) event.preventDefault();
-			else confirmingRemoval = false;
-		}}
-		onclick={(event) => {
-			if (event.target === removalDialog && !removing) confirmingRemoval = false;
-		}}
-	>
-		<div class="dialog-icon"><Icon name="font" size={20} /></div>
-		<h2 id="removal-dialog-title">Remove {details.family}?</h2>
-		<p>
-			FontNest will unregister {installedArtifacts.length}
-			{installedArtifacts.length === 1 ? 'file' : 'files'} and move them out of your font folder.
-			Any file it cannot prove it installed is left where it is.
-		</p>
-		<dl>
-			<div>
-				<dt>Scope</dt>
-				<dd>Current user</dd>
-			</div>
-			<div>
-				<dt>Files</dt>
-				<dd>{installedArtifacts.length}</dd>
-			</div>
-			<div>
-				<dt>Kept</dt>
-				<dd>Set aside, not deleted</dd>
-			</div>
-		</dl>
-		<div class="dialog-actions">
-			<button type="button" disabled={removing} onclick={() => (confirmingRemoval = false)}
-				>Cancel</button
-			>
-			<button
-				type="button"
-				class="confirm-action"
-				disabled={removing || !canInstall}
-				onclick={confirmRemoval}
-			>
-				{removing ? 'Removing…' : 'Remove font files'}
-			</button>
-		</div>
-	</dialog>
+	<ReviewDialog
+		open={confirmingRemoval}
+		titleId="removal-dialog-title"
+		title={`Remove ${details.family}?`}
+		message={`FontNest will unregister ${installedArtifacts.length} ${installedArtifacts.length === 1 ? 'file' : 'files'} and move them out of your font folder. Any file it cannot prove it installed is left where it is.`}
+		facts={[
+			{ label: 'Scope', value: 'Current user' },
+			{ label: 'Files', value: String(installedArtifacts.length) },
+			{ label: 'Kept', value: 'Set aside, not deleted' }
+		]}
+		confirmLabel="Remove font files"
+		busyLabel="Removing…"
+		busy={removing}
+		confirmDisabled={!canInstall}
+		onConfirm={() => void confirmRemoval()}
+		onCancel={() => (confirmingRemoval = false)}
+	/>
 {/if}
 
 <style>
@@ -1541,10 +1347,20 @@
 	}
 
 	.specimen-entry {
-		/* The row's side margin, which the Install slot keeps to at every width. */
+		/* The row's side margin. The controls at the end of the name line are placed from it, so
+		   they keep their order and spacing at every width. */
 		--row-edge: 24px;
 		/* Wide enough for "Installing", so the button never changes size between states. */
 		--row-action-width: 112px;
+		--row-chevron-width: 14px;
+		--row-control-gap: 14px;
+		/* The save button's box overhangs the margin so the icon inside it sits on the margin. */
+		--row-save-size: 30px;
+		--row-save-right: calc(var(--row-edge) - 6px);
+		/* From the row's right edge to the chevron: the save button and the gap before it. */
+		--row-save-clearance: calc(
+			var(--row-save-right) + var(--row-save-size) + var(--row-control-gap)
+		);
 		position: relative;
 		content-visibility: auto;
 		contain-intrinsic-size: auto 170px;
@@ -1578,7 +1394,9 @@
 		min-height: 40px;
 		align-items: center;
 		gap: clamp(10px, 1.4vw, 22px);
-		padding: 0 24px;
+		/* Right padding clears the save button, which sits over the row rather than inside the
+		   disclosure button. */
+		padding: 0 var(--row-save-clearance) 0 var(--row-edge);
 		overflow: hidden;
 		color: var(--color-subtle);
 		font-family: Geist, 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
@@ -1639,16 +1457,17 @@
 		transform: rotate(90deg);
 	}
 
-	/* Room for the Install slot at the end of the name line, so the metadata never runs under it
-	   and the chevrons stay in one column down the list. */
-	.has-row-action .family-line {
-		padding-right: calc(var(--row-edge) + var(--row-action-width) + var(--space-md));
+	/* Install sits before the chevron, so the chevron and the save button keep one column each
+	   down the list whether or not a row has it. The chevron holds the room open, and the
+	   metadata never runs under the button. */
+	.has-row-action .open-label {
+		padding-left: calc(var(--row-action-width) + var(--row-control-gap));
 	}
 
 	.row-action {
 		position: absolute;
 		top: 0;
-		right: var(--row-edge);
+		right: calc(var(--row-save-clearance) + var(--row-chevron-width) + var(--row-control-gap));
 		display: flex;
 		width: var(--row-action-width);
 		height: 40px;
@@ -1702,8 +1521,43 @@
 		cursor: default;
 	}
 
-	/* The row keeps its hover while the pointer is on its own Install button. */
-	.specimen-entry:has(.row-install:hover) .specimen-toggle {
+	/* Quiet on a list of thousands, but always present: a control that appears only on hover is
+	   unreachable by touch and easy to miss by keyboard. */
+	.row-save {
+		position: absolute;
+		top: 5px;
+		right: var(--row-save-right);
+		display: inline-flex;
+		width: var(--row-save-size);
+		height: var(--row-save-size);
+		align-items: center;
+		justify-content: center;
+		padding: 0;
+		border: 1px solid transparent;
+		border-radius: var(--radius-sm);
+		color: var(--color-subtle);
+		background: transparent;
+		cursor: pointer;
+		transition:
+			color var(--motion-fast),
+			border-color var(--motion-fast),
+			background var(--motion-fast);
+	}
+
+	.row-save:hover {
+		border-color: var(--color-border);
+		color: var(--color-text);
+		background: var(--color-control);
+	}
+
+	.row-save.saved {
+		border-color: color-mix(in srgb, var(--color-accent) 55%, var(--color-border));
+		color: var(--color-text);
+		background: color-mix(in srgb, var(--color-accent) 12%, var(--color-control));
+	}
+
+	/* The row keeps its hover while the pointer is on one of its own buttons. */
+	.specimen-entry:has(.row-install:hover, .row-save:hover) .specimen-toggle {
 		background: color-mix(in srgb, var(--color-hover) 46%, transparent);
 	}
 
@@ -1729,6 +1583,11 @@
 			animation: none;
 			border-right-color: currentColor;
 			opacity: 0.55;
+		}
+
+		.row-install,
+		.row-save {
+			transition: none;
 		}
 	}
 
@@ -1865,6 +1724,41 @@
 		font-size: var(--text-micro);
 	}
 
+	.detail-side {
+		display: flex;
+		flex: none;
+		align-items: center;
+		gap: var(--space-lg);
+	}
+
+	.detail-action {
+		display: inline-flex;
+		height: 34px;
+		flex: none;
+		align-items: center;
+		gap: 7px;
+		padding: 0 12px;
+		border: 1px solid var(--color-border);
+		border-radius: var(--radius-md);
+		color: var(--color-text);
+		background: var(--color-control);
+		font-size: var(--text-label);
+		font-weight: 650;
+		white-space: nowrap;
+		cursor: pointer;
+		transition: background var(--motion-fast);
+	}
+
+	.detail-action:hover {
+		background: var(--color-selected);
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.detail-action {
+			transition: none;
+		}
+	}
+
 	.detail-message {
 		display: flex;
 		min-height: 92px;
@@ -1960,8 +1854,7 @@
 	.install-action,
 	.remove-action,
 	.load-more-row button,
-	.catalogue-state button,
-	.dialog-actions button {
+	.catalogue-state button {
 		display: inline-flex;
 		min-height: 36px;
 		align-items: center;
@@ -2047,108 +1940,6 @@
 		font-size: var(--text-body-sm);
 	}
 
-	.install-dialog {
-		position: fixed;
-		top: 50%;
-		left: 50%;
-		z-index: var(--z-modal);
-		width: min(460px, calc(100vw - 32px));
-		max-height: calc(100dvh - 32px);
-		margin: 0;
-		padding: 24px;
-		overflow-y: auto;
-		border: 1px solid var(--color-border);
-		border-radius: var(--radius-lg);
-		color: var(--color-text);
-		background: var(--color-raised);
-		box-shadow: var(--shadow-floating);
-		transform: translate(-50%, -50%);
-		overscroll-behavior: contain;
-	}
-
-	.install-dialog::backdrop {
-		background: color-mix(in srgb, var(--color-bg) 72%, transparent);
-		backdrop-filter: blur(5px);
-	}
-
-	.dialog-icon {
-		display: grid;
-		width: 40px;
-		height: 40px;
-		place-items: center;
-		margin-bottom: 16px;
-		border: 1px solid var(--color-border);
-		border-radius: var(--radius-md);
-		background: var(--color-panel);
-	}
-
-	.install-dialog h2 {
-		margin-bottom: 7px;
-		font-size: var(--text-heading-sm);
-	}
-
-	.install-dialog > p {
-		color: var(--color-muted);
-		font-size: var(--text-body-sm);
-		line-height: 1.5;
-	}
-
-	.install-dialog > .dialog-note {
-		display: flex;
-		align-items: flex-start;
-		gap: var(--space-sm);
-		margin: 12px 0 0;
-		color: var(--color-warning);
-	}
-
-	.dialog-note span {
-		color: var(--color-text);
-	}
-
-	/* Optically centered on the first line of the note. */
-	.dialog-note :global(svg) {
-		flex: none;
-		margin-top: 2px;
-	}
-
-	.install-dialog dl {
-		display: grid;
-		gap: var(--space-sm);
-		margin: 18px 0 0;
-		padding: 14px 0;
-		border-top: 1px solid var(--color-border);
-		border-bottom: 1px solid var(--color-border);
-	}
-
-	.install-dialog dl div {
-		display: flex;
-		justify-content: space-between;
-		gap: var(--space-xl);
-		font-size: var(--text-body-sm);
-	}
-
-	.install-dialog dt {
-		color: var(--color-muted);
-	}
-
-	.install-dialog dd {
-		margin: 0;
-		font-weight: 650;
-	}
-
-	.dialog-actions {
-		display: flex;
-		justify-content: flex-end;
-		gap: 9px;
-		margin-top: 20px;
-	}
-
-	.dialog-actions .confirm-action {
-		border-color: var(--color-accent);
-		color: var(--color-accent-ink);
-		background: var(--color-accent);
-	}
-
 	@keyframes skeleton-pulse {
 		to {
 			opacity: 0.52;
@@ -2168,10 +1959,6 @@
 	@media (max-width: 900px) {
 		.specimen-entry {
 			--row-edge: 18px;
-		}
-
-		.family-line {
-			padding-inline: 18px;
 		}
 
 		.family-line > span:nth-of-type(2),
@@ -2199,10 +1986,6 @@
 			--row-edge: 14px;
 		}
 
-		.family-line {
-			padding-inline: 14px;
-		}
-
 		.family-line > span:not(.open-label) {
 			display: none;
 		}
@@ -2223,6 +2006,11 @@
 		.install-footer {
 			align-items: stretch;
 			flex-direction: column;
+		}
+
+		.detail-side {
+			flex-wrap: wrap;
+			justify-content: space-between;
 		}
 
 		.detail-facts {

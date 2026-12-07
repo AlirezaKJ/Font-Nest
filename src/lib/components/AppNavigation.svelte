@@ -1,7 +1,16 @@
 <script lang="ts" module>
 	export type AppView =
 		'library' | 'discover' | 'duplicates' | 'preview' | 'settings' | 'whatsNew';
-	export type PinnedFamily = { id: string; name: string };
+	export type PinnedFamily = {
+		id: string;
+		name: string;
+		/**
+		 * Set for a family saved from Discover, which is shown from the catalogue: `available`
+		 * while nothing of it is on this computer, `installed` once FontNest has installed it.
+		 * Left out for a family from the library.
+		 */
+		catalogue?: 'available' | 'installed';
+	};
 </script>
 
 <script lang="ts">
@@ -70,6 +79,7 @@
 		return savedPreviewContextMenu({
 			familyName: family.name,
 			active: view === 'preview' && activeFamilyId === family.id,
+			catalogue: family.catalogue,
 			onOpen: () => onOpenPreview(family.id),
 			onClose: () => onClosePreview(family.id),
 			onCopy: onCopy
@@ -378,6 +388,9 @@
 			<nav class="preview-navigation" aria-label="Saved font previews. Drag to reorder.">
 				<div class="nav-divider" aria-hidden="true"></div>
 				{#each pinnedFamilies as family (family.id)}
+					<!-- A family that is not on this computer says so: its own icon, and the words
+					     in its tooltip and its name, which is all the icon rail shows. -->
+					{@const notInstalled = family.catalogue === 'available'}
 					<div
 						use:contextMenu={() => savedPreviewMenu(family)}
 						class:active={view === 'preview' && activeFamilyId === family.id}
@@ -389,7 +402,9 @@
 						class="preview-nav-item"
 						draggable="true"
 						role="group"
-						aria-label={`${family.name} saved preview`}
+						aria-label={notInstalled
+							? `${family.name} saved preview, not installed`
+							: `${family.name} saved preview`}
 						ondragstart={(event) => handlePreviewDragStart(event, family.id)}
 						ondragover={(event) => handlePreviewDragOver(event, family.id)}
 						ondrop={(event) => handlePreviewDrop(event, family.id)}
@@ -403,13 +418,14 @@
 							aria-current={view === 'preview' && activeFamilyId === family.id
 								? 'page'
 								: undefined}
-							title={family.name}
+							aria-label={notInstalled ? `${family.name}, not installed` : undefined}
+							title={notInstalled ? `${family.name} · Not installed` : family.name}
 							onpointerenter={() => (hoveredKey = `preview:${family.id}`)}
 							onfocus={() => (focusedKey = `preview:${family.id}`)}
 							onblur={() => (focusedKey = null)}
 							onclick={() => onOpenPreview(family.id)}
 						>
-							<Icon name="font" size={17} />
+							<Icon name={notInstalled ? 'cloud' : 'font'} size={17} />
 							<span class="nav-label">{family.name}</span>
 						</button>
 						<button

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { getCurrentWindow } from '@tauri-apps/api/window';
 	import { onMount, tick, untrack } from 'svelte';
+	import { SvelteMap } from 'svelte/reactivity';
 
 	import type { CommandId } from '$lib/bindings/CommandId';
 	import type { CustomizeOutcome } from '$lib/bindings/CustomizeOutcome';
@@ -14,7 +15,10 @@
 	import type { ValidatedLocalFont } from '$lib/bindings/ValidatedLocalFont';
 	import { checkForUpdates } from '$lib/app-updater';
 	import { getConflictDestination } from '$lib/conflict-navigation';
-	import AppNavigation, { type AppView } from '$lib/components/AppNavigation.svelte';
+	import AppNavigation, {
+		type AppView,
+		type PinnedFamily
+	} from '$lib/components/AppNavigation.svelte';
 	import AppTitleBar from '$lib/components/AppTitleBar.svelte';
 	import ConflictsView from '$lib/components/ConflictsView.svelte';
 	import CommandPalette, {
@@ -25,6 +29,7 @@
 	import ContextMenu from '$lib/components/ContextMenu.svelte';
 	import FontImportReview from '$lib/components/FontImportReview.svelte';
 	import LocalFontPreview from '$lib/components/LocalFontPreview.svelte';
+	import DiscoverPreviewView from '$lib/components/DiscoverPreviewView.svelte';
 	import DiscoverView from '$lib/components/DiscoverView.svelte';
 	import FontPreviewView from '$lib/components/FontPreviewView.svelte';
 	import Icon from '$lib/components/Icon.svelte';
@@ -45,6 +50,8 @@
 	import { Customization } from '$lib/customize/store.svelte';
 	import { writeClipboardText } from '$lib/context-menu/clipboard';
 	import { faceContextMenu, familyContextMenu } from '$lib/context-menu/entries';
+	import { isDiscoverFamilyId } from '$lib/discover/family-ids';
+	import { sampleDetailsFor } from '$lib/discover/sample-families';
 	import { importReviewed, reviewChosenFonts } from '$lib/fonts/import';
 	import { nearestWeight } from '$lib/fonts/weights';
 	import { type LibrarySortOrder, filterFamilies } from '$lib/library/filters';
@@ -72,6 +79,7 @@
 	import {
 		dispatchModEvent,
 		fontFaceFilePath,
+		getGoogleFontDetails,
 		revealFontFaceFile,
 		scanInstalledFonts
 	} from '$lib/tauri/commands';
@@ -79,9 +87,14 @@
 	const DEFAULT_PREVIEW = 'What is life but a fevered dream';
 	const UPDATE_CHECK_DELAY_MS = 8_000;
 	const PREFERENCES_SAVE_DELAY_MS = 400;
-	// Saved family IDs from before opaque IDs shipped can never match a family again, so they are
-	// dropped on load rather than carried forever in the preference blob.
+	// A saved preview names a family on this computer or one in the Discover catalogue. Anything
+	// else in the stored list, such as an ID from before opaque IDs shipped, can never match a
+	// family again, so it is dropped on load rather than carried forever in the preference blob.
 	const FAMILY_ID_PATTERN = /^family:[0-9a-f]{32}$/;
+
+	function isSavedPreviewId(value: string): boolean {
+		return FAMILY_ID_PATTERN.test(value) || isDiscoverFamilyId(value);
+	}
 
 	type CatalogueMode = 'native' | 'browser';
 	type Toast = { message: string; tone: 'success' | 'error' };
@@ -129,6 +142,7 @@
 	$effect(() => {
 		void [
 			view,
+			discoverPreviewId,
 			selectedFamilyId,
 			library.search,
 			library.filters,
@@ -206,11 +220,18 @@
 	let resolvedTheme = $state<'light' | 'dark'>('dark');
 	let density = $state<DensityPreference>('comfortable');
 	let focusOutlines = $state(false);
-	// Whether Install on a Discover row installs straight away instead of opening the review.
+	// Whether Install on a Discover row, or in a Discover family's preview, installs straight away
+	// instead of opening the review.
 	let quickInstall = $state(false);
 	let sidebarCollapsed = $state(false);
 	let controlsCollapsed = $state(false);
+	// Saved previews, in sidebar order: families on this computer and families in the Discover
+	// catalogue, told apart by the shape of their IDs.
 	let pinnedFamilyIds = $state<string[]>([]);
+	// The Discover family open in the inspector, if that is what the preview view is showing.
+	let discoverPreviewId = $state<string | null>(null);
+	// What the sidebar says about each saved Discover family. Read from Rust, never stored.
+	const discoverPins = new SvelteMap<string, { name: string; installed: boolean }>();
 	// The version whose release notes were last shown. Saved with the other settings by the session
 	// effect, which waits until the stored session is back in place before it writes anything.
 	let lastSeenRelease = $state<string | null>(null);
@@ -279,11 +300,60 @@
 	let conflictFamilies = $derived(
 		catalogue?.families.filter((family) => family.hasConflict) ?? []
 	);
-	let pinnedFamilies = $derived.by(() =>
-		pinnedFamilyIds
-			.map((familyId) => catalogue?.families.find((family) => family.id === familyId))
-			.filter((family): family is FontFamilySummary => Boolean(family))
+	let pinnedFamilies = $derived.by((): PinnedFamily[] =>
+		pinnedFamilyIds.flatMap((familyId): PinnedFamily[] => {
+			if (isDiscoverFamilyId(familyId)) {
+				const saved = discoverPins.get(familyId);
+				if (!saved) return [];
+				return [
+					{
+						id: familyId,
+						name: saved.name,
+						catalogue: saved.installed ? 'installed' : 'available'
+					}
+				];
+			}
+			const family = catalogue?.families.find((candidate) => candidate.id === familyId);
+			return family ? [{ id: family.id, name: family.name }] : [];
+		})
 	);
+	let discoverPreviewOpen = $derived(view === 'preview' && discoverPreviewId !== null);
+	let installedFamilyNames = $derived(catalogue?.families.map((family) => family.name) ?? []);
+
+	// The name of each saved Discover family and whether FontNest has installed it. Both come from
+	// the catalogue that ships with FontNest and from the ledger, so a saved tab downloads nothing
+	// until it is opened. Read again after every scan, since an install or a removal changes it.
+	$effect(() => {
+		const familyIds = pinnedFamilyIds.filter(isDiscoverFamilyId);
+		void catalogue;
+		if (!familyIds.length) return;
+		const isNative = '__TAURI_INTERNALS__' in window;
+		let cancelled = false;
+		for (const familyId of familyIds) {
+			void Promise.resolve(
+				isNative ? getGoogleFontDetails(familyId) : sampleDetailsFor(familyId)
+			)
+				.then((details) => {
+					if (cancelled || !details) return;
+					discoverPins.set(familyId, {
+						name: details.family,
+						installed: details.artifacts.some((artifact) => artifact.installed)
+					});
+				})
+				// A family the catalogue no longer lists keeps its place in the saved list and
+				// shows no tab, the same as a font that was uninstalled.
+				.catch(() => undefined);
+		}
+		return () => {
+			cancelled = true;
+		};
+	});
+
+	// Leaving the preview view closes the Discover family that was open in it. A later visit is
+	// to whatever the library has selected, unless a Discover tab is what gets opened.
+	$effect(() => {
+		if (view !== 'preview') discoverPreviewId = null;
+	});
 
 	onMount(() => {
 		applyTheme();
@@ -359,9 +429,7 @@
 		if (saved.previewText.trim()) previewText = saved.previewText;
 		sidebarCollapsed = saved.sidebarCollapsed;
 		controlsCollapsed = saved.controlsCollapsed;
-		pinnedFamilyIds = [
-			...new Set(saved.pinnedFamilyIds.filter((value) => FAMILY_ID_PATTERN.test(value)))
-		];
+		pinnedFamilyIds = [...new Set(saved.pinnedFamilyIds.filter(isSavedPreviewId))];
 
 		// Which release's notes were last shown. An earlier build kept it in web view storage; that
 		// copy is carried over, and only dropped once FontNest's own settings hold a value, so a quit
@@ -416,7 +484,9 @@
 				quickInstall,
 				lastSeenRelease,
 				session: {
-					view: restorableView(view),
+					// A Discover family's preview is not reopened at launch: its files would have
+					// to be fetched before the window had anything to show. Its tab is still there.
+					view: restorableView(discoverPreviewOpen ? 'discover' : view),
 					selectedFamilyId,
 					search: library.search,
 					filters: library.filters,
@@ -559,6 +629,8 @@
 		'view.discover': () => navigate('discover'),
 		'view.duplicates': () => navigate('duplicates'),
 		'view.preview': () => {
+			// Already in one. A Discover family's preview is not swapped for the library's.
+			if (discoverPreviewOpen) return;
 			if (selectedFamily) openFamilyPreview(selectedFamily.id);
 			else showToast('Select a family in the library to preview it.', 'error');
 		},
@@ -568,7 +640,8 @@
 		'fonts.import': () => void openImportPicker(),
 		'fonts.previewFile': () => void openPreviewFilePicker(),
 		'selection.togglePinned': () => {
-			if (selectedFamily) toggleSelectedFamilyPinned();
+			if (discoverPreviewOpen && discoverPreviewId) toggleDiscoverPinned(discoverPreviewId);
+			else if (selectedFamily) toggleSelectedFamilyPinned();
 			else showToast('Select a family in the library to pin it.', 'error');
 		},
 		'sidebar.toggle': () => toggleSidebar(),
@@ -616,7 +689,9 @@
 	let modContext = $derived<ModContext>({
 		appearance: resolvedTheme,
 		view,
-		selectedFamilyId: selectedFamily?.id ?? null
+		// A mod is told about families on this computer. A Discover family open in the
+		// inspector is not one, so nothing is selected as far as a mod can see.
+		selectedFamilyId: discoverPreviewOpen ? null : (selectedFamily?.id ?? null)
 	});
 	let panelRevision = $derived(
 		`${modRevision}:${customization.snapshot.revision}:${customization.snapshot.activeTheme.id}`
@@ -745,7 +820,11 @@
 		try {
 			catalogue = await scanInstalledFonts();
 			selectedFamilyId = null;
-			previewWeight = nearestWeight(catalogue.families[0]?.weights ?? [400], 400);
+			// An install from a Discover family's preview ends in this scan. The tester there is
+			// still on screen, so its weight is left where the person put it.
+			if (!discoverPreviewOpen) {
+				previewWeight = nearestWeight(catalogue.families[0]?.weights ?? [400], 400);
+			}
 		} catch (error) {
 			catalogue = null;
 			errorMessage = commandErrorMessage(error);
@@ -762,6 +841,8 @@
 	}
 
 	function selectFamily(familyId: string) {
+		// Selecting a family on this computer is what the preview view shows from here on.
+		discoverPreviewId = null;
 		selectedFamilyId = familyId;
 		const family = catalogue?.families.find((candidate) => candidate.id === familyId);
 		if (family) previewWeight = nearestWeight(family.weights, previewWeight);
@@ -780,14 +861,52 @@
 		}
 	}
 
+	/**
+	 * Opens a family from the Discover catalogue in the inspector and saves it to the sidebar,
+	 * the way opening a library family does. Nothing is fetched here: the inspector asks Rust
+	 * for each file as the part of the page that draws it comes into view.
+	 */
+	function openDiscoverPreview(familyId: string, familyName?: string) {
+		if (!isDiscoverFamilyId(familyId)) return;
+
+		discoverPreviewId = familyId;
+		view = 'preview';
+		if (!pinnedFamilyIds.includes(familyId)) {
+			pinnedFamilyIds = [...pinnedFamilyIds, familyId];
+			savePreferences();
+			showToast(
+				`${familyName ?? savedPreviewName(familyId)} added to saved previews.`,
+				'success'
+			);
+		}
+	}
+
+	/** Opens a saved preview from its tab, whichever kind of family it is. */
+	function openSavedPreview(familyId: string) {
+		if (isDiscoverFamilyId(familyId)) openDiscoverPreview(familyId);
+		else openFamilyPreview(familyId);
+	}
+
+	function savedPreviewName(familyId: string): string {
+		const name = isDiscoverFamilyId(familyId)
+			? discoverPins.get(familyId)?.name
+			: catalogue?.families.find((candidate) => candidate.id === familyId)?.name;
+		return name ?? 'Preview';
+	}
+
 	function closeFamilyPreview(familyId: string) {
 		if (!pinnedFamilyIds.includes(familyId)) return;
 
-		const family = catalogue?.families.find((candidate) => candidate.id === familyId);
+		const name = savedPreviewName(familyId);
 		pinnedFamilyIds = pinnedFamilyIds.filter((candidate) => candidate !== familyId);
-		if (view === 'preview' && selectedFamilyId === familyId) view = 'library';
+		// Closing the tab that is on screen goes back to the list the family came from.
+		if (discoverPreviewOpen) {
+			if (discoverPreviewId === familyId) view = 'discover';
+		} else if (view === 'preview' && selectedFamilyId === familyId) {
+			view = 'library';
+		}
 		savePreferences();
-		showToast(`${family?.name ?? 'Preview'} closed.`, 'success');
+		showToast(`${name} closed.`, 'success');
 	}
 
 	function reorderPinnedFamily(
@@ -825,6 +944,31 @@
 
 	function toggleSelectedFamilyPinned() {
 		if (selectedFamily) toggleFamilyPinned(selectedFamily.id);
+	}
+
+	/**
+	 * Save on a Discover row, and Save to sidebar in a Discover family's preview. Like saving a
+	 * library family, it leaves the person where they are. A row passes the family's name, which
+	 * the sidebar has not read yet for a family that was never saved.
+	 */
+	function toggleDiscoverPinned(familyId: string, familyName?: string) {
+		if (!isDiscoverFamilyId(familyId)) return;
+
+		const name = familyName ?? savedPreviewName(familyId);
+		const isPinned = pinnedFamilyIds.includes(familyId);
+		pinnedFamilyIds = isPinned
+			? pinnedFamilyIds.filter((candidate) => candidate !== familyId)
+			: [...pinnedFamilyIds, familyId];
+		savePreferences();
+		showToast(
+			isPinned ? `${name} removed from saved previews.` : `${name} added to saved previews.`,
+			'success'
+		);
+	}
+
+	/** From a Discover family's preview to the copy FontNest installed, in the library's list. */
+	function showInLibrary(familyName: string) {
+		updateGlobalSearch(familyName);
 	}
 
 	function reviewConflict(familyId: string) {
@@ -1067,9 +1211,11 @@
 		collapsed={sidebarCollapsed}
 		{pinnedFamilies}
 		{unseenRelease}
-		activeFamilyId={view === 'preview' ? (selectedFamily?.id ?? null) : null}
+		activeFamilyId={view === 'preview'
+			? (discoverPreviewId ?? selectedFamily?.id ?? null)
+			: null}
 		onNavigate={navigate}
-		onOpenPreview={openFamilyPreview}
+		onOpenPreview={openSavedPreview}
 		onClosePreview={closeFamilyPreview}
 		onReorderPreview={reorderPinnedFamily}
 		onToggle={toggleSidebar}
@@ -1111,17 +1257,45 @@
 			<DiscoverView
 				search={discoverSearch}
 				onSearch={(value) => (discoverSearch = value)}
-				installedFamilyNames={catalogue?.families.map((family) => family.name) ?? []}
+				{installedFamilyNames}
+				savedFamilyIds={pinnedFamilyIds}
 				{previewText}
 				onPreviewText={setPreviewText}
 				{quickInstall}
 				onInstalled={refreshCatalogue}
+				onOpenPreview={openDiscoverPreview}
+				onClosePreview={closeFamilyPreview}
+				onToggleSaved={toggleDiscoverPinned}
 				onToast={showToast}
 				{controlsCollapsed}
 				onToggleControls={toggleControls}
 			/>
 		{:else if view === 'duplicates'}
 			<ConflictsView families={conflictFamilies} onInspect={inspectConflict} />
+		{:else if view === 'preview' && discoverPreviewId}
+			{#key discoverPreviewId}
+				<DiscoverPreviewView
+					familyId={discoverPreviewId}
+					{installedFamilyNames}
+					{previewText}
+					{previewSize}
+					{previewWeight}
+					pinned={pinnedFamilyIds.includes(discoverPreviewId)}
+					native={catalogueMode === 'native'}
+					{quickInstall}
+					onBack={() => (view = 'discover')}
+					onTogglePinned={() =>
+						discoverPreviewId && toggleDiscoverPinned(discoverPreviewId)}
+					onPreviewText={setPreviewText}
+					onPreviewSize={(value) => (previewSize = value)}
+					onPreviewWeight={(value) => (previewWeight = value)}
+					onCopy={copyValue}
+					onInstalled={refreshCatalogue}
+					onShowInLibrary={showInLibrary}
+					onToast={showToast}
+					specimenTemplates={customization.snapshot.specimens}
+				/>
+			{/key}
 		{:else if view === 'preview'}
 			<FontPreviewView
 				family={selectedFamily}

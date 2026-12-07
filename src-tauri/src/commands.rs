@@ -11,9 +11,10 @@ use tauri_plugin_updater::UpdaterExt;
 use crate::catalogue::{self, CatalogueInspectionError, FontCatalogueStore};
 use crate::dto::{
     AppUpdateEvent, AppUpdateInfo, CommandError, FontCatalogue, FontDiscardReport,
-    FontFaceInspection, FontGlyphOutline, FontGlyphOutlineRequest, FontParserJsonEvent,
-    FontParserJsonRequest, FontRemovalReport, FontRestoreReport, GoogleFontFamilyDetails,
-    GoogleFontInstallResult, GoogleFontPage, GoogleFontPageRequest, GoogleFontPreview,
+    FontFaceInspection, FontGlyphOutline, FontGlyphOutlineRequest, FontGlyphVariationValue,
+    FontParserJsonEvent, FontParserJsonRequest, FontRemovalReport, FontRestoreReport,
+    GoogleFontFamilyDetails, GoogleFontGlyphOutlineRequest, GoogleFontInstallResult,
+    GoogleFontPage, GoogleFontPageRequest, GoogleFontParserJsonRequest, GoogleFontPreview,
     GoogleFontUninstallResult, InstallGoogleFontRequest, LedgerRebuildPlan, LedgerRebuildReport,
     ManagedFontInventory, ManagedFontSummary, ManagedStorageRecovery, ManagedStorageStatus,
     QuarantinedFontSummary, RefusedFontRemoval, UninstallGoogleFontRequest, ValidatedLocalFont,
@@ -43,6 +44,10 @@ const MAX_EXPORT_ID_LENGTH: usize = 64;
 const PARSER_JSON_CHUNK_BYTES: usize = 256 * 1024;
 /// Most parser exports allowed to run at once.
 const MAX_ACTIVE_PARSER_EXPORTS: usize = 8;
+/// A Google Fonts artifact is one font file, never a collection, so the face the inspector reads
+/// is the only one in it: the face `font_platform::validate_font` parsed before the bytes were
+/// accepted, and the one the web view draws.
+const GOOGLE_FONT_FACE_INDEX: u32 = 0;
 
 #[derive(Default)]
 pub struct CatalogueState {
@@ -361,23 +366,70 @@ pub async fn export_font_face_parser_json(
     validate_face_id(&request.face_id)?;
     validate_export_id(&request.export_id)?;
 
-    let exports = (*app.state::<ParserExports>()).clone();
-    let token = exports.begin(&request.export_id)?;
-    let active = ActiveExport {
-        exports,
-        export_id: request.export_id.clone(),
-        token,
-    };
-
-    let face_id = request.face_id.clone();
+    let active = begin_parser_export(&app, &request.export_id)?;
     let snapshot = {
         let app = app.clone();
+        let face_id = request.face_id.clone();
         let token = active.token.clone();
         tauri::async_runtime::spawn_blocking(move || build_parser_snapshot(&app, &face_id, &token))
             .await
             .map_err(|_| CommandError::font_parser_unavailable())?
     };
+    deliver_parser_snapshot(&active, request.face_id, snapshot, &on_event)
+}
 
+/// Streams a bounded parser snapshot for one Google Fonts file that is not installed.
+///
+/// The same export as [`export_font_face_parser_json`], over the verified bytes of a provider
+/// artifact instead of a scanned face, and cancelled the same way. The export is registered
+/// before the file is fetched, so one abandoned during a download ends as `cancelled` the moment
+/// the parser would have started.
+#[tauri::command]
+pub async fn export_google_font_parser_json(
+    request: GoogleFontParserJsonRequest,
+    on_event: Channel<FontParserJsonEvent>,
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<(), CommandError> {
+    ensure_trusted_window(&window)?;
+    validate_artifact_id(&request.artifact_id)?;
+    validate_export_id(&request.export_id)?;
+
+    let active = begin_parser_export(&app, &request.export_id)?;
+    let bytes = google_font_bytes(&app, &request.artifact_id).await?;
+    let snapshot = {
+        let token = active.token.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            parser_snapshot(bytes.as_slice(), GOOGLE_FONT_FACE_INDEX, &token)
+        })
+        .await
+        .map_err(|_| CommandError::font_parser_unavailable())?
+    };
+    deliver_parser_snapshot(&active, request.artifact_id, snapshot, &on_event)
+}
+
+/// Registers an export under the caller's ID so it can be cancelled from here on.
+fn begin_parser_export(
+    app: &tauri::AppHandle,
+    export_id: &str,
+) -> Result<ActiveExport, CommandError> {
+    let exports = (*app.state::<ParserExports>()).clone();
+    let token = exports.begin(export_id)?;
+    Ok(ActiveExport {
+        exports,
+        export_id: export_id.to_owned(),
+        token,
+    })
+}
+
+/// Sends a built snapshot as `started`, its chunks, then `finished`; or `cancelled` alone when
+/// the export was abandoned. `subject_id` is the face or provider artifact the snapshot is of.
+fn deliver_parser_snapshot(
+    active: &ActiveExport,
+    subject_id: String,
+    snapshot: Result<ParserJsonSnapshot, ParserExportFailure>,
+    on_event: &Channel<FontParserJsonEvent>,
+) -> Result<(), CommandError> {
     let snapshot = match snapshot {
         Ok(snapshot) => snapshot,
         Err(ParserExportFailure::Cancelled) => {
@@ -390,7 +442,7 @@ pub async fn export_font_face_parser_json(
     let chunks = split_on_char_boundaries(&snapshot.json, PARSER_JSON_CHUNK_BYTES);
     on_event
         .send(FontParserJsonEvent::Started {
-            face_id: request.face_id,
+            face_id: subject_id,
             parser_name: font_inspection::PARSER_NAME,
             parser_version: font_inspection::PARSER_VERSION,
             total_bytes: u32::try_from(snapshot.json.len()).unwrap_or(u32::MAX),
@@ -445,13 +497,18 @@ fn build_parser_snapshot(
         .map_err(ParserExportFailure::Failed)?;
     let bytes = catalogue::read_face_bytes(&source)
         .map_err(|error| ParserExportFailure::Failed(map_catalogue_inspection_error(&error)))?;
-    font_inspection::export_face_json(bytes.as_slice(), face_index, cancel).map_err(|error| {
-        match error {
-            FontInspectionError::Cancelled => ParserExportFailure::Cancelled,
-            other => ParserExportFailure::Failed(map_catalogue_inspection_error(
-                &CatalogueInspectionError::Parser(other),
-            )),
-        }
+    parser_snapshot(bytes.as_slice(), face_index, cancel)
+}
+
+/// Builds the snapshot of one face of a font file, telling a cancelled export from a failed one.
+fn parser_snapshot(
+    data: &[u8],
+    face_index: u32,
+    cancel: &CancelToken,
+) -> Result<ParserJsonSnapshot, ParserExportFailure> {
+    font_inspection::export_face_json(data, face_index, cancel).map_err(|error| match error {
+        FontInspectionError::Cancelled => ParserExportFailure::Cancelled,
+        other => ParserExportFailure::Failed(map_font_inspection_error(other)),
     })
 }
 
@@ -663,12 +720,82 @@ pub async fn prepare_google_font_preview(
     window: tauri::WebviewWindow,
 ) -> Result<GoogleFontPreview, CommandError> {
     ensure_trusted_window(&window)?;
+    validate_artifact_id(&artifact_id)?;
     let cache_dir = app
         .path()
         .app_cache_dir()
         .map_err(|_| CommandError::font_download_failed())?;
     let store = (*app.state::<local_fonts::PreviewStore>()).clone();
     google_fonts::prepare_preview(&artifact_id, &cache_dir, &store)
+        .await
+        .map_err(map_google_fonts_error)
+}
+
+/// Reads the metrics, names, axes and character coverage of a Google Fonts file that is not
+/// installed.
+///
+/// The inspector's answer for a font the person is still deciding about. The web view names the
+/// file by its artifact ID; the bytes are the verified ones the preview draws (invariant 11
+/// holds before the parser sees them) and stay in the backend. Only what the parser read
+/// crosses IPC, in the shape an installed face answers with, the artifact ID standing where the
+/// face ID would.
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)] // Tauri deserializes command arguments into owned values.
+pub async fn inspect_google_font_face(
+    artifact_id: String,
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<FontFaceInspection, CommandError> {
+    ensure_trusted_window(&window)?;
+    validate_artifact_id(&artifact_id)?;
+    let bytes = google_font_bytes(&app, &artifact_id).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        font_inspection::inspect_face(&artifact_id, bytes.as_slice(), GOOGLE_FONT_FACE_INDEX)
+            .map_err(map_font_inspection_error)
+    })
+    .await
+    .map_err(|_| CommandError::font_parser_unavailable())?
+}
+
+/// Traces one glyph of a Google Fonts file that is not installed, at the axis values asked for.
+#[tauri::command]
+pub async fn inspect_google_font_glyph_outline(
+    request: GoogleFontGlyphOutlineRequest,
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<FontGlyphOutline, CommandError> {
+    ensure_trusted_window(&window)?;
+    validate_artifact_id(&request.artifact_id)?;
+    validate_glyph_selection(request.codepoint, &request.variations)?;
+    let bytes = google_font_bytes(&app, &request.artifact_id).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        font_inspection::inspect_glyph_outline(
+            &request.artifact_id,
+            bytes.as_slice(),
+            GOOGLE_FONT_FACE_INDEX,
+            request.codepoint,
+            &request.variations,
+        )
+        .map_err(map_font_inspection_error)
+    })
+    .await
+    .map_err(|_| CommandError::font_parser_unavailable())?
+}
+
+/// The verified bytes of a Google Fonts file, for the inspector to read in the backend.
+///
+/// Usually they are already held: the preview registered them before the inspector asked. When
+/// they are not, this is the same verified read or download a preview makes.
+async fn google_font_bytes(
+    app: &tauri::AppHandle,
+    artifact_id: &str,
+) -> Result<Arc<Vec<u8>>, CommandError> {
+    let cache_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|_| CommandError::font_download_failed())?;
+    let store = (*app.state::<local_fonts::PreviewStore>()).clone();
+    google_fonts::artifact_bytes(artifact_id, &cache_dir, &store)
         .await
         .map_err(map_google_fonts_error)
 }
@@ -1451,11 +1578,30 @@ fn validate_export_id(export_id: &str) -> Result<(), CommandError> {
     Ok(())
 }
 
+/// A provider artifact is named by an opaque ID. The shape is checked here; whether this build's
+/// manifest lists it is decided where the file is looked up, before anything is fetched.
+fn validate_artifact_id(artifact_id: &str) -> Result<(), CommandError> {
+    if google_fonts::is_safe_id(artifact_id) {
+        Ok(())
+    } else {
+        Err(CommandError::invalid_google_font_request())
+    }
+}
+
 fn validate_glyph_outline_request(request: &FontGlyphOutlineRequest) -> Result<(), CommandError> {
     validate_face_id(&request.face_id)?;
-    if char::from_u32(request.codepoint).is_none()
-        || request.variations.len() > MAX_GLYPH_VARIATIONS
-        || request.variations.iter().any(|variation| {
+    validate_glyph_selection(request.codepoint, &request.variations)
+}
+
+/// Which glyph, at which axis values: the part of a glyph request that is the same whether the
+/// font is an installed face or a provider file.
+fn validate_glyph_selection(
+    codepoint: u32,
+    variations: &[FontGlyphVariationValue],
+) -> Result<(), CommandError> {
+    if char::from_u32(codepoint).is_none()
+        || variations.len() > MAX_GLYPH_VARIATIONS
+        || variations.iter().any(|variation| {
             variation.tag.len() != 4
                 || !variation
                     .tag
@@ -1481,6 +1627,11 @@ fn map_catalogue_inspection_error(error: &CatalogueInspectionError) -> CommandEr
         ) => CommandError::font_glyph_unavailable(),
         CatalogueInspectionError::Parser(_) => CommandError::font_parser_unavailable(),
     }
+}
+
+/// A parser failure on bytes that were not read through the installed catalogue.
+fn map_font_inspection_error(error: FontInspectionError) -> CommandError {
+    map_catalogue_inspection_error(&CatalogueInspectionError::Parser(error))
 }
 
 fn read_capped_font(path: &str) -> Result<Vec<u8>, CommandError> {
@@ -1531,10 +1682,11 @@ mod tests {
     use crate::dto::{FontGlyphOutlineRequest, FontGlyphVariationValue};
 
     use super::{
-        MAX_ACTIVE_PARSER_EXPORTS, ParserExports, SingleFlight, is_trusted_app_origin,
-        is_trusted_origin_header, split_on_char_boundaries, update_version_matches,
-        validate_export_id, validate_face_id, validate_glyph_outline_request,
-        validate_installation_id, validate_set_aside_copy,
+        MAX_ACTIVE_PARSER_EXPORTS, MAX_GLYPH_VARIATIONS, ParserExports, SingleFlight,
+        is_trusted_app_origin, is_trusted_origin_header, split_on_char_boundaries,
+        update_version_matches, validate_artifact_id, validate_export_id, validate_face_id,
+        validate_glyph_outline_request, validate_glyph_selection, validate_installation_id,
+        validate_set_aside_copy,
     };
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -1845,6 +1997,45 @@ mod tests {
         invalid = valid;
         invalid.variations[0].value = f32::NAN;
         assert!(validate_glyph_outline_request(&invalid).is_err());
+    }
+
+    // A provider file is named the way the manifest names it and no other way: not by a path,
+    // and not by the ID of a scanned face, which belongs to the installed catalogue's commands.
+    #[test]
+    fn google_font_inspection_only_accepts_opaque_artifact_ids() {
+        assert!(validate_artifact_id("gf:inter:047c92f6e221").is_ok());
+        assert!(validate_artifact_id("").is_err());
+        assert!(validate_artifact_id("C:\\Windows\\Fonts\\arial.ttf").is_err());
+        assert!(validate_artifact_id("../google-fonts/inter.ttf").is_err());
+        assert!(validate_artifact_id("gf:Inter:047c92f6e221").is_err());
+        assert!(validate_artifact_id("gf:inter:047c92f6e221?x=1").is_err());
+        assert!(validate_artifact_id(&format!("gf:{}", "a".repeat(160))).is_err());
+    }
+
+    // The glyph and its axis values are checked the same way for a provider file as for an
+    // installed face; only the name of the font differs.
+    #[test]
+    fn a_glyph_selection_is_validated_whichever_font_it_is_for() {
+        let weight = |tag: &str, value: f32| FontGlyphVariationValue {
+            tag: tag.to_owned(),
+            value,
+        };
+
+        assert!(validate_glyph_selection(u32::from('A'), &[]).is_ok());
+        assert!(validate_glyph_selection(u32::from('A'), &[weight("wght", 650.0)]).is_ok());
+        assert!(validate_glyph_selection(0xD800, &[]).is_err());
+        assert!(validate_glyph_selection(u32::from('A'), &[weight("weight", 650.0)]).is_err());
+        assert!(validate_glyph_selection(u32::from('A'), &[weight("wg\n ", 650.0)]).is_err());
+        assert!(
+            validate_glyph_selection(u32::from('A'), &[weight("wght", f32::INFINITY)]).is_err()
+        );
+        assert!(
+            validate_glyph_selection(
+                u32::from('A'),
+                &vec![weight("wght", 400.0); MAX_GLYPH_VARIATIONS + 1]
+            )
+            .is_err()
+        );
     }
 
     /// Invariant 4: every command checks the window it came from before it does anything else.

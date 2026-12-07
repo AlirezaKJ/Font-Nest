@@ -43,9 +43,12 @@ async function openFontDialog(): Promise<string | null> {
  * Safe to call more than once; each family is registered a single time and the extra
  * calls only take a hold on it. Every successful call must be paired with a
  * `releaseLocalFontPreview`, or the face stays on the document for the session.
+ *
+ * Only the name and the URL are read, so a verified Discover file loads the same way a
+ * picked or installed one does.
  */
 export async function activateLocalFontPreview(
-	validated: ValidatedLocalFont,
+	validated: Pick<ValidatedLocalFont, 'previewFamily' | 'previewUrl'>,
 	descriptors: PreviewFontDescriptors = {}
 ): Promise<void> {
 	const family = validated.previewFamily;

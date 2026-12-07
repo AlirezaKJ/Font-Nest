@@ -94,10 +94,14 @@ function mount(overrides: Partial<ComponentProps<typeof DiscoverView>> = {}) {
 		search: '',
 		onSearch: vi.fn(),
 		installedFamilyNames: [],
+		savedFamilyIds: [],
 		previewText: '',
 		onPreviewText: vi.fn(),
 		quickInstall: true,
 		onInstalled: vi.fn(),
+		onOpenPreview: vi.fn(),
+		onClosePreview: vi.fn(),
+		onToggleSaved: vi.fn(),
 		onToast: vi.fn(),
 		controlsCollapsed: false,
 		onToggleControls: vi.fn(),
@@ -219,6 +223,69 @@ describe('Install on a row, with Quick install on', () => {
 		await screen.findByRole('heading', { name: 'Install Inter?' });
 		expect(screen.getByText(/already on this computer from another source/)).toBeTruthy();
 		expect(ipc.installGoogleFont).not.toHaveBeenCalled();
+	});
+});
+
+describe('Open preview in a family’s details', () => {
+	it('asks for the inspector by the family’s catalogue ID, and installs nothing', async () => {
+		const props = mount();
+
+		await fireEvent.click(await screen.findByRole('button', { name: /^Inter/ }));
+		await fireEvent.click(await screen.findByRole('button', { name: 'Open preview' }));
+
+		expect(props.onOpenPreview).toHaveBeenCalledWith(INTER.id, 'Inter');
+		expect(ipc.installGoogleFont).not.toHaveBeenCalled();
+	});
+});
+
+describe('Save on a row', () => {
+	// Saving is one press from the list, so it must not move the person or open anything.
+	it('asks to save the family, and neither opens nor installs it', async () => {
+		const props = mount();
+
+		await fireEvent.click(
+			await screen.findByRole('button', { name: 'Save Inter to previews' })
+		);
+
+		expect(props.onToggleSaved).toHaveBeenCalledWith(INTER.id, 'Inter');
+		expect(props.onOpenPreview).not.toHaveBeenCalled();
+		expect(screen.getByRole('button', { name: /^Inter/ }).getAttribute('aria-expanded')).toBe(
+			'false'
+		);
+		expect(ipc.installGoogleFont).not.toHaveBeenCalled();
+	});
+
+	it('says a saved family is saved, and asks to take it out', async () => {
+		const props = mount({ savedFamilyIds: [INTER.id] });
+
+		const save = await screen.findByRole('button', {
+			name: 'Remove Inter from saved previews'
+		});
+		expect(save.getAttribute('aria-pressed')).toBe('true');
+		expect(
+			screen
+				.getByRole('button', { name: 'Save Lora to previews' })
+				.getAttribute('aria-pressed')
+		).toBe('false');
+		await fireEvent.click(save);
+
+		expect(props.onToggleSaved).toHaveBeenCalledWith(INTER.id, 'Inter');
+	});
+
+	// A family FontNest already manages has no Install on its row, and can still be saved.
+	it('is there for a family that has no Install button', async () => {
+		ipc.listGoogleFonts.mockResolvedValue({
+			families: [{ ...INTER, installed: true }, LORA],
+			total: 2,
+			offset: 0,
+			limit: 40,
+			snapshot: 'fixture'
+		});
+		mount();
+
+		await screen.findByRole('button', { name: 'Save Inter to previews' });
+		expect(screen.queryByRole('button', { name: /^Install Inter/ })).toBeNull();
+		expect(screen.getByRole('button', { name: 'Install Lora' })).toBeTruthy();
 	});
 });
 

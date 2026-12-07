@@ -64,7 +64,7 @@
 		theme: ThemePreference;
 		density: DensityPreference;
 		focusOutlines: boolean;
-		/** Whether Install on a Discover row installs straight away instead of opening the review. */
+		/** Whether Install in Discover installs straight away instead of opening the review. */
 		quickInstall: boolean;
 		previewText: string;
 		onTheme: (value: ThemePreference) => void;
@@ -295,9 +295,10 @@
 			<div>
 				<h2 id="quick-install-title">Quick install</h2>
 				<p>
-					Press Install on a Discover row and the whole family installs straight away,
-					with no review step. Every file is still verified first, and FontNest still asks
-					when a family with that name is already on this computer.
+					Press Install on a Discover row, or in a Discover family's preview, and the
+					whole family installs straight away, with no review step. Every file is still
+					verified first, and FontNest still asks when a family with that name is already
+					on this computer.
 				</p>
 			</div>
 			<div class="segmented-control" role="group" aria-label="Quick install">

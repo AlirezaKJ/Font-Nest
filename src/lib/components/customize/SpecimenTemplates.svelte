@@ -7,13 +7,22 @@
 		templates,
 		familyName,
 		previewText,
-		weight
+		weight,
+		resolveFont,
+		onNeedFont
 	}: {
 		templates: SpecimenTemplate[];
 		familyName: string;
 		previewText: string;
 		/** The tester's weight, used by blocks that do not set their own. */
 		weight: number;
+		/**
+		 * For a family that is not installed, and so cannot be drawn by name: the name the file
+		 * for a weight and posture is loaded under, or `null` while it is still on its way.
+		 */
+		resolveFont?: (weight: number, italic: boolean) => string | null;
+		/** Says which weights and postures the chosen template draws, so their files are fetched. */
+		onNeedFont?: (weight: number, italic: boolean) => void;
 	} = $props();
 
 	let chosenId = $state<string | null>(null);
@@ -27,14 +36,34 @@
 		return block.text.replaceAll('{sample}', sample);
 	}
 
+	// Only the template on screen asks for its files, and only for the cuts it draws.
+	$effect(() => {
+		if (!onNeedFont || !template) return;
+		for (const block of template.blocks) {
+			if (block.type !== 'label') onNeedFont(block.weight ?? weight, Boolean(block.italic));
+		}
+	});
+
+	function pending(block: Styled): boolean {
+		return Boolean(resolveFont) && fontOf(block) === null;
+	}
+
+	function fontOf(block: Styled): string | null {
+		return resolveFont?.(block.weight ?? weight, Boolean(block.italic)) ?? null;
+	}
+
 	// Every value here was range-checked in Rust, and feature tags are four letters or digits.
 	function styleOf(block: Styled, size: number): string {
+		const loaded = fontOf(block);
 		const parts = [
-			`font-family: ${safeFontStack(familyName)}`,
+			// A file still loading draws in the fallback stack alone, never under an empty name.
+			`font-family: ${resolveFont ? (loaded ? safeFontStack(loaded) : 'system-ui, sans-serif') : safeFontStack(familyName)}`,
 			`font-size: ${size}px`,
 			`font-weight: ${block.weight ?? weight}`,
 			`font-style: ${block.italic ? 'italic' : 'normal'}`
 		];
+		// One loaded file is drawing this, so the web view must not fake a weight or a slant.
+		if (resolveFont) parts.push('font-synthesis: none');
 		if (block.tracking !== null) parts.push(`letter-spacing: ${block.tracking}em`);
 		if (block.lineHeight !== null) parts.push(`line-height: ${block.lineHeight}`);
 		if (block.align) parts.push(`text-align: ${block.align}`);
@@ -83,10 +112,17 @@
 				{#if block.type === 'label'}
 					<p class="block-label">{block.text}</p>
 				{:else if block.type === 'line'}
-					<p class="block-line" style={styleOf(block, block.size)}>{textOf(block)}</p>
+					<p
+						class="block-line"
+						class:font-pending={pending(block)}
+						style={styleOf(block, block.size)}
+					>
+						{textOf(block)}
+					</p>
 				{:else if block.type === 'paragraph'}
 					<p
 						class="block-paragraph"
+						class:font-pending={pending(block)}
 						style={`${styleOf(block, block.size)}; column-count: ${block.columns ?? 1}`}
 					>
 						{textOf(block)}
@@ -96,7 +132,7 @@
 						block.type === 'waterfall'
 							? block.sizes
 							: scaleSizes(block.base, block.ratio, block.steps)}
-					<ol class="block-sizes">
+					<ol class="block-sizes" class:font-pending={pending(block)}>
 						{#each sizes as size, row (row)}
 							<li>
 								<span class="size-label">{size}</span>
@@ -205,6 +241,18 @@
 		overflow-wrap: anywhere;
 	}
 
+	/* A block whose file has not loaded is in the fallback font, so it is held back until the
+	   family itself can draw it. */
+	.block-line,
+	.block-paragraph,
+	.block-sizes {
+		transition: opacity var(--motion-standard);
+	}
+
+	.font-pending {
+		opacity: 0.32;
+	}
+
 	.block-line {
 		line-height: 1.1;
 	}
@@ -245,7 +293,10 @@
 	}
 
 	@media (prefers-reduced-motion: reduce) {
-		.segmented button {
+		.segmented button,
+		.block-line,
+		.block-paragraph,
+		.block-sizes {
 			transition: none;
 		}
 	}

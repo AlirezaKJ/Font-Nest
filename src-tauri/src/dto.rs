@@ -354,6 +354,30 @@ pub struct GoogleFontFamilyDetails {
     pub artifacts: Vec<GoogleFontArtifactSummary>,
 }
 
+/// One glyph of a Google Fonts file that is not installed, named by its artifact ID.
+///
+/// The answer is a [`FontGlyphOutline`] whose `face_id` carries that artifact ID: the inspector
+/// reads an installed face and a provider file through the same shapes.
+#[derive(Debug, Clone, PartialEq, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/bindings/")]
+pub struct GoogleFontGlyphOutlineRequest {
+    pub artifact_id: String,
+    pub codepoint: u32,
+    pub variations: Vec<FontGlyphVariationValue>,
+}
+
+/// A parser-snapshot export of a Google Fonts file that is not installed. The events are the
+/// ones [`FontParserJsonRequest`] produces, with the artifact ID in `Started.face_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/bindings/")]
+pub struct GoogleFontParserJsonRequest {
+    pub artifact_id: String,
+    /// Caller-generated ID for this export, so it can be cancelled while it still runs.
+    pub export_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../src/lib/bindings/")]

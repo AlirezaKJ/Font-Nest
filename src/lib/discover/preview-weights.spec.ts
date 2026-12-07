@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 
-import { hasWeightAxis, pickPreviewArtifact, staticStyleWeight } from './preview-weights';
+import {
+	hasWeightAxis,
+	pickPreviewArtifact,
+	staticStyleWeight,
+	styleWeight
+} from './preview-weights';
 
 describe('hasWeightAxis', () => {
 	it('reads the axis list the manifest puts in the style name', () => {
@@ -29,6 +34,33 @@ describe('staticStyleWeight', () => {
 	it('looks past the vendor prefixes the manifest carries', () => {
 		expect(staticStyleWeight('Web Bold')).toBe(700);
 		expect(staticStyleWeight('Caption Web Regular')).toBe(400);
+	});
+
+	// "bold" ends ExtraBold and "light" ends UltraLight, so the longer name has to be read first.
+	it('does not read a heavier or lighter cut as the plain one its name ends with', () => {
+		expect(staticStyleWeight('ExtraBold')).toBe(800);
+		expect(staticStyleWeight('UltraBold')).toBe(800);
+		expect(staticStyleWeight('DemiBold')).toBe(600);
+		expect(staticStyleWeight('UltraLight')).toBe(200);
+		expect(staticStyleWeight('Bold')).toBe(700);
+		expect(staticStyleWeight('Light')).toBe(300);
+	});
+});
+
+describe('styleWeight', () => {
+	it('reads the weight of an italic file too', () => {
+		expect(styleWeight('Italic')).toBe(400);
+		expect(styleWeight('Oblique')).toBe(400);
+		expect(styleWeight('BoldItalic')).toBe(700);
+		expect(styleWeight('ExtraLightItalic')).toBe(200);
+		expect(styleWeight('Web BoldItalic')).toBe(700);
+		expect(styleWeight('SemiBold')).toBe(600);
+	});
+
+	it('leaves a variable file and an unnamed weight unanswered', () => {
+		expect(styleWeight('Variable (wght)')).toBeNull();
+		expect(styleWeight('Variable Italic (opsz,wght)')).toBeNull();
+		expect(styleWeight('Cursive')).toBeNull();
 	});
 });
 

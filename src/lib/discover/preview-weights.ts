@@ -23,24 +23,26 @@ export type PreviewSelection = {
 	variable: boolean;
 };
 
-const STATIC_WEIGHTS: Record<string, number> = {
-	thin: 100,
-	hairline: 100,
-	extralight: 200,
-	ultralight: 200,
-	light: 300,
-	regular: 400,
-	normal: 400,
-	book: 400,
-	medium: 500,
-	semibold: 600,
-	demibold: 600,
-	bold: 700,
-	extrabold: 800,
-	ultrabold: 800,
-	black: 900,
-	heavy: 900
-};
+// Matched from the end of a style name, so a name that ends another one comes after it: "bold"
+// would otherwise claim ExtraBold and SemiBold, and "light" ExtraLight.
+const STATIC_WEIGHTS: readonly (readonly [string, number])[] = [
+	['extralight', 200],
+	['ultralight', 200],
+	['semibold', 600],
+	['demibold', 600],
+	['extrabold', 800],
+	['ultrabold', 800],
+	['hairline', 100],
+	['thin', 100],
+	['light', 300],
+	['regular', 400],
+	['normal', 400],
+	['book', 400],
+	['medium', 500],
+	['bold', 700],
+	['black', 900],
+	['heavy', 900]
+];
 
 const VARIABLE_PREFIX = 'variable';
 
@@ -80,8 +82,22 @@ export function hasWeightAxis(style: string): boolean {
  */
 export function staticStyleWeight(style: string): number | null {
 	if (isVariableStyle(style) || isItalicStyle(style)) return null;
+	return namedWeight(style);
+}
+
+/**
+ * The weight any static file draws, upright or not: "BoldItalic" is 700 and a bare "Italic" is
+ * the regular weight. `null` for a variable file, whose weight is a range the file itself states.
+ */
+export function styleWeight(style: string): number | null {
+	if (isVariableStyle(style)) return null;
+	const upright = style.replaceAll(/italic|oblique/gi, '');
+	return namedWeight(upright) ?? (upright.trim() === '' ? 400 : null);
+}
+
+function namedWeight(style: string): number | null {
 	const condensed = style.toLowerCase().replaceAll(/[\s_-]/g, '');
-	for (const [name, weight] of Object.entries(STATIC_WEIGHTS)) {
+	for (const [name, weight] of STATIC_WEIGHTS) {
 		if (condensed.endsWith(name)) return weight;
 	}
 	return null;

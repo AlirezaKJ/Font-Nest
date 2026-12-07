@@ -45,12 +45,12 @@
 
 <script lang="ts">
 	import { nearestWeight } from '$lib/fonts/weights';
+	import type { Snippet } from 'svelte';
 	import { quintOut } from 'svelte/easing';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { slide } from 'svelte/transition';
 
 	import type { FontFaceInspection } from '$lib/bindings/FontFaceInspection';
-	import type { FontFamilySummary } from '$lib/bindings/FontFamilySummary';
 	import type { FontGlyphOutline } from '$lib/bindings/FontGlyphOutline';
 	import type { FontGlyphVariationValue } from '$lib/bindings/FontGlyphVariationValue';
 	import {
@@ -73,13 +73,15 @@
 		parserExportTruncationNote,
 		type ParserExport
 	} from '$lib/fonts/parser-export';
+	import { FaceFonts } from '$lib/inspector/face-fonts.svelte';
 	import {
-		cancelFontFaceParserExport,
-		exportFontFaceParserJson,
-		inspectFontFace,
-		inspectFontGlyphOutline,
-		previewFontFace
-	} from '$lib/tauri/commands';
+		catalogueCategoryLabel,
+		nearestFace,
+		type InspectedFace,
+		type InspectedFamily
+	} from '$lib/inspector/family';
+	import { installedFaceInspector, type FaceInspector } from '$lib/inspector/inspectors';
+	import { cancelFontFaceParserExport } from '$lib/tauri/commands';
 
 	import type { SpecimenTemplate } from '$lib/bindings/SpecimenTemplate';
 
@@ -88,6 +90,8 @@
 
 	let {
 		family,
+		inspector = installedFaceInspector,
+		backLabel = 'Library',
 		previewText,
 		previewSize,
 		previewWeight,
@@ -101,9 +105,17 @@
 		onCopy,
 		onRevealFile,
 		onCopyFilePath,
+		onRetry,
+		headerActions,
+		notice = '',
 		specimenTemplates = []
 	}: {
-		family: FontFamilySummary | null;
+		/** An installed family as the scan reports it, or a Discover family in the same shape. */
+		family: InspectedFamily | null;
+		/** Who answers for a face: the scanned catalogue, or the verified copy of a Discover file. */
+		inspector?: FaceInspector;
+		/** Where Back goes, named for the list the family was opened from. */
+		backLabel?: string;
 		previewText: string;
 		previewSize: number;
 		previewWeight: number;
@@ -115,8 +127,15 @@
 		onPreviewSize: (value: number) => void;
 		onPreviewWeight: (value: number) => void;
 		onCopy: (label: string, value: string) => void;
-		onRevealFile: (faceId: string) => void;
-		onCopyFilePath: (faceId: string) => void;
+		/** Installed families only: a Discover file is not on this computer to show or point at. */
+		onRevealFile?: (faceId: string) => void;
+		onCopyFilePath?: (faceId: string) => void;
+		/** Offered when a Discover file could not be fetched, to ask for the family's files again. */
+		onRetry?: () => void;
+		/** Actions that belong to where the family came from, such as Install for a Discover one. */
+		headerActions?: Snippet;
+		/** Something the person should know about this family before acting on it. */
+		notice?: string;
 		/** Templates from the customization folder and the shipped ones. */
 		specimenTemplates?: SpecimenTemplate[];
 	} = $props();
@@ -185,9 +204,28 @@
 	// say the rendering is no longer authoritative rather than quietly falling back.
 	let exactFaceUnavailable = $state(false);
 
-	function safeFontStack(name: string): string {
-		return `"${name.replace(/["\\;\n\r]/g, '')}", system-ui, sans-serif`;
+	// A Discover family is not installed, so nothing answers to its name. Every surface that draws
+	// it loads the file it needs, under the synthetic name Rust gave those verified bytes, and
+	// only when that surface is about to show. The browser build has no files to load and draws
+	// by name, as it does for an installed family.
+	let catalogueFamilyId = $derived(family?.catalogue && native ? family.id : null);
+	let faceFonts = $derived(
+		catalogueFamilyId ? new FaceFonts((faceId) => inspector.previewFace(faceId)) : null
+	);
+	$effect(() => {
+		const fonts = faceFonts;
+		return () => fonts?.dispose();
+	});
+
+	// An empty name means the file is still on its way: the fallback stack alone, so a font named
+	// "" is never asked for.
+	function safeFontStack(name: string | null): string {
+		const cleaned = (name ?? '').replace(/["\\;\n\r]/g, '');
+		return cleaned ? `"${cleaned}", system-ui, sans-serif` : 'system-ui, sans-serif';
 	}
+
+	// Drawn from one loaded file, so the web view must not fake a weight or a slant on top of it.
+	let noSynthesis = $derived(faceFonts ? ' font-synthesis: none;' : '');
 
 	function glyphOutlineCacheKey(
 		faceId: string,
@@ -212,10 +250,49 @@
 	let wghtAxis = $derived(variationAxes.find((axis) => axis.tag === 'wght') ?? null);
 	let otherAxes = $derived(variationAxes.filter((axis) => axis.tag !== 'wght'));
 	let variableWeightActive = $derived(Boolean(family?.variable) && wghtAxis !== null);
+	// For a static Discover family, the files that stand in for what an installed family name
+	// would resolve to: the upright cut nearest the tester's weight, and the one nearest the
+	// weight the title is set in. A variable family draws both through one file instead.
+	let heroFace = $derived(
+		faceFonts && family && !family.variable ? nearestFace(family.faces, previewWeight) : null
+	);
+	let titleFace = $derived.by(() => {
+		if (!faceFonts || !family) return null;
+		if (!family.variable) return nearestFace(family.faces, nameWeight);
+		return (
+			family.faces.find((face) => face.id === family.catalogue?.previewFaceId) ??
+			nearestFace(family.faces, nameWeight)
+		);
+	});
+	$effect(() => {
+		const fonts = faceFonts;
+		if (!fonts) return;
+		if (heroFace) fonts.request(heroFace);
+		if (titleFace) fonts.request(titleFace);
+	});
 	// The tester and the weight rows compare cuts across the whole family, so they keep the
 	// installed family name and let the OS pick each cut. A variable family is the exception:
-	// it renders through the loaded file, which is the only way its axes interpolate.
-	let renderFamily = $derived((family?.variable ? exactFaceFamily : null) ?? family?.name ?? '');
+	// it renders through the loaded file, which is the only way its axes interpolate. A Discover
+	// family has no installed name to keep, so it always renders through a loaded file.
+	let renderFamily = $derived.by(() => {
+		if (faceFonts) {
+			if (family?.variable) return exactFaceFamily ?? '';
+			return (heroFace && faceFonts.family(heroFace.id)) ?? '';
+		}
+		return (family?.variable ? exactFaceFamily : null) ?? family?.name ?? '';
+	});
+	let titleFamily = $derived(
+		faceFonts ? ((titleFace && faceFonts.family(titleFace.id)) ?? '') : (family?.name ?? '')
+	);
+	// A surface whose file has not arrived is drawn in the fallback font and held back visually,
+	// so a system font is never mistaken for the family being inspected.
+	let heroPending = $derived(faceFonts !== null && !renderFamily);
+	let titlePending = $derived(faceFonts !== null && !titleFamily);
+	let heroUnavailable = $derived.by(() => {
+		if (!faceFonts) return false;
+		if (family?.variable) return exactFaceUnavailable;
+		return heroFace !== null && faceFonts.failed(heroFace.id);
+	});
 	let heroWeight = $derived(
 		wghtAxis
 			? Math.round(clamp(previewWeight, wghtAxis.minimum, wghtAxis.maximum))
@@ -336,7 +413,7 @@
 	// does not have, and nothing outside the face can be drawn in its place: a character the
 	// face is missing shows as missing instead of arriving from a fallback font and reading
 	// as coverage.
-	let faceRenderFamily = $derived(exactFaceFamily ?? family?.name ?? '');
+	let faceRenderFamily = $derived(exactFaceFamily ?? (faceFonts ? '' : (family?.name ?? '')));
 	// A static face is loaded at its own weight, so asking for another one would only invite
 	// a synthetic bold. A variable face advertises the full range and follows the slider.
 	let faceRenderWeight = $derived(
@@ -350,7 +427,8 @@
 		};${exactFaceFamily ? ' font-synthesis: none;' : ''}`
 	);
 	// A native build that could not load the face is rendering through the installed family
-	// name, where the system can substitute another font for a character this face lacks.
+	// name, where the system can substitute another font for a character this face lacks. A
+	// Discover file that could not be fetched has no name to fall back to at all.
 	let coverageRenderingApproximate = $derived(native && exactFaceUnavailable);
 
 	let heroStyle = $derived(
@@ -359,15 +437,18 @@
 					heroVariationSettings
 						? `font-variation-settings: ${heroVariationSettings}; `
 						: ''
-				}text-align: ${alignment}; text-transform: ${caseTransform};`
+				}text-align: ${alignment}; text-transform: ${caseTransform};${noSynthesis}`
 			: ''
 	);
 
-	function faceStyle(weight: number, style: string): string {
+	// An installed family's rows ask for the family by name and let the OS pick each cut. A
+	// Discover family's rows each draw their own file, once it has loaded.
+	function faceStyle(face: InspectedFace): string {
 		if (!family) return '';
-		return `font-family: ${safeFontStack(family.name)}; font-weight: ${weight}; font-style: ${
-			style === 'italic' ? 'italic' : 'normal'
-		}; font-size: ${stylesSize}px; text-align: ${alignment}; text-transform: ${caseTransform};`;
+		const drawnBy = faceFonts ? faceFonts.family(face.id) : family.name;
+		return `font-family: ${safeFontStack(drawnBy)}; font-weight: ${face.weight}; font-style: ${
+			face.style === 'italic' ? 'italic' : 'normal'
+		}; font-size: ${stylesSize}px; text-align: ${alignment}; text-transform: ${caseTransform};${noSynthesis}`;
 	}
 
 	// A stepped weight row draws the variable face at one wght value while carrying whatever
@@ -377,7 +458,44 @@
 		const settings = variationSettings(weight);
 		return `font-family: ${safeFontStack(renderFamily)}; font-weight: ${weight}; font-style: ${
 			selectedFace?.style === 'italic' ? 'italic' : 'normal'
-		}; ${settings ? `font-variation-settings: ${settings}; ` : ''}font-size: ${stylesSize}px; text-align: ${alignment}; text-transform: ${caseTransform};`;
+		}; ${settings ? `font-variation-settings: ${settings}; ` : ''}font-size: ${stylesSize}px; text-align: ${alignment}; text-transform: ${caseTransform};${noSynthesis}`;
+	}
+
+	// Fetches a style row's file when the row comes near the viewport, so opening a family with
+	// eighteen cuts downloads the ones being read, not all eighteen.
+	function loadFaceWhenNear(node: HTMLElement, face: InspectedFace) {
+		const fonts = faceFonts;
+		if (!fonts) return;
+		if (typeof IntersectionObserver === 'undefined') {
+			fonts.request(face);
+			return;
+		}
+		const observer = new IntersectionObserver(
+			(entries) => {
+				if (!entries.some((entry) => entry.isIntersecting)) return;
+				fonts.request(face);
+				observer.disconnect();
+			},
+			{ rootMargin: '240px 0px' }
+		);
+		observer.observe(node);
+		return { destroy: () => observer.disconnect() };
+	}
+
+	// The files a specimen template draws its blocks in: the cut nearest each block's weight and
+	// posture. `null` for an installed family, which the templates draw by name.
+	function specimenFace(weight: number, italic: boolean): InspectedFace | null {
+		return faceFonts && family ? nearestFace(family.faces, weight, italic) : null;
+	}
+
+	function specimenFont(weight: number, italic: boolean): string | null {
+		const face = specimenFace(weight, italic);
+		return face && faceFonts ? faceFonts.family(face.id) : null;
+	}
+
+	function requestSpecimenFont(weight: number, italic: boolean) {
+		const face = specimenFace(weight, italic);
+		if (face) faceFonts?.request(face);
 	}
 
 	function setAxisValue(tag: string, value: number) {
@@ -396,7 +514,10 @@
 	// weight does not, since the selected face does not change.
 	$effect(() => {
 		const face = selectedFace;
-		const isVariable = Boolean(family?.variable);
+		// A Discover file says for itself whether it is variable; an installed family's cuts
+		// are registered the way they always were, by the family.
+		const isVariable = family?.catalogue ? face?.variable === true : Boolean(family?.variable);
+		const answers = inspector;
 		exactFaceFamily = null;
 		exactFaceUnavailable = false;
 		if (!face) return;
@@ -406,7 +527,7 @@
 		let heldFamily: string | null = null;
 		void (async () => {
 			try {
-				const validated = await previewFontFace(face.id);
+				const validated = await answers.previewFace(face.id);
 				await activateLocalFontPreview(validated, {
 					// A variable face has to advertise a range or the web view treats it as a
 					// single 400 cut and fakes the rest; a static face advertises its own
@@ -478,7 +599,8 @@
 
 		let cancelled = false;
 		inspectionLoading = true;
-		void inspectFontFace(faceId)
+		void inspector
+			.inspectFace(faceId)
 			.then((inspection) => {
 				if (!cancelled && inspection.faceId === faceId) faceInspection = inspection;
 			})
@@ -526,7 +648,8 @@
 		let cancelled = false;
 		const timer = window.setTimeout(() => {
 			glyphOutlineLoading = true;
-			void inspectFontGlyphOutline({ faceId, codepoint, variations })
+			void inspector
+				.inspectGlyphOutline({ faceId, codepoint, variations })
 				.then((outline) => {
 					if (cancelled) return;
 					glyphOutlineCache.set(cacheKey, outline);
@@ -643,15 +766,37 @@
 		if (lockedGlyph === null) selectedGlyph = glyph;
 	}
 
-	function faceMenu(face: FontFamilySummary['faces'][number]) {
+	function faceMenu(face: InspectedFace) {
+		// A Discover file is not on this computer, so it has no file to show and no path to copy.
+		const onDisk = !family?.catalogue && onRevealFile && onCopyFilePath;
 		return faceContextMenu({
 			familyName: family?.name ?? '',
 			face,
 			native,
-			onRevealFile: () => onRevealFile(face.id),
-			onCopyFilePath: () => onCopyFilePath(face.id),
+			onRevealFile: onDisk ? () => onRevealFile(face.id) : undefined,
+			onCopyFilePath: onDisk ? () => onCopyFilePath(face.id) : undefined,
 			onCopy
 		});
+	}
+
+	// How much of a Discover family FontNest has installed, in the words the header uses.
+	function catalogueStatus(catalogue: NonNullable<InspectedFamily['catalogue']>, files: number) {
+		if (catalogue.installedCount === 0) {
+			return {
+				label: 'Not installed',
+				description: `Shown from ${catalogue.provider}. Nothing has been added to this computer.`
+			};
+		}
+		if (catalogue.installedCount >= files) {
+			return {
+				label: 'Installed',
+				description: `FontNest installed this family from ${catalogue.provider}.`
+			};
+		}
+		return {
+			label: `${catalogue.installedCount} of ${files} installed`,
+			description: `FontNest installed some of this family's files from ${catalogue.provider}.`
+		};
 	}
 
 	function glyphMenu(codepoint: number) {
@@ -733,7 +878,7 @@
 		parserLoading = true;
 		parserError = '';
 		try {
-			await exportFontFaceParserJson({ faceId, exportId }, (event) => {
+			await inspector.exportParserJson({ faceId, exportId }, (event) => {
 				// A late message from an export the user already moved on from must not
 				// overwrite the snapshot now on screen.
 				if (activeParserExportId !== exportId) return;
@@ -833,7 +978,7 @@
 			<header class="preview-header">
 				<button type="button" class="back-action" onclick={onBack}>
 					<span class="back-icon"><Icon name="chevron" size={15} /></span>
-					Library
+					{backLabel}
 				</button>
 
 				<div class="heading-row">
@@ -841,23 +986,51 @@
 						<h1
 							id="font-preview-title"
 							class="family-name"
-							style={`font-family: ${safeFontStack(family.name)}; font-weight: ${nameWeight};`}
+							class:font-pending={titlePending}
+							style={`font-family: ${safeFontStack(titleFamily)}; font-weight: ${nameWeight};${noSynthesis}`}
 						>
 							{family.name}
 						</h1>
 						<ul class="fact-chips">
-							<li
-								class:chip-strong={!isSystemOnly(family.origins)}
-								title={familyOrigin(family.origins).description}
-							>
-								{familyOrigin(family.origins).label}
-							</li>
-							{#each family.formats as format (format)}
-								<li>{format}</li>
-							{/each}
-							<li>{family.faceCount} {family.faceCount === 1 ? 'face' : 'faces'}</li>
-							<li>{family.fileCount} {family.fileCount === 1 ? 'file' : 'files'}</li>
-							<li>{family.monospaced ? 'Monospaced' : 'Proportional'}</li>
+							{#if family.catalogue}
+								{@const status = catalogueStatus(
+									family.catalogue,
+									family.fileCount
+								)}
+								<!-- Said in words and said first: nothing else about the page tells
+								     a font that is on this computer from one that is not. -->
+								<li class="chip-strong" title={status.description}>
+									{status.label}
+								</li>
+								<li>{family.catalogue.provider}</li>
+								<li>{catalogueCategoryLabel(family.catalogue.category)}</li>
+								<li>
+									{family.fileCount}
+									{family.fileCount === 1 ? 'file' : 'files'}
+								</li>
+								<li title="The licence the catalogue lists for this family.">
+									{family.catalogue.license}
+								</li>
+							{:else}
+								<li
+									class:chip-strong={!isSystemOnly(family.origins)}
+									title={familyOrigin(family.origins).description}
+								>
+									{familyOrigin(family.origins).label}
+								</li>
+								{#each family.formats as format (format)}
+									<li>{format}</li>
+								{/each}
+								<li>
+									{family.faceCount}
+									{family.faceCount === 1 ? 'face' : 'faces'}
+								</li>
+								<li>
+									{family.fileCount}
+									{family.fileCount === 1 ? 'file' : 'files'}
+								</li>
+								<li>{family.monospaced ? 'Monospaced' : 'Proportional'}</li>
+							{/if}
 							{#if family.variable}
 								<li
 									class="chip-strong"
@@ -873,17 +1046,26 @@
 							{/if}
 						</ul>
 					</div>
-					<button
-						type="button"
-						class:pinned
-						class="sidebar-action"
-						aria-pressed={pinned}
-						onclick={onTogglePinned}
-					>
-						<Icon name="bookmark" size={16} />
-						<span>{pinned ? 'Saved' : 'Save to sidebar'}</span>
-					</button>
+					<div class="heading-actions">
+						<button
+							type="button"
+							class:pinned
+							class="sidebar-action"
+							aria-pressed={pinned}
+							onclick={onTogglePinned}
+						>
+							<Icon name="bookmark" size={16} />
+							<span>{pinned ? 'Saved' : 'Save to sidebar'}</span>
+						</button>
+						{@render headerActions?.()}
+					</div>
 				</div>
+				{#if notice}
+					<p class="header-notice" role="note">
+						<Icon name="alert" size={15} />
+						<span>{notice}</span>
+					</p>
+				{/if}
 			</header>
 
 			<span bind:this={sentinelEl} class="scroll-sentinel" aria-hidden="true"></span>
@@ -1060,10 +1242,23 @@
 			</div>
 
 			<div class="tester">
+				{#if heroUnavailable}
+					<div class="coverage-warning load-failure" role="status">
+						<p>
+							FontNest could not download this style, so the sample below is in a
+							fallback font, not {family.name}.
+						</p>
+						{#if onRetry}
+							<button type="button" onclick={onRetry}>Try again</button>
+						{/if}
+					</div>
+				{/if}
 				<!-- svelte-ignore a11y_no_noninteractive_element_to_interactive_role -->
 				<p
 					bind:this={specimenEl}
 					class="specimen"
+					class:font-pending={heroPending && !heroUnavailable}
+					aria-busy={heroPending && !heroUnavailable ? 'true' : undefined}
 					style={heroStyle}
 					contenteditable="plaintext-only"
 					role="textbox"
@@ -1134,6 +1329,8 @@
 				familyName={family.name}
 				{previewText}
 				weight={previewWeight}
+				resolveFont={faceFonts ? specimenFont : undefined}
+				onNeedFont={faceFonts ? requestSpecimenFont : undefined}
 			/>
 
 			<section
@@ -1181,14 +1378,21 @@
 						{/each}
 					{:else}
 						{#each family.faces as face, index (face.id)}
+							{@const fileFailed = faceFonts?.failed(face.id) ?? false}
+							{@const filePending =
+								faceFonts !== null && !fileFailed && !faceFonts.family(face.id)}
 							<li
 								use:contextMenu={() => faceMenu(face)}
+								use:loadFaceWhenNear={face}
 								class="style-row"
 								style={`--row-index: ${index};`}
 							>
 								<div class="style-meta">
 									<strong>{face.styleName || weightName(face.weight)}</strong>
 									<span class="style-tags">
+										{#if fileFailed}
+											<span class="tag-unavailable">Preview unavailable</span>
+										{/if}
 										<span>{face.weight}</span>
 										{#if face.style === 'italic'}<span class="tag-italic"
 												>Italic</span
@@ -1198,7 +1402,9 @@
 								</div>
 								<p
 									class="style-specimen"
-									style={faceStyle(face.weight, face.style)}
+									class:font-pending={filePending}
+									aria-busy={filePending ? 'true' : undefined}
+									style={faceStyle(face)}
 								>
 									{displayText}
 								</p>
@@ -1288,7 +1494,12 @@
 
 				<div class="glyph-layout">
 					<div class="glyph-catalogue" style={`--glyph-size: ${glyphSize}px;`}>
-						{#if coverageRenderingApproximate}
+						{#if coverageRenderingApproximate && family.catalogue}
+							<p class="coverage-warning" role="status">
+								FontNest could not download this file, so the characters below are
+								drawn in a fallback font and do not show what {family.name} looks like.
+							</p>
+						{:else if coverageRenderingApproximate}
 							<p class="coverage-warning" role="status">
 								FontNest could not load this face's own file, so the characters
 								below are drawn through the installed family name. Your system can
@@ -1560,9 +1771,9 @@
 									{#if glyphViewMode !== 'fill' && (glyphOutlineLoading || glyphOutlineError || (glyphOutline && !glyphOutline.outlineAvailable))}
 										<p class="glyph-outline-status">
 											{glyphOutlineLoading
-												? 'Tracing glyph outlineâ€¦'
+												? 'Tracing glyph outline…'
 												: glyphOutlineError ||
-													'No vector outline â€” showing the filled glyph.'}
+													'No vector outline, so this is the filled glyph.'}
 										</p>
 									{/if}
 								</div>
@@ -1652,6 +1863,40 @@
 				</div>
 				<div class="details-grid">
 					<div class="parsed-summary">
+						{#if family.catalogue}
+							<!-- What the catalogue says about the family, as distinct from what the
+							     parser reads out of the selected file below. -->
+							<dl class="summary catalogue-summary" aria-label="Catalogue listing">
+								<div>
+									<dt>Source</dt>
+									<dd>{family.catalogue.provider}</dd>
+								</div>
+								<div>
+									<dt>Licence</dt>
+									<dd>{family.catalogue.license}</dd>
+								</div>
+								<div>
+									<dt>Scripts</dt>
+									<dd>{family.catalogue.subsets.join(' · ') || 'Not listed'}</dd>
+								</div>
+								<div>
+									<dt>Catalogue version</dt>
+									<dd>{family.catalogue.version}</dd>
+								</div>
+								<div>
+									<dt>Updated</dt>
+									<dd>{family.catalogue.lastModified}</dd>
+								</div>
+								<div>
+									<dt>Download</dt>
+									<dd>
+										{family.fileCount}
+										{family.fileCount === 1 ? 'file' : 'files'} ·
+										{formatBytes(family.catalogue.totalBytes)}
+									</dd>
+								</div>
+							</dl>
+						{/if}
 						{#if inspectionLoading}
 							<div class="details-loading" aria-live="polite">
 								<span></span><span></span><span></span><span></span>
@@ -1667,10 +1912,14 @@
 										<dd>{faceInspection.names.fullName}</dd>
 									</div>
 								{/if}
-								<div>
-									<dt>PostScript name</dt>
-									<dd>{selectedFace.postScriptName || 'Not provided'}</dd>
-								</div>
+								<!-- The catalogue does not list one, so a Discover file has none to
+								     show until it is installed and scanned. -->
+								{#if !family.catalogue}
+									<div>
+										<dt>PostScript name</dt>
+										<dd>{selectedFace.postScriptName || 'Not provided'}</dd>
+									</div>
+								{/if}
 								{#if faceInspection.names.version}
 									<div>
 										<dt>Version</dt>
@@ -1814,12 +2063,20 @@
 						{/if}
 					</div>
 
-					<div class="faces-table" role="table" aria-label="Installed faces">
+					<div
+						class="faces-table"
+						role="table"
+						aria-label={family.catalogue
+							? 'Font files in this family'
+							: 'Installed faces'}
+					>
 						<div class="faces-head" role="row">
 							<span role="columnheader">Style</span>
 							<span role="columnheader">Weight</span>
 							<span role="columnheader">File</span>
-							<span role="columnheader">Origin</span>
+							<span role="columnheader"
+								>{family.catalogue ? 'Download' : 'Origin'}</span
+							>
 						</div>
 						{#each family.faces as face (face.id)}
 							<div
@@ -1841,12 +2098,25 @@
 								<span role="cell" class="face-file" title={face.fileName}
 									>{face.fileName}</span
 								>
-								<span
-									role="cell"
-									class="face-origin"
-									title={fontOrigin(face.origin).description}
-									>{fontOrigin(face.origin).label}</span
-								>
+								{#if face.origin}
+									<span
+										role="cell"
+										class="face-origin"
+										title={fontOrigin(face.origin).description}
+										>{fontOrigin(face.origin).label}</span
+									>
+								{:else}
+									<span
+										role="cell"
+										class="face-origin"
+										title={face.installed
+											? 'FontNest has installed this file.'
+											: 'Not on this computer.'}
+										>{face.installed
+											? 'Installed'
+											: formatBytes(face.sizeBytes ?? 0)}</span
+									>
+								{/if}
 							</div>
 						{/each}
 					</div>
@@ -1931,8 +2201,8 @@
 		<div class="missing-preview">
 			<div class="missing-icon"><Icon name="font" size={24} /></div>
 			<h1 id="font-preview-title">This font is no longer available</h1>
-			<p>Return to the library and choose another family to preview.</p>
-			<button type="button" onclick={onBack}>Return to library</button>
+			<p>Go back and choose another family to preview.</p>
+			<button type="button" onclick={onBack}>Back to {backLabel}</button>
 		</div>
 	{/if}
 </section>
@@ -2070,6 +2340,83 @@
 
 	.sidebar-action.pinned :global(svg) {
 		fill: currentColor;
+	}
+
+	/* Save sits first and whatever the family's source adds comes after it, so the page's one
+	   primary action (Install, for a Discover family) lands at the outer edge. */
+	.heading-actions {
+		display: flex;
+		flex: none;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: flex-end;
+		gap: var(--space-sm);
+	}
+
+	/* A Discover file still on its way. The text is in the fallback font until it lands, so it is
+	   held back: a system font must not pass for the family being inspected. */
+	.font-pending {
+		opacity: 0.32;
+	}
+
+	.family-name {
+		transition: opacity var(--motion-standard);
+	}
+
+	.header-notice {
+		display: flex;
+		max-width: 72ch;
+		align-items: flex-start;
+		gap: var(--space-sm);
+		margin: 12px 0 0;
+		color: var(--color-warning);
+		font-size: var(--text-body-sm);
+		line-height: 1.5;
+	}
+
+	.header-notice span {
+		color: var(--color-muted);
+	}
+
+	/* Optically centered on the first line of the notice. */
+	.header-notice :global(svg) {
+		flex: none;
+		margin-top: 2px;
+	}
+
+	.load-failure {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--space-sm) var(--space-lg);
+	}
+
+	.load-failure p {
+		flex: 1 1 32ch;
+		margin: 0;
+	}
+
+	.load-failure button {
+		flex: none;
+		min-height: 32px;
+		padding: 0 12px;
+		border: 1px solid var(--color-border);
+		border-radius: var(--radius-md);
+		color: var(--color-text);
+		background: var(--color-control);
+		font-size: var(--text-label);
+		font-weight: 650;
+		cursor: pointer;
+	}
+
+	.load-failure button:hover {
+		background: var(--color-hover);
+	}
+
+	.load-failure button:focus-visible {
+		outline: 2px solid var(--color-focus);
+		outline-offset: 2px;
 	}
 
 	.scroll-sentinel {
@@ -2246,7 +2593,9 @@
 		overflow-wrap: anywhere;
 		outline: none;
 		cursor: text;
-		transition: font-size var(--motion-standard);
+		transition:
+			font-size var(--motion-standard),
+			opacity var(--motion-standard);
 	}
 
 	.specimen:empty::before {
@@ -2529,13 +2878,19 @@
 		color: var(--color-text);
 	}
 
+	.tag-unavailable {
+		color: var(--color-warning);
+	}
+
 	.style-specimen {
 		margin: 0;
 		color: var(--color-text);
 		line-height: 1.14;
 		letter-spacing: -0.015em;
 		overflow-wrap: anywhere;
-		transition: font-size var(--motion-fast);
+		transition:
+			font-size var(--motion-fast),
+			opacity var(--motion-standard);
 	}
 
 	/* Glyphs — catalogue on the left, live inspector on the right */
@@ -3148,6 +3503,11 @@
 		overflow-wrap: anywhere;
 	}
 
+	/* The catalogue's listing reads as its own group above what the parser found in the file. */
+	.catalogue-summary {
+		margin-bottom: var(--space-xl);
+	}
+
 	.metric-summary {
 		display: grid;
 		grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -3631,8 +3991,13 @@
 			gap: 16px;
 		}
 
-		.sidebar-action {
+		.heading-actions {
 			width: 100%;
+			justify-content: stretch;
+		}
+
+		.sidebar-action {
+			flex: 1 1 auto;
 			justify-content: center;
 		}
 
@@ -3702,6 +4067,7 @@
 			animation: none;
 		}
 
+		.family-name,
 		.specimen,
 		.style-specimen,
 		.parser-disclosure::after,

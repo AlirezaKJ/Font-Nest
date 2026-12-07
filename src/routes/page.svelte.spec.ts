@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
-import { describe, expect, it, onTestFinished } from 'vitest';
+import { beforeEach, describe, expect, it, onTestFinished } from 'vitest';
 
 import Page from './+page.svelte';
 
@@ -139,5 +139,188 @@ describe('searching from the title bar', () => {
 
 		await fireEvent.click(primary.getByRole('button', { name: /^Library/ }));
 		await waitFor(() => expect(searchBox().value).toBe('consolas'));
+	});
+});
+
+/**
+ * Discover loads previews as rows scroll in and the inspector watches what is under its sticky
+ * bar, both with an IntersectionObserver jsdom does not have. Only this global is put back
+ * afterwards: unstubbing all of them would take matchMedia too.
+ */
+function stubIntersectionObserver() {
+	const original = Object.getOwnPropertyDescriptor(globalThis, 'IntersectionObserver');
+	Object.defineProperty(globalThis, 'IntersectionObserver', {
+		configurable: true,
+		writable: true,
+		value: class {
+			observe() {}
+			unobserve() {}
+			disconnect() {}
+		}
+	});
+	onTestFinished(() => {
+		if (original) Object.defineProperty(globalThis, 'IntersectionObserver', original);
+		else Reflect.deleteProperty(globalThis, 'IntersectionObserver');
+	});
+}
+
+/** Opens Discover, opens a family's details there, and presses Open preview. */
+async function openDiscoverPreview(familyName: string) {
+	const primary = within(screen.getByRole('navigation', { name: 'Primary' }));
+	await fireEvent.click(primary.getByRole('button', { name: /^Discover/ }));
+	const row = await waitFor(() => {
+		const toggle = [...document.querySelectorAll('.discover-view .specimen-toggle')].find(
+			(candidate) => candidate.querySelector('strong')?.textContent === familyName
+		);
+		if (!toggle) throw new Error(`Discover lists no ${familyName}`);
+		return toggle;
+	});
+	await fireEvent.click(row);
+	await fireEvent.click(await screen.findByRole('button', { name: 'Open preview' }));
+	await screen.findByRole('heading', { level: 1, name: familyName });
+}
+
+function savedPreviews() {
+	return within(screen.getByRole('navigation', { name: /^Saved font previews/ }));
+}
+
+/** The view itself, apart from the sidebar, which has a Discover button of its own. */
+function mainView() {
+	return within(screen.getByRole('main'));
+}
+
+describe('a Discover family as a saved preview', () => {
+	// Saved previews are kept between launches, which in a browser means between tests.
+	beforeEach(() => localStorage.clear());
+
+	it('opens in the inspector and takes a tab that says it is not installed', async () => {
+		stubIntersectionObserver();
+		await app();
+
+		await openDiscoverPreview('JetBrains Mono');
+
+		expect(document.querySelector('.fact-chips li')?.textContent?.trim()).toBe('Not installed');
+		const tab = await savedPreviews().findByRole('button', {
+			name: 'JetBrains Mono, not installed'
+		});
+		expect(tab.getAttribute('aria-current')).toBe('page');
+	});
+
+	it('does not call a family FontNest installed not installed', async () => {
+		stubIntersectionObserver();
+		await app();
+
+		await openDiscoverPreview('Inter');
+
+		expect(document.querySelector('.fact-chips li')?.textContent?.trim()).toBe('Installed');
+		expect(await savedPreviews().findByRole('button', { name: 'Inter' })).toBeTruthy();
+		expect(savedPreviews().queryByRole('button', { name: /not installed/ })).toBeNull();
+	});
+
+	it('is saved from its row in Discover, which stays where it is', async () => {
+		stubIntersectionObserver();
+		await app();
+		const primary = within(screen.getByRole('navigation', { name: 'Primary' }));
+		await fireEvent.click(primary.getByRole('button', { name: /^Discover/ }));
+
+		await fireEvent.click(
+			await screen.findByRole('button', { name: 'Save JetBrains Mono to previews' })
+		);
+
+		const tab = await savedPreviews().findByRole('button', {
+			name: 'JetBrains Mono, not installed'
+		});
+		expect(tab.getAttribute('aria-current')).toBeNull();
+		expect(screen.getByRole('heading', { name: 'Discover' })).toBeTruthy();
+
+		await fireEvent.click(
+			screen.getByRole('button', { name: 'Remove JetBrains Mono from saved previews' })
+		);
+
+		await waitFor(() =>
+			expect(screen.queryByRole('navigation', { name: /^Saved font previews/ })).toBeNull()
+		);
+	});
+
+	it('goes back to Discover and keeps its tab, which opens it again', async () => {
+		stubIntersectionObserver();
+		await app();
+		await openDiscoverPreview('JetBrains Mono');
+
+		await fireEvent.click(mainView().getByRole('button', { name: 'Discover' }));
+		await screen.findByRole('heading', { name: 'Discover' });
+		const tab = savedPreviews().getByRole('button', { name: 'JetBrains Mono, not installed' });
+		expect(tab.getAttribute('aria-current')).toBeNull();
+
+		await fireEvent.click(tab);
+
+		await screen.findByRole('heading', { level: 1, name: 'JetBrains Mono' });
+	});
+
+	it('returns to Discover when its open tab is closed', async () => {
+		stubIntersectionObserver();
+		await app();
+		await openDiscoverPreview('JetBrains Mono');
+		await savedPreviews().findByRole('button', { name: 'JetBrains Mono, not installed' });
+
+		await fireEvent.click(
+			screen.getByRole('button', { name: 'Close saved preview for JetBrains Mono' })
+		);
+
+		await screen.findByRole('heading', { name: 'Discover' });
+		expect(screen.queryByRole('navigation', { name: /^Saved font previews/ })).toBeNull();
+	});
+
+	it('stays open when Save to sidebar is turned off, and loses only its tab', async () => {
+		stubIntersectionObserver();
+		await app();
+		await openDiscoverPreview('JetBrains Mono');
+		await savedPreviews().findByRole('button', { name: 'JetBrains Mono, not installed' });
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Saved' }));
+
+		await waitFor(() =>
+			expect(screen.queryByRole('navigation', { name: /^Saved font previews/ })).toBeNull()
+		);
+		expect(screen.getByRole('heading', { level: 1, name: 'JetBrains Mono' })).toBeTruthy();
+		expect(screen.getByRole('button', { name: 'Save to sidebar' })).toBeTruthy();
+	});
+
+	it('shares one list with library previews, in the order they were saved', async () => {
+		stubIntersectionObserver();
+		await app();
+		await openDiscoverPreview('JetBrains Mono');
+
+		const primary = within(screen.getByRole('navigation', { name: 'Primary' }));
+		await fireEvent.click(primary.getByRole('button', { name: /^Library/ }));
+		await fireEvent.input(searchBox(), { target: { value: 'consolas' } });
+		await fireEvent.click(await screen.findByRole('button', { name: /^Consolas/ }));
+		await fireEvent.click(await screen.findByRole('button', { name: /Open preview/ }));
+		await screen.findByRole('heading', { level: 1, name: 'Consolas' });
+
+		const tabs = [...document.querySelectorAll('.preview-nav-open .nav-label')].map(
+			(label) => label.textContent
+		);
+		expect(tabs).toEqual(['JetBrains Mono', 'Consolas']);
+		// The library family is the one on screen now, and the only tab marked current.
+		expect(
+			savedPreviews().getByRole('button', { name: 'Consolas' }).getAttribute('aria-current')
+		).toBe('page');
+		expect(
+			savedPreviews()
+				.getByRole('button', { name: 'JetBrains Mono, not installed' })
+				.getAttribute('aria-current')
+		).toBeNull();
+	});
+
+	it('finds the installed copy in the library from an installed family’s preview', async () => {
+		stubIntersectionObserver();
+		await app();
+		await openDiscoverPreview('Inter');
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Show in Library' }));
+
+		await screen.findByRole('heading', { name: 'Your fonts' });
+		expect(searchBox().value).toBe('Inter');
 	});
 });
