@@ -492,7 +492,6 @@ mod tests {
     }
 
     // A link would have a rebuild read, and a save write, wherever it leads.
-    #[cfg(windows)]
     #[test]
     fn a_link_where_the_copies_are_kept_saves_nothing_and_lists_nothing() {
         let temp = tempfile::tempdir().expect("a temporary directory");

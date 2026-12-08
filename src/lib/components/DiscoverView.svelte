@@ -14,17 +14,18 @@
 	import { writeClipboardText } from '$lib/context-menu/clipboard';
 	import { discoverFamilyContextMenu } from '$lib/context-menu/entries';
 	import {
-		UNREADABLE_STORAGE_STATUS,
 		asksBeforeInstalling,
 		formatDownloadSize,
 		installBlockedNotice,
 		installOutcomeMessage,
-		livePreviewFailedMessage
+		livePreviewFailedMessage,
+		unreadableStorageStatus
 	} from '$lib/discover/install';
 	import { KeyedTaskQueue, pickPreviewEvictionCandidate } from '$lib/discover/preview-queue';
 	import { pickPreviewArtifact } from '$lib/discover/preview-weights';
 	import { managedRecoveryNotice } from '$lib/discover/recovery-notice';
 	import { SAMPLE_FAMILIES, sampleDetails } from '$lib/discover/sample-families';
+	import { fontPlatform } from '$lib/fonts/platform.svelte';
 	import { removalRefusalNote } from '$lib/fonts/removal-refusals';
 	import {
 		activateInstalledGoogleFont,
@@ -250,10 +251,11 @@
 		if (nativeMode) {
 			void managedStorageStatus()
 				.then((status) => {
+					fontPlatform.note(status);
 					if (!destroyed) managedStorage = status;
 				})
 				.catch(() => {
-					if (!destroyed) managedStorage = UNREADABLE_STORAGE_STATUS;
+					if (!destroyed) managedStorage = unreadableStorageStatus(fontPlatform.platform);
 				});
 		}
 		void loadCatalogue(true);
@@ -686,7 +688,7 @@
 			confirmingInstall = false;
 			onToast(
 				livePreviewReady
-					? installOutcomeMessage(result)
+					? installOutcomeMessage(result, fontPlatform.platform)
 					: livePreviewFailedMessage(result.familyName),
 				livePreviewReady ? 'success' : 'error'
 			);
@@ -744,8 +746,8 @@
 			);
 			changed = result.installedArtifactIds.length > 0;
 			markInstalled(result);
-			onToast(installOutcomeMessage(result), 'success');
-			// The row says Installed as soon as Windows has the font. Drawing it in this window under
+			onToast(installOutcomeMessage(result, fontPlatform.platform), 'success');
+			// The row says Installed as soon as the computer has the font. Drawing it in this window under
 			// its own name follows, and only a failure there is worth interrupting for.
 			const landed = new Set(result.installedArtifactIds);
 			void activateInstalledGoogleFont(
@@ -830,10 +832,10 @@
 			confirmingRemoval = false;
 			// A removal that kept files is not a failure, but it is not a clean success either:
 			// say what stayed behind rather than letting the count quietly disagree.
-			const kept = removalRefusalNote(result.refused);
+			const kept = removalRefusalNote(result.refused, fontPlatform.platform);
 			onToast(
 				result.removedArtifactIds.length
-					? `${result.familyName} was removed from your Windows account.${kept ? ` ${kept}` : ''}`
+					? `${fontPlatform.copy.removed(result.familyName)}${kept ? ` ${kept}` : ''}`
 					: kept || `${result.familyName} was already gone.`,
 				result.refused.length ? 'error' : 'success'
 			);
@@ -1070,7 +1072,7 @@
 											? undefined
 											: asks
 												? `Review ${family.family}’s files before installing`
-												: `Install every style of ${family.family} for your Windows account`}
+												: fontPlatform.copy.installHint(family.family)}
 										onclick={() => void installFromRow(family)}
 									>
 										{#if rowState === 'installing'}
@@ -1278,7 +1280,7 @@
 		open={confirmingRemoval}
 		titleId="removal-dialog-title"
 		title={`Remove ${details.family}?`}
-		message={`FontNest will unregister ${installedArtifacts.length} ${installedArtifacts.length === 1 ? 'file' : 'files'} and move them out of your font folder. Any file it cannot prove it installed is left where it is.`}
+		message={fontPlatform.copy.removeReview(installedArtifacts.length)}
 		facts={[
 			{ label: 'Scope', value: 'Current user' },
 			{ label: 'Files', value: String(installedArtifacts.length) },

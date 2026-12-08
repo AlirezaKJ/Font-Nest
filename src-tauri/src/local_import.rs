@@ -834,14 +834,12 @@ impl PreparedImport {
 
 #[cfg(test)]
 mod tests {
-    use super::{EmbeddingPermission, ImportVerdict, collect_candidates, review, review_bytes};
-    #[cfg(windows)]
-    use super::{ImportBatch, UNFINISHED};
-    #[cfg(windows)]
+    use super::{
+        EmbeddingPermission, ImportBatch, ImportVerdict, UNFINISHED, collect_candidates, review,
+        review_bytes,
+    };
     use crate::managed_faults::FakeComputer;
-    #[cfg(windows)]
     use crate::managed_installations::{ManagedInstallationRepository, OperationKind};
-    #[cfg(windows)]
     use crate::managed_operations::OperationTurn;
     use crate::managed_ownership::content_hash;
     use std::collections::HashSet;
@@ -852,18 +850,10 @@ mod tests {
     /// A real font from this computer, so the parser is tested against a font somebody shipped
     /// rather than against bytes a test invented.
     fn a_real_font() -> Vec<u8> {
-        let candidates = [
-            r"C:\Windows\Fonts\arial.ttf",
-            r"C:\Windows\Fonts\segoeui.ttf",
-            "/System/Library/Fonts/Helvetica.ttc",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        ];
-        for candidate in candidates {
-            if let Ok(bytes) = fs::read(candidate) {
-                return bytes;
-            }
-        }
-        panic!("no system font available to test against");
+        crate::test_fonts::one()
+            .expect("a system font to test against")
+            .bytes
+            .clone()
     }
 
     fn nothing_installed() -> HashSet<String> {
@@ -1022,15 +1012,16 @@ mod tests {
 
     // Fonts the operating system owns are already installed; copying one out of the system folder
     // and recording it as ours would be a claim FontNest has no business making.
-    #[cfg(windows)]
     #[test]
     fn a_font_the_operating_system_owns_is_refused() {
-        let system_font = PathBuf::from(r"C:\Windows\Fonts\arial.ttf");
-        if !system_font.exists() {
+        let Some(system_font) = crate::test_fonts::one() else {
             return;
-        }
+        };
 
-        let plan = review(&[system_font], &nothing_installed());
+        let plan = review(
+            std::slice::from_ref(&system_font.path),
+            &nothing_installed(),
+        );
 
         assert_eq!(plan.candidates[0].verdict, ImportVerdict::SystemOwned);
     }
@@ -1061,7 +1052,6 @@ mod tests {
     /// A batch holding one real font, read and waiting for its turn, and the computer it was
     /// planned for: a font folder and a registry inside the test's own directory. Neither test
     /// that uses it lets the font get as far as being installed, and both check that it did not.
-    #[cfg(windows)]
     fn a_waiting_batch(
         root: &std::path::Path,
     ) -> (ManagedInstallationRepository, FakeComputer, ImportBatch) {
@@ -1078,7 +1068,6 @@ mod tests {
 
     // Two imports of one file can be read before either has its turn. The second finds out when
     // its turn comes, from the ledger as it is then.
-    #[cfg(windows)]
     #[test]
     fn a_font_imported_while_this_one_waited_is_already_installed() {
         let temp = tempdir().expect("a temporary directory");
@@ -1099,7 +1088,6 @@ mod tests {
         assert!(computer.registry().is_empty(), "nothing was installed");
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_font_an_unfinished_operation_holds_is_left_out_of_an_import() {
         let temp = tempdir().expect("a temporary directory");

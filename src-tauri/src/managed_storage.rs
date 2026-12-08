@@ -25,7 +25,7 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard};
 
-use crate::dto::{FontOrigin, ManagedStorageRecovery, ManagedStorageStatus};
+use crate::dto::{FontOrigin, FontPlatform, ManagedStorageRecovery, ManagedStorageStatus};
 use crate::font_origin;
 use crate::font_platform::MANAGED_FILE_PREFIX;
 use crate::ledger_backup::{self, BackupSchedule};
@@ -144,6 +144,7 @@ impl ManagedStorage {
         ManagedStorageStatus {
             writable: session.recovery.is_none(),
             reason: session.recovery,
+            platform: FontPlatform::current(),
             recovered_operations: session.report.recovered,
             quarantined_operations: session.report.quarantined,
         }
@@ -499,29 +500,67 @@ fn verify_managed_folders(
 fn verify_font_folder(environment: &impl ManagedEnvironment) -> Result<(), ManagedFolderError> {
     let Some(directory) = environment.user_font_directory() else {
         // A platform FontNest cannot manage fonts on names no folder, and installs nothing there.
-        return if cfg!(windows) {
+        return if cfg!(any(windows, target_os = "linux")) {
             Err(ManagedFolderError::FontFolderUnknown)
         } else {
             Ok(())
         };
     };
-    match std::fs::symlink_metadata(&directory) {
-        Ok(_) => {}
-        // Nobody has installed a font for this account yet. The first install makes the folder.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+    let resolved = match std::fs::symlink_metadata(&directory) {
+        Ok(_) => {
+            // A link that leads nowhere fails here, which is the answer for one.
+            let resolved = std::fs::canonicalize(&directory)?;
+            if !resolved.is_dir() {
+                return Err(ManagedFolderError::FontFolderNotAFolder);
+            }
+            resolved
+        }
+        // Nobody has installed a font for this account yet, and the first install makes the
+        // folder. Where it will be made is already decided by the folders above it.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            where_it_would_be_made(&directory)?
+        }
         Err(error) => return Err(ManagedFolderError::Io(error)),
-    }
-    // A link that leads nowhere fails here, which is the answer for one.
-    let resolved = std::fs::canonicalize(&directory)?;
-    if !resolved.is_dir() {
-        return Err(ManagedFolderError::FontFolderNotAFolder);
-    }
+    };
     // The question removal asks of every font, asked of a font that would be written here.
     let would_be_installed = resolved.join(format!("{MANAGED_FILE_PREFIX}font.ttf"));
     if font_origin::classify(&would_be_installed, "") != FontOrigin::UserInstalled {
         return Err(ManagedFolderError::FontFolderElsewhere);
     }
     Ok(())
+}
+
+/// Where a folder that does not exist yet would be, once the first install has made it.
+///
+/// The nearest folder above it that exists is resolved, and the names that are still to be made
+/// are put back under it. A link anywhere on the way there is followed now, the way the install
+/// that makes the folder will follow it, so a font folder that leads somewhere removal would never
+/// take a font from is refused before the first font is written, not after.
+fn where_it_would_be_made(directory: &Path) -> Result<PathBuf, ManagedFolderError> {
+    let mut to_be_made = Vec::new();
+    let mut above = directory;
+    loop {
+        match std::fs::symlink_metadata(above) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(ManagedFolderError::Io(error)),
+        }
+        // A folder is always under something that exists. A path that runs out first names no
+        // place at all.
+        let (Some(name), Some(parent)) = (above.file_name(), above.parent()) else {
+            return Err(ManagedFolderError::FontFolderUnknown);
+        };
+        to_be_made.push(name);
+        above = parent;
+    }
+    let resolved = std::fs::canonicalize(above)?;
+    if !resolved.is_dir() {
+        return Err(ManagedFolderError::FontFolderNotAFolder);
+    }
+    Ok(to_be_made
+        .into_iter()
+        .rev()
+        .fold(resolved, |path, name| path.join(name)))
 }
 
 /// Makes the folder removed fonts are set aside in, and refuses one that is not a plain folder.
@@ -572,11 +611,50 @@ fn acquire_writer_lock(path: &Path) -> Result<File, ManagedStorageRecovery> {
         })
 }
 
-/// Placeholder for the platforms that cannot manage fonts yet. Creating the file proves the
-/// directory is writable but claims nothing about other processes; a real advisory lock lands with
-/// the macOS and Linux platform adapters, which are the first builds able to mutate font state
-/// there.
-#[cfg(not(windows))]
+/// Takes the interprocess writer lock on Linux: an exclusive `flock` on the lock file, asked for
+/// without waiting.
+///
+/// The lock belongs to this open of the file, not to the file or the process, so a second
+/// `FontNest` that opens the same file is refused, and so is a second session in this process.
+/// The kernel drops it when the handle closes, which a crash does too, so a lock file left behind
+/// never keeps the next launch out. Rust opens files close-on-exec, so the programs `FontNest`
+/// starts (`fc-cache`, the file manager) do not inherit the handle and cannot hold the lock past
+/// it.
+///
+/// It is advisory, which is all it needs to be: the only other writer is another `FontNest`, and
+/// that one asks. A filesystem that cannot lock at all leaves the session read-only.
+#[cfg(target_os = "linux")]
+fn acquire_writer_lock(path: &Path) -> Result<File, ManagedStorageRecovery> {
+    use rustix::fs::{FlockOperation, flock};
+    use rustix::io::Errno;
+
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|error| {
+            log::error!("The managed font writer lock could not be taken: {error}");
+            ManagedStorageRecovery::LedgerUnavailable
+        })?;
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(file),
+        Err(Errno::WOULDBLOCK) => {
+            log::error!("Another FontNest process holds the managed font writer lock.");
+            Err(ManagedStorageRecovery::Locked)
+        }
+        Err(error) => {
+            log::error!("The managed font writer lock could not be taken: {error}");
+            Err(ManagedStorageRecovery::LedgerUnavailable)
+        }
+    }
+}
+
+/// Placeholder for the platforms that cannot manage fonts. Creating the file proves the directory
+/// is writable but claims nothing about other processes; a real lock lands with the platform
+/// adapter that first lets a build change fonts there, as it did for Linux.
+#[cfg(not(any(windows, target_os = "linux")))]
 fn acquire_writer_lock(path: &Path) -> Result<File, ManagedStorageRecovery> {
     OpenOptions::new()
         .create(true)
@@ -598,9 +676,7 @@ mod tests {
     use crate::dto::ManagedStorageRecovery;
     use crate::ledger_backup;
     use crate::ledger_rebuild::{DAMAGED_DIRECTORY, RebuildSource};
-    use crate::managed_faults::FakeComputer;
-    #[cfg(windows)]
-    use crate::managed_faults::junction;
+    use crate::managed_faults::{FakeComputer, junction};
     use crate::managed_installations::{
         LEDGER_FILE_NAME, ManagedInstallationRepository, SCHEMA_VERSION,
     };
@@ -707,7 +783,6 @@ mod tests {
     // Installing writes into whatever the font folder leads to, and removing only ever takes a
     // font back out of a per-user font folder. A folder that leads anywhere else would be given
     // fonts that could never be removed again.
-    #[cfg(windows)]
     #[test]
     fn a_font_folder_that_leads_somewhere_else_makes_the_session_read_only() {
         let temp = tempfile::tempdir().expect("a temporary directory");
@@ -723,9 +798,38 @@ mod tests {
         read_only_because(&storage, ManagedStorageRecovery::ManagedFolderUnusable);
     }
 
-    // A profile that was moved leaves a junction where it used to be. The font folder is then
-    // reached by a second spelling, and is still this account's font folder.
-    #[cfg(windows)]
+    // The first install makes the font folder, and makes it wherever the folders above it lead.
+    // A link among those decides where the fonts would go before there is a font folder to look
+    // at, so it is followed before the first font is written and not found out after.
+    #[test]
+    fn a_font_folder_not_made_yet_that_would_be_made_somewhere_else_makes_the_session_read_only() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let computer = FakeComputer::in_profile(temp.path());
+        let above = computer.font_directory().parent().expect("a parent");
+        std::fs::create_dir_all(above.parent().expect("a parent")).expect("the way there");
+        let elsewhere = temp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).expect("somewhere else");
+        junction(&elsewhere, above);
+
+        let storage = ManagedStorage::initialize_on(temp.path(), &computer);
+
+        read_only_because(&storage, ManagedStorageRecovery::ManagedFolderUnusable);
+        assert!(!computer.font_directory().exists(), "and nothing was made");
+    }
+
+    #[test]
+    fn a_font_folder_not_made_yet_under_folders_that_are_not_there_either_is_fine() {
+        let temp = tempfile::tempdir().expect("a temporary directory");
+        let computer = FakeComputer::in_profile(&temp.path().join("nobody").join("yet"));
+
+        let storage = ManagedStorage::initialize_on(temp.path(), &computer);
+
+        assert!(storage.status().writable);
+    }
+
+    // A profile that was moved leaves a junction where it used to be, and a home folder kept on
+    // another disk leaves a symbolic link. The font folder is then reached by a second spelling,
+    // and is still this account's font folder.
     #[test]
     fn a_font_folder_reached_through_a_moved_profile_is_fine() {
         let temp = tempfile::tempdir().expect("a temporary directory");
@@ -741,7 +845,7 @@ mod tests {
         assert!(storage.status().writable);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn an_account_whose_font_folder_is_unknown_makes_the_session_read_only() {
         let temp = tempfile::tempdir().expect("a temporary directory");
@@ -765,7 +869,6 @@ mod tests {
 
     // Putting a font back and deleting one both check that the file is inside this folder. A
     // link here would move that line to wherever the link leads.
-    #[cfg(windows)]
     #[test]
     fn a_link_where_fonts_are_set_aside_makes_the_session_read_only() {
         let temp = tempfile::tempdir().expect("a temporary directory");
@@ -812,7 +915,7 @@ mod tests {
         assert!(!storage.is_operation_running());
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn a_second_holder_of_the_writer_lock_falls_back_to_read_only_recovery() {
         let temp = tempfile::tempdir().expect("a temporary directory");
@@ -894,7 +997,7 @@ mod tests {
 
     // A session whose ledger is damaged holds no lock, so another FontNest can be running beside
     // it. Two of them must not rebuild at once.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn another_fontnest_keeps_a_rebuild_out() {
         let temp = tempfile::tempdir().expect("a temporary directory");
@@ -920,7 +1023,7 @@ mod tests {
 
     // Working out a plan takes the lock and gives it back. Only a rebuild that went through
     // keeps it, because only then is there a session that may change fonts.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn a_plan_does_not_keep_the_writer_lock_and_a_rebuild_does() {
         let temp = tempfile::tempdir().expect("a temporary directory");
@@ -1002,7 +1105,6 @@ mod tests {
         assert!(!temp.path().join(DAMAGED_DIRECTORY).exists());
     }
 
-    #[cfg(windows)]
     #[test]
     fn every_operation_is_followed_by_a_copy_of_what_it_left() {
         use crate::managed_faults::suite::{Operation, Reported, World};

@@ -1,10 +1,11 @@
 <script lang="ts">
 	import { formatDownloadSize } from '$lib/discover/install';
+	import { fontPlatform } from '$lib/fonts/platform.svelte';
 
 	import ReviewDialog from './ReviewDialog.svelte';
 
 	/**
-	 * The install review: what FontNest is about to download, verify and register, read before
+	 * The install review: what FontNest is about to download, verify and install, read before
 	 * it happens. Discover's list and the preview of a Discover family both open this one, so the
 	 * review says the same thing wherever Install was pressed.
 	 */
@@ -38,7 +39,7 @@
 	{open}
 	titleId="install-dialog-title"
 	title={`Install ${familyName}?`}
-	message={`FontNest will download and verify ${fileCount} ${fileCount === 1 ? 'file' : 'files'}, then register them for your Windows account.`}
+	message={fontPlatform.copy.installReview(fileCount)}
 	note={duplicatesLocalFamily
 		? `A family named ${familyName} is already on this computer from another source. Installing adds FontNest’s copy beside it, and apps may pick either one.`
 		: ''}

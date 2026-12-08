@@ -85,6 +85,7 @@ function result(overrides: Partial<GoogleFontInstallResult> = {}): GoogleFontIns
 const WRITABLE: ManagedStorageStatus = {
 	writable: true,
 	reason: null,
+	platform: 'windows',
 	recoveredOperations: 0,
 	quarantinedOperations: 0
 };
@@ -320,6 +321,7 @@ describe('where installing is not possible', () => {
 		ipc.managedStorageStatus.mockResolvedValue({
 			writable: false,
 			reason: 'ledgerDamaged',
+			platform: 'windows',
 			recoveredOperations: 0,
 			quarantinedOperations: 0
 		});

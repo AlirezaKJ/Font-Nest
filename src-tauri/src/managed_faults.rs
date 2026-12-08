@@ -7,7 +7,10 @@
 //!   any of that back all go through [`ManagedEnvironment`]. [`FakeComputer`] stands in for it: a
 //!   font folder in a temporary directory, a registry held in memory, and a [`Fault`] it can be
 //!   told to meet. A fault either makes the step fail, which the operation hears about, or ends
-//!   the process at that step, which it does not.
+//!   the process at that step, which it does not. It keeps Windows' rules on every platform the
+//!   tests run on, because they are the stricter ones: Linux has no registry and nothing to load,
+//!   so an operation that holds up against every one of these steps failing holds up there, where
+//!   only the file steps can.
 //! - **The ledger.** [`LedgerFault`] puts a trigger in the `SQLite` file that refuses one kind of
 //!   write, so opening a journal entry, each commit and each close can be made to fail on their
 //!   own.
@@ -22,10 +25,6 @@
 //! Nothing here reaches the real font folder or the real registry. That is the reason installing
 //! goes through the environment at all: a test that broke a check used to be one bug away from
 //! installing a font on the machine running it.
-
-// The suite that uses all of this runs where fonts are installed. Elsewhere only the parts the
-// other modules' tests borrow are used.
-#![cfg_attr(not(windows), allow(dead_code))]
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -123,18 +122,11 @@ pub(crate) struct FakeComputer {
 }
 
 impl FakeComputer {
-    /// A computer whose per-user font folder is where Windows keeps one, under `profile`. The
-    /// folder is not made: nobody has installed a font for this account yet.
+    /// A computer whose per-user font folder is where this platform keeps one, under `profile`.
+    /// The folder is not made: nobody has installed a font for this account yet.
     pub(crate) fn in_profile(profile: &Path) -> Self {
         Self {
-            font_directory: Some(
-                profile
-                    .join("AppData")
-                    .join("Local")
-                    .join("Microsoft")
-                    .join("Windows")
-                    .join("Fonts"),
-            ),
+            font_directory: Some(crate::test_fonts::font_folder_in(profile)),
             registry: RefCell::new(BTreeMap::new()),
             artifacts: RefCell::new(HashMap::new()),
             armed: RefCell::new(Vec::new()),
@@ -445,6 +437,13 @@ pub(crate) fn junction(target: &Path, link: &Path) {
     assert!(made.status.success(), "the junction was not made: {made:?}");
 }
 
+/// Makes `link` a second way of reaching the folder `target`: a symbolic link, which is what a
+/// home folder kept on another disk has in its place.
+#[cfg(unix)]
+pub(crate) fn junction(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).expect("the link is made");
+}
+
 /// One kind of write the ledger refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LedgerFault {
@@ -518,9 +517,8 @@ pub(crate) fn mend_ledger(app_data_dir: &Path) {
 
 /// Every managed operation, run into every fault it can meet.
 ///
-/// The fonts are two Windows ships, so the suite runs where the application installs fonts and
-/// skips itself on a machine that has neither.
-#[cfg(windows)]
+/// The fonts are two the operating system ships, so the suite skips itself on a machine that has
+/// fewer.
 pub(crate) mod suite {
     use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet};
@@ -542,19 +540,11 @@ pub(crate) mod suite {
 
     const FAMILY: &str = "gf:test";
 
-    /// The two fonts every case works with: what the provider calls each, the file it publishes
-    /// it as, and the Windows font standing in for its bytes.
-    const FONTS: [(&str, &str, &str); 2] = [
-        (
-            "gf:test:regular",
-            "Test-Regular.ttf",
-            r"C:\Windows\Fonts\arial.ttf",
-        ),
-        (
-            "gf:test:bold",
-            "Test-Bold.ttf",
-            r"C:\Windows\Fonts\arialbd.ttf",
-        ),
+    /// The two fonts every case works with: what the provider calls each, and the file it
+    /// publishes it as. Two fonts from this computer stand in for their bytes.
+    const FONTS: [(&str, &str); 2] = [
+        ("gf:test:regular", "Test-Regular.ttf"),
+        ("gf:test:bold", "Test-Bold.ttf"),
     ];
 
     /// The managed operations, each as the request a person makes.
@@ -590,11 +580,15 @@ pub(crate) mod suite {
         Computer(Fault, usize),
         Ledger(LedgerFault),
         /// Another program has an installed font open and will not let it be moved or deleted.
-        /// Which font, counting from zero.
+        /// Which font, counting from zero. Only Windows keeps a file another program has open
+        /// where it is, so these three are met there and nowhere else.
+        #[cfg(windows)]
         FontInUse(usize),
         /// Another program has the first font's set-aside copy open in the same way.
+        #[cfg(windows)]
         CopyInUse,
         /// Another program opens the font as soon as it is registered again.
+        #[cfg(windows)]
         RestoredFontInUse,
         /// Something replaced the folder removed fonts are set aside in with a file.
         QuarantineIsAFile,
@@ -683,10 +677,11 @@ pub(crate) mod suite {
 
             let chosen_folder = profile.path().join("Downloads");
             std::fs::create_dir_all(&chosen_folder).expect("the folder fonts are imported from");
+            let (first, second) = crate::test_fonts::pair()?;
             let mut fonts = Vec::new();
             let mut chosen = Vec::new();
-            for (artifact_id, file_name, source) in FONTS {
-                let bytes = std::fs::read(source).ok()?;
+            for ((artifact_id, file_name), source) in FONTS.into_iter().zip([first, second]) {
+                let bytes = source.bytes.clone();
                 computer.publish(artifact_id, file_name, &bytes);
                 let file = chosen_folder.join(file_name);
                 std::fs::write(&file, &bytes).expect("a file to import");
@@ -851,6 +846,7 @@ pub(crate) mod suite {
             match obstacle {
                 Break::Computer(fault, occurrence) => self.computer.arm(fault, occurrence),
                 Break::Ledger(fault) => break_ledger(&self.app_data_dir, fault),
+                #[cfg(windows)]
                 Break::FontInUse(which) => {
                     let installed = self
                         .repository
@@ -862,6 +858,7 @@ pub(crate) mod suite {
                     self.computer
                         .open_elsewhere(Path::new(&installed.installed_path));
                 }
+                #[cfg(windows)]
                 Break::CopyInUse => {
                     let copy = self
                         .repository
@@ -871,6 +868,7 @@ pub(crate) mod suite {
                     self.computer
                         .open_elsewhere(Path::new(&copy.quarantine_path));
                 }
+                #[cfg(windows)]
                 Break::RestoredFontInUse => self.computer.open_registered_fonts_elsewhere(),
                 Break::QuarantineIsAFile => {
                     let quarantine = self.app_data_dir.join(QUARANTINE_DIRECTORY);
@@ -1110,8 +1108,9 @@ pub(crate) mod suite {
     /// One row per boundary: the operation, what is in its way, what it reports, whether its
     /// journal entry is left for the next launch, and what the ledger holds after that launch.
     macro_rules! cases {
-        ($($name:ident: $operation:ident, [$($obstacle:expr),+] => $reports:ident, $entry:ident, $settles:ident;)+) => {
+        ($($(#[$only:meta])* $name:ident: $operation:ident, [$($obstacle:expr),+] => $reports:ident, $entry:ident, $settles:ident;)+) => {
             $(
+                $(#[$only])*
                 #[test]
                 fn $name() {
                     check(
@@ -1126,7 +1125,9 @@ pub(crate) mod suite {
         };
     }
 
-    use Break::{Computer, CopyInUse, FontInUse, Ledger, QuarantineIsAFile, RestoredFontInUse};
+    use Break::{Computer, Ledger, QuarantineIsAFile};
+    #[cfg(windows)]
+    use Break::{CopyInUse, FontInUse, RestoredFontInUse};
     use Fault::{EndsAfter, EndsBefore, EndsWhileWriting, Refused};
     use LedgerFault::{
         CloseEntry, ForgetInstallation, ForgetSetAside, OpenEntry, RecordInstallation,
@@ -1204,6 +1205,7 @@ pub(crate) mod suite {
             Remove, [Computer(Refused(Unregister), 0)] => Failed, Open, Undone;
         a_removal_whose_second_font_cannot_be_unregistered_puts_the_first_back:
             Remove, [Computer(Refused(Unregister), 1)] => Failed, Open, Undone;
+        #[cfg(windows)]
         a_removal_of_a_font_another_program_has_open_is_put_back:
             Remove, [FontInUse(1)] => Failed, Open, Undone;
         a_removal_the_ledger_cannot_record_is_put_back:
@@ -1227,6 +1229,7 @@ pub(crate) mod suite {
     cases! {
         a_restore_the_journal_cannot_open_never_starts:
             PutBack, [Ledger(OpenEntry)] => Failed, Closed, Undone;
+        #[cfg(windows)]
         a_restore_of_a_copy_another_program_has_open_leaves_it_set_aside:
             PutBack, [CopyInUse] => Failed, Closed, Undone;
         a_restore_windows_will_not_register_is_set_back_aside:
@@ -1240,6 +1243,7 @@ pub(crate) mod suite {
         a_restore_that_cannot_be_set_back_aside_is_left_for_the_next_launch:
             PutBack, [Ledger(RecordInstallation), Computer(Refused(Unregister), 0)]
                 => Failed, Open, Undone;
+        #[cfg(windows)]
         a_restore_another_program_opened_is_set_back_aside_once_it_lets_go:
             PutBack, [Ledger(RecordInstallation), RestoredFontInUse] => Failed, Open, Undone;
         a_restore_cut_short_before_the_font_was_registered_is_set_back_aside:
@@ -1253,8 +1257,10 @@ pub(crate) mod suite {
     cases! {
         a_delete_the_journal_cannot_open_never_starts:
             Delete, [Ledger(OpenEntry)] => Failed, Closed, Undone;
+        #[cfg(windows)]
         a_delete_of_a_copy_another_program_has_open_keeps_it:
             Delete, [CopyInUse] => Failed, Closed, Undone;
+        #[cfg(windows)]
         a_delete_that_deleted_nothing_and_cannot_close_keeps_the_copy:
             Delete, [CopyInUse, Ledger(CloseEntry)] => Failed, Open, Undone;
         a_delete_the_ledger_cannot_record_is_finished_by_the_next_launch:

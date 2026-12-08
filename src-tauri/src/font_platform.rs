@@ -14,6 +14,19 @@ pub const MANAGED_FILE_PREFIX: &str = "FontNest-";
 #[cfg(windows)]
 const USER_FONTS_REGISTRY_KEY: &str = r"Software\Microsoft\Windows NT\CurrentVersion\Fonts";
 
+/// The folder `FontNest` installs into on Linux, inside the per-user font folder.
+#[cfg(target_os = "linux")]
+const LINUX_MANAGED_FOLDER: &str = "FontNest";
+
+/// How long a refresh of the fontconfig cache waits before it runs. See [`refresh_font_cache`].
+#[cfg(target_os = "linux")]
+const FONT_CACHE_REFRESH_DELAY: std::time::Duration = std::time::Duration::from_millis(750);
+
+/// Whether a refresh of the fontconfig cache is waiting to run.
+#[cfg(target_os = "linux")]
+static FONT_CACHE_REFRESH_WAITING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[derive(Debug, Clone)]
 pub struct ValidatedFontMetadata {
     pub family_name: String,
@@ -37,12 +50,17 @@ pub enum FontPlatformError {
     UserFontDirectoryUnavailable,
     #[error("the target font file already exists outside the FontNest ledger")]
     TargetConflict,
+    // Only Windows has a registry to hold another file's name, or a loader to turn a font down.
+    // The variants stay everywhere because what handles them is shared, and so is the stand-in
+    // computer the tests run on.
+    #[cfg_attr(not(windows), allow(dead_code))]
     #[error("the Windows font registry already contains a different file for this font")]
     RegistryConflict,
+    #[cfg_attr(not(windows), allow(dead_code))]
     #[error("the operating system rejected the font registration")]
     RegistrationFailed,
-    #[cfg(not(windows))]
-    #[error("font installation is currently supported on Windows only")]
+    #[cfg(not(any(windows, target_os = "linux")))]
+    #[error("font installation is supported on Windows and Linux only")]
     UnsupportedPlatform,
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -381,13 +399,62 @@ fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
     path.filter(|path| path.is_absolute())
 }
 
+/// Where `FontNest` keeps the fonts it installs for the signed-in account on Linux: a folder of
+/// its own inside the per-user font folder fontconfig reads.
+///
+/// Linux has no shell to ask. The per-user font folder is `fonts` under the XDG data directory,
+/// and that directory is whatever `XDG_DATA_HOME` and `HOME` say it is. fontconfig works it out
+/// from the same two variables, so a font written anywhere else would be one no program looks
+/// for. What stands in for the shell's answer is the check every session makes before it may
+/// change fonts (`managed_storage::verify_managed_folders`): the folder has to resolve somewhere
+/// that is a per-user font folder by its own path, whatever the environment called it.
+///
+/// A folder of its own keeps what `FontNest` installed apart from the fonts the person or another
+/// program put beside it. fontconfig reads the folders inside a font folder, so programs find
+/// these fonts the same way.
+///
+/// # Errors
+///
+/// Returns [`FontPlatformError::UserFontDirectoryUnavailable`] when neither variable names an
+/// absolute path.
+#[cfg(target_os = "linux")]
+pub fn user_font_directory() -> Result<PathBuf, FontPlatformError> {
+    linux_font_directory(
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+    .ok_or(FontPlatformError::UserFontDirectoryUnavailable)
+}
+
+/// The folder [`user_font_directory`] names for these two variables, without reading either.
+///
+/// The XDG base directory specification gives the rule: `XDG_DATA_HOME` when it is set to an
+/// absolute path, and `.local/share` under the home directory otherwise. A relative path is
+/// ignored, as the specification says to, because it would mean a different folder from wherever
+/// `FontNest` happened to be started.
+#[cfg(target_os = "linux")]
+fn linux_font_directory(
+    xdg_data_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let absolute = |value: Option<&std::ffi::OsStr>| {
+        value
+            .map(Path::new)
+            .filter(|path| path.is_absolute())
+            .map(Path::to_path_buf)
+    };
+    let data_home =
+        absolute(xdg_data_home).or_else(|| Some(absolute(home)?.join(".local").join("share")))?;
+    Some(data_home.join("fonts").join(LINUX_MANAGED_FOLDER))
+}
+
 /// Nothing installs fonts on a platform `FontNest` cannot manage, so it reports no managed
 /// directory either rather than naming one nothing may write to.
 ///
 /// # Errors
 ///
 /// Always returns [`FontPlatformError::UnsupportedPlatform`].
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn user_font_directory() -> Result<PathBuf, FontPlatformError> {
     Err(FontPlatformError::UnsupportedPlatform)
 }
@@ -428,7 +495,7 @@ pub fn registered_user_font_path(_value_name: &str) -> Option<String> {
 /// Returns [`FontPlatformError::InvalidMetadata`] or [`FontPlatformError::InvalidFont`] when the
 /// artifact cannot produce a safe managed file name, and
 /// [`FontPlatformError::UserFontDirectoryUnavailable`] when the user font directory is unknown.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn plan_user_font_installation(
     original_file_name: &str,
     source_hash: &str,
@@ -472,7 +539,7 @@ pub fn plan_installation_in(
 /// Recovery works from a journal that a crashed process wrote, so the path is checked again rather
 /// than trusted: it must be named like a managed font, sit directly in the real user font
 /// directory, and not be a symlink or junction that could redirect the delete somewhere else.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn is_managed_installation_path(path: &Path) -> bool {
     user_font_directory().is_ok_and(|font_directory| is_managed_path_in(&font_directory, path))
 }
@@ -506,7 +573,7 @@ pub fn is_managed_path_in(font_directory: &Path, path: &Path) -> bool {
 }
 
 /// Nothing is managed on a platform that cannot install fonts, so nothing may be deleted either.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn is_managed_installation_path(_path: &Path) -> bool {
     false
 }
@@ -537,7 +604,7 @@ pub fn staging_path(installed_path: &Path, operation_id: &str) -> Option<PathBuf
     Some(installed_path.with_file_name(format!(".{name}.{tag:016x}.tmp")))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn plan_user_font_installation(
     _original_file_name: &str,
     _source_hash: &str,
@@ -667,7 +734,32 @@ pub fn write_font_file(
     Ok(())
 }
 
-#[cfg(not(windows))]
+/// Carries out a plan that has already been written to the operation journal under
+/// `operation_id`, on Linux.
+///
+/// Writing the file is the whole installation. Linux keeps no registry of fonts: fontconfig
+/// serves whatever is in the folders it reads, and `FontNest`'s folder is inside one of them, so
+/// the font is in service as soon as its file is in place. The registration name in the plan is
+/// still journalled and recorded, because the ownership proof derives it again from the bytes and
+/// compares the two, but nothing on the computer is written under it.
+///
+/// As on Windows, nothing is announced here. The caller calls [`announce_font_change`] once for
+/// the whole batch.
+///
+/// # Errors
+///
+/// Returns what [`write_font_file`] returns: [`FontPlatformError::TargetConflict`] when something
+/// is already at the planned path, and the I/O error when the file cannot be written.
+#[cfg(target_os = "linux")]
+pub fn install_planned_user_font(
+    bytes: &[u8],
+    plan: &PlatformInstallation,
+    operation_id: &str,
+) -> Result<(), FontPlatformError> {
+    write_font_file(bytes, &plan.installed_path, operation_id)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn install_planned_user_font(
     _bytes: &[u8],
     _plan: &PlatformInstallation,
@@ -765,7 +857,33 @@ pub fn remove_installed_file(
     Ok(())
 }
 
-#[cfg(not(windows))]
+/// Takes back an installation on Linux: the copy `operation_id` was still writing, then the font
+/// itself. There is no registration to take back with them.
+///
+/// Both files are removed only while the installed path is still a managed font directly in
+/// `FontNest`'s own font folder ([`is_managed_installation_path`]), so a journal entry cannot
+/// point this at any other file.
+///
+/// # Errors
+///
+/// Returns [`FontPlatformError::TargetConflict`] when the file is no longer recognizably a managed
+/// font, and the I/O error when it or the staged copy exists but cannot be removed.
+#[cfg(target_os = "linux")]
+pub fn rollback_user_font(
+    installation: &PlatformInstallation,
+    operation_id: &str,
+) -> Result<(), FontPlatformError> {
+    remove_staged_copy(
+        &installation.installed_path,
+        operation_id,
+        is_managed_installation_path,
+    )?;
+    remove_installed_file(&installation.installed_path, is_managed_installation_path)?;
+    refresh_font_cache();
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn rollback_user_font(
     _installation: &PlatformInstallation,
     _operation_id: &str,
@@ -816,7 +934,27 @@ pub fn unregister_user_font(
     Ok(())
 }
 
-#[cfg(not(windows))]
+/// The Linux half of taking a font out of service, which is nothing but a note for fontconfig.
+///
+/// Linux has no registration to remove. A font is in service for as long as its file is in a
+/// folder fontconfig reads, so it goes out of service when the caller moves the file, which is
+/// the step after this one. The cache refresh is asked for here because a removal has no later
+/// step that could ask, and [`refresh_font_cache`] waits long enough for that move to be done.
+///
+/// # Errors
+///
+/// Never fails. It returns a `Result` because every platform's version does.
+#[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_wraps)] // The signature is the one every platform shares.
+pub fn unregister_user_font(
+    _registry_value_name: &str,
+    _path: &Path,
+) -> Result<(), FontPlatformError> {
+    refresh_font_cache();
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn unregister_user_font(
     _registry_value_name: &str,
     _path: &Path,
@@ -862,7 +1000,24 @@ pub fn register_user_font(registry_value_name: &str, path: &Path) -> Result<(), 
     Ok(())
 }
 
-#[cfg(not(windows))]
+/// The Linux half of putting a font back into service. The caller has already moved the file
+/// back into `FontNest`'s font folder, which is what puts it back, so all that is left is to tell
+/// fontconfig.
+///
+/// # Errors
+///
+/// Never fails. It returns a `Result` because every platform's version does.
+#[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_wraps)] // The signature is the one every platform shares.
+pub fn register_user_font(
+    _registry_value_name: &str,
+    _path: &Path,
+) -> Result<(), FontPlatformError> {
+    refresh_font_cache();
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn register_user_font(
     _registry_value_name: &str,
     _path: &Path,
@@ -905,8 +1060,89 @@ pub fn announce_font_change() {
     broadcast_font_change();
 }
 
-#[cfg(not(windows))]
+/// Tells fontconfig that `FontNest`'s fonts changed, once, for a whole batch of
+/// [`install_planned_user_font`] calls.
+#[cfg(target_os = "linux")]
+pub fn announce_font_change() {
+    refresh_font_cache();
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub const fn announce_font_change() {}
+
+/// Asks fontconfig to bring its cache of the per-user font folder up to date, shortly and in the
+/// background.
+///
+/// Nothing depends on this. Every program that uses fontconfig compares a font folder against
+/// the cache when it starts and reads the folder again when the two differ, so a font is in or
+/// out of service the moment its file moves. Running `fc-cache` only saves the next program that
+/// work. That is why a failure is logged and nothing else, and why this returns before anything
+/// has run.
+///
+/// The run waits a moment, and every request made while one is waiting is folded into it. A
+/// family of eighteen files asks eighteen times and needs one run, and a removal asks before it
+/// has moved the file.
+#[cfg(target_os = "linux")]
+fn refresh_font_cache() {
+    use std::sync::atomic::Ordering;
+
+    if FONT_CACHE_REFRESH_WAITING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let started = std::thread::Builder::new()
+        .name("fontnest-font-cache".to_owned())
+        .spawn(|| {
+            std::thread::sleep(FONT_CACHE_REFRESH_DELAY);
+            // Cleared before the run rather than after it, so a change made while `fc-cache` is
+            // working asks for another run instead of being folded into one that may miss it.
+            FONT_CACHE_REFRESH_WAITING.store(false, Ordering::Release);
+            run_fc_cache();
+        });
+    if let Err(error) = started {
+        FONT_CACHE_REFRESH_WAITING.store(false, Ordering::Release);
+        log::warn!(
+            "The fontconfig cache was not refreshed, because no thread could start: {error}"
+        );
+    }
+}
+
+/// Runs `fc-cache` on the per-user font folder and waits for it.
+///
+/// The folder is the one that holds `FontNest`'s own, not `FontNest`'s own: the first install
+/// makes a folder fontconfig has not seen, and the cache that lists a font folder's folders is
+/// its parent's. `fc-cache` reads only what changed, so the person's other fonts cost nothing.
+/// The folder is the only argument and nothing passes through a shell.
+#[cfg(target_os = "linux")]
+fn run_fc_cache() {
+    use std::process::{Command, Stdio};
+
+    let Some(font_folder) = user_font_directory()
+        .ok()
+        .and_then(|managed| managed.parent().map(Path::to_path_buf))
+    else {
+        return;
+    };
+    if !font_folder.is_dir() {
+        // Nothing was ever installed, so there is nothing for fontconfig to have cached.
+        return;
+    }
+    let outcome = Command::new("fc-cache")
+        .arg("--")
+        .arg(&font_folder)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    match outcome {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            log::warn!("fc-cache did not refresh the fontconfig cache: {status}");
+        }
+        Err(error) => {
+            log::warn!("fc-cache could not be started to refresh the fontconfig cache: {error}");
+        }
+    }
+}
 
 /// Sends `WM_FONTCHANGE` to every top-level window and returns without waiting for them.
 ///
@@ -1000,16 +1236,70 @@ mod tests {
         );
     }
 
+    // Both separators, on every platform. A backslash divides a path on Windows and is an
+    // ordinary character in a name everywhere else, where the name it is part of is still not one
+    // to keep.
     #[test]
     fn managed_file_names_cannot_escape_the_user_font_directory() {
-        let name = managed_file_name(
-            "..\\..\\Inter[opsz,wght].ttf",
-            "047c92f6e2212473dc436020afed689527076d44",
-        )
-        .expect("a safe managed name");
+        let hash = "047c92f6e2212473dc436020afed689527076d44";
 
-        assert_eq!(name, "FontNest-047c92f6e221-Inter_opsz_wght_.ttf");
-        assert!(!name.contains(['/', '\\']));
+        assert_eq!(
+            managed_file_name("../../Inter[opsz,wght].ttf", hash).expect("a safe managed name"),
+            "FontNest-047c92f6e221-Inter_opsz_wght_.ttf"
+        );
+        for original in [
+            "../../Inter[opsz,wght].ttf",
+            "..\\..\\Inter[opsz,wght].ttf",
+            "/usr/share/fonts/Inter[opsz,wght].ttf",
+        ] {
+            let name = managed_file_name(original, hash).expect("a safe managed name");
+
+            assert!(name.starts_with("FontNest-047c92f6e221-"), "{name}");
+            assert!(name.ends_with("Inter_opsz_wght_.ttf"), "{name}");
+            assert!(!name.contains(['/', '\\']), "{name}");
+            assert_eq!(
+                Path::new(&name).file_name(),
+                Some(std::ffi::OsStr::new(&name)),
+                "{name} names a file and nothing above it"
+            );
+        }
+    }
+
+    // fontconfig reads `fonts` under the XDG data directory, so that is where a font has to go
+    // to be found. The specification says a relative `XDG_DATA_HOME` is to be ignored, and an
+    // empty one is not set.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_linux_font_folder_is_fontnests_own_inside_the_one_fontconfig_reads() {
+        use std::ffi::OsStr;
+        use std::path::PathBuf;
+
+        use super::linux_font_directory;
+
+        let home = Some(OsStr::new("/home/akari"));
+        let under_home = Some(PathBuf::from("/home/akari/.local/share/fonts/FontNest"));
+
+        assert_eq!(linux_font_directory(None, home), under_home);
+        assert_eq!(
+            linux_font_directory(Some(OsStr::new("/data/akari")), home),
+            Some(PathBuf::from("/data/akari/fonts/FontNest"))
+        );
+        assert_eq!(
+            linux_font_directory(Some(OsStr::new("data")), home),
+            under_home,
+            "a relative data directory is ignored"
+        );
+        assert_eq!(
+            linux_font_directory(Some(OsStr::new("")), home),
+            under_home,
+            "an empty one is not set"
+        );
+        assert_eq!(
+            linux_font_directory(None, Some(OsStr::new("akari"))),
+            None,
+            "a home that is not a place names no font folder"
+        );
+        assert_eq!(linux_font_directory(None, None), None);
     }
 
     #[test]
@@ -1042,7 +1332,8 @@ mod tests {
     /// and no installed font can share.
     #[test]
     fn the_staged_copy_is_named_from_what_the_journal_holds() {
-        let installed = Path::new(r"C:\Fonts\FontNest-047c92f6e221-Cardo-Regular.otf");
+        let installed = Path::new("Fonts").join("FontNest-047c92f6e221-Cardo-Regular.otf");
+        let installed = installed.as_path();
         let operation = "google-fonts:gf:cardo:1723996800000000000:4242";
 
         let staged = staging_path(installed, operation).expect("a staged path");

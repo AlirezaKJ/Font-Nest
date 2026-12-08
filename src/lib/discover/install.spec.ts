@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
 
 import {
-	UNREADABLE_STORAGE_STATUS,
 	asksBeforeInstalling,
 	formatDownloadSize,
 	installBlockedNotice,
 	installOutcomeMessage,
-	livePreviewFailedMessage
+	livePreviewFailedMessage,
+	unreadableStorageStatus
 } from './install';
 
 describe('installBlockedNotice', () => {
@@ -16,6 +16,7 @@ describe('installBlockedNotice', () => {
 			installBlockedNotice({
 				writable: true,
 				reason: null,
+				platform: 'windows',
 				recoveredOperations: 0,
 				quarantinedOperations: 0
 			})
@@ -27,6 +28,7 @@ describe('installBlockedNotice', () => {
 			installBlockedNotice({
 				writable: false,
 				reason: 'ledgerDamaged',
+				platform: 'linux',
 				recoveredOperations: 0,
 				quarantinedOperations: 0
 			})
@@ -35,6 +37,7 @@ describe('installBlockedNotice', () => {
 			installBlockedNotice({
 				writable: false,
 				reason: 'locked',
+				platform: 'windows',
 				recoveredOperations: 0,
 				quarantinedOperations: 0
 			})
@@ -42,7 +45,20 @@ describe('installBlockedNotice', () => {
 	});
 
 	it('treats a status it could not read as a reason not to install', () => {
-		expect(installBlockedNotice(UNREADABLE_STORAGE_STATUS)).not.toBe('');
+		expect(installBlockedNotice(unreadableStorageStatus('linux'))).not.toBe('');
+		expect(unreadableStorageStatus('linux').platform).toBe('linux');
+	});
+
+	it('says this build installs nothing where it has no way to', () => {
+		expect(
+			installBlockedNotice({
+				writable: true,
+				reason: null,
+				platform: 'unsupported',
+				recoveredOperations: 0,
+				quarantinedOperations: 0
+			})
+		).toMatch(/Windows and Linux only/);
 	});
 });
 
@@ -66,23 +82,43 @@ describe('asksBeforeInstalling', () => {
 describe('what an install says afterwards', () => {
 	it('says the family was installed when files landed', () => {
 		expect(
-			installOutcomeMessage({
-				familyId: 'gf:inter',
-				familyName: 'Inter',
-				installedArtifactIds: ['gf:inter:000000000001'],
-				alreadyInstalledArtifactIds: []
-			})
+			installOutcomeMessage(
+				{
+					familyId: 'gf:inter',
+					familyName: 'Inter',
+					installedArtifactIds: ['gf:inter:000000000001'],
+					alreadyInstalledArtifactIds: []
+				},
+				'windows'
+			)
 		).toBe('Inter was installed for your Windows account.');
+	});
+
+	it('names Windows only where it installed on Windows', () => {
+		expect(
+			installOutcomeMessage(
+				{
+					familyId: 'gf:inter',
+					familyName: 'Inter',
+					installedArtifactIds: ['gf:inter:000000000001'],
+					alreadyInstalledArtifactIds: []
+				},
+				'linux'
+			)
+		).toBe('Inter was installed for your account.');
 	});
 
 	it('says so when there was nothing left to install', () => {
 		expect(
-			installOutcomeMessage({
-				familyId: 'gf:inter',
-				familyName: 'Inter',
-				installedArtifactIds: [],
-				alreadyInstalledArtifactIds: ['gf:inter:000000000001']
-			})
+			installOutcomeMessage(
+				{
+					familyId: 'gf:inter',
+					familyName: 'Inter',
+					installedArtifactIds: [],
+					alreadyInstalledArtifactIds: ['gf:inter:000000000001']
+				},
+				'linux'
+			)
 		).toBe('Inter is already managed by FontNest.');
 	});
 

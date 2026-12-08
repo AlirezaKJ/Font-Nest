@@ -25,7 +25,13 @@ function report(overrides: Partial<LedgerRebuildReport> = {}): LedgerRebuildRepo
 	return {
 		installed: 12,
 		setAside: 0,
-		status: { writable: true, reason: null, recoveredOperations: 0, quarantinedOperations: 0 },
+		status: {
+			writable: true,
+			reason: null,
+			platform: 'windows',
+			recoveredOperations: 0,
+			quarantinedOperations: 0
+		},
 		...overrides
 	};
 }
@@ -119,6 +125,7 @@ describe('what a finished rebuild says', () => {
 					status: {
 						writable: false,
 						reason: 'managedFolderUnusable',
+						platform: 'windows',
 						recoveredOperations: 0,
 						quarantinedOperations: 0
 					}

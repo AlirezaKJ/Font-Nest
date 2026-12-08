@@ -18,7 +18,9 @@ code does not meet them yet.
    network. The web view only presents and asks, through the wrappers in `src/lib/tauri/commands.ts`.
 2. Font bytes reach the web view only through the `fontnest-preview` protocol, by opaque handle,
    after Rust has validated them. Never send a font as Base64 or a `data:` URL; `font-src` must
-   never allow `data:`.
+   never allow `data:`. The CSP lists the protocol in both spellings, `fontnest-preview:` (Linux,
+   macOS) and `http://fontnest-preview.localhost` (Windows); a preview is blocked where its
+   system's spelling is missing.
 3. The web view names fonts by opaque ID, never by path. Paths come in only from a file dialog the
    person used, and Rust re-reads and re-validates them. `font_face_file_path` is the only command
    that hands a path back.
@@ -60,7 +62,8 @@ code does not meet them yet.
 16. Customization is data, or code sandboxed in Rust. Nothing from the customization folder runs in
     the web view or reaches IPC, and a theme reaches CSS only as a stylesheet Rust wrote from typed
     values. The CSP keeps `default-src 'self'`, no `script-src`, and `frame-src` and `object-src`
-    `'none'`; the only source customization adds is `http://fontnest-theme.localhost` in `img-src`.
+    `'none'`; the only source customization adds is the theme image protocol in `img-src`, in both
+    spellings (`fontnest-theme:` and `http://fontnest-theme.localhost`).
 17. Theme images and fonts reach the web view only by opaque handle, after Rust has decoded or
     validated them. Theme fonts use the `fontnest-preview` protocol like every font (invariant 2)
     and are pinned so preview eviction never takes the interface font.
@@ -97,10 +100,13 @@ code does not meet them yet.
     the person confirmed moves it, untouched, into `ledger-damaged/`. A session becomes writable
     after it started in one way only: these checks run again, in this order, when a rebuild has
     finished or when asking for one finds the ledger sound after all.
-24. Where the font folder is, what the registry says, and every change to the registry or to what
-    Windows has loaded go through `ManagedEnvironment`; only `SystemEnvironment` calls the Windows
-    font functions in `font_platform.rs`. Tests pass `managed_faults::FakeComputer`, so no test
-    installs, registers or announces a font on the machine it runs on.
+24. Where the font folder is, what the registry says, and every change to the registry, to what
+    Windows has loaded or to the fontconfig cache go through `ManagedEnvironment`; only
+    `SystemEnvironment` calls the platform functions in `font_platform.rs` (the Windows font
+    functions, `fc-cache` on Linux). Tests pass `managed_faults::FakeComputer`, so no test
+    installs, registers or announces a font on the machine it runs on. FontNest installs fonts on
+    Windows and Linux; a sentence that depends on which comes from `src/lib/fonts/platform.ts`,
+    never from a component.
 25. Recovery removes what is at the paths an install journalled, so an install or import refuses a
     path that already holds something (`font_platform::is_occupied`) before `begin_operation`. A
     move that falls back to copying takes its copy back when it cannot remove the original.

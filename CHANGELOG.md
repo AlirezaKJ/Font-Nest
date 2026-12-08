@@ -92,6 +92,14 @@ a bundled copy when you are offline.
   possible FontNest now saves a copy of the ledger after every install, import and removal, and
   keeps the latest from each of its last four sessions.
 
+- FontNest manages fonts on Linux now, not only on Windows. Installing from Discover, importing
+  files you already have, removing, putting back and deleting all work there, with the same
+  checks and the same record of every change. Your fonts go into a folder of FontNest's own inside
+  your font folder (`~/.local/share/fonts/FontNest`), so they stay apart from fonts you or another
+  program put there, and FontNest still removes only what it can prove it installed. An
+  application that was already open may need reopening before it lists a new font. There is no
+  Linux download yet, so for now this is for people who build FontNest themselves.
+
 ### Changed
 
 - Your settings are FontNest's own now, not the web view's. They used to live in browser storage,
@@ -222,6 +230,15 @@ a bundled copy when you are offline.
   file that was already in your font folder under the name FontNest was about to use, even though
   FontNest had not put it there. An install now stops before it begins when that file exists, and
   leaves it alone.
+
+- On Linux every preview was drawn in a stand-in font instead of the font it was meant to show,
+  in the library, in Discover and in the glyph grid alike. The window was turning away the fonts
+  FontNest handed it. Previews show the real font now, and a theme's images load there for the
+  same reason.
+
+- FontNest no longer talks about Windows when it is running somewhere else. A font the system
+  owns was said to belong to Windows, and Install promised to add a family to your Windows
+  account. What it says now describes the computer it is on.
 
 ### Security
 

@@ -3,9 +3,11 @@
  * whether this session may, why not when it may not, and what to say afterwards.
  */
 
+import type { FontPlatform } from '$lib/bindings/FontPlatform';
 import type { GoogleFontInstallResult } from '$lib/bindings/GoogleFontInstallResult';
 import type { ManagedStorageRecovery } from '$lib/bindings/ManagedStorageRecovery';
 import type { ManagedStorageStatus } from '$lib/bindings/ManagedStorageStatus';
+import { INSTALLS_NOTHING_NOTICE, installsFonts, platformCopy } from '$lib/fonts/platform';
 
 // Why FontNest is running as a read-only catalogue this session. The backend refuses managed
 // operations in every one of these cases, so the interface explains it up front instead of
@@ -21,25 +23,34 @@ const MANAGED_STORAGE_NOTICES: Record<ManagedStorageRecovery, string> = {
 		'FontNest cannot use the folder fonts are installed into or set aside in, so installing is off'
 };
 
-/** A status FontNest could not read is itself a reason not to offer installation. */
-export const UNREADABLE_STORAGE_STATUS: ManagedStorageStatus = {
-	writable: false,
-	reason: 'ledgerUnavailable',
-	recoveredOperations: 0,
-	quarantinedOperations: 0
-};
+/**
+ * A status FontNest could not read is itself a reason not to offer installation. The system it
+ * runs on is still known, from an earlier answer or from the default, so the wording stays right.
+ */
+export function unreadableStorageStatus(platform: FontPlatform): ManagedStorageStatus {
+	return {
+		writable: false,
+		reason: 'ledgerUnavailable',
+		platform,
+		recoveredOperations: 0,
+		quarantinedOperations: 0
+	};
+}
 
 /** Why installing is off this session, or an empty string when it is not. */
 export function installBlockedNotice(status: ManagedStorageStatus | null): string {
-	return status && !status.writable && status.reason
-		? MANAGED_STORAGE_NOTICES[status.reason]
-		: '';
+	if (!status) return '';
+	if (!installsFonts(status.platform)) return INSTALLS_NOTHING_NOTICE;
+	return !status.writable && status.reason ? MANAGED_STORAGE_NOTICES[status.reason] : '';
 }
 
-/** What to say once an install has answered. */
-export function installOutcomeMessage(result: GoogleFontInstallResult): string {
+/** What to say once an install has answered, in the words of the system it installed on. */
+export function installOutcomeMessage(
+	result: GoogleFontInstallResult,
+	platform: FontPlatform
+): string {
 	return result.installedArtifactIds.length
-		? `${result.familyName} was installed for your Windows account.`
+		? platformCopy(platform).installed(result.familyName)
 		: `${result.familyName} is already managed by FontNest.`;
 }
 

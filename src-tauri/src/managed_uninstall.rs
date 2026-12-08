@@ -1001,7 +1001,6 @@ mod tests {
         FontPlatformError, PlatformInstallation, ValidatedFontMetadata, managed_file_name,
         validate_font,
     };
-    #[cfg(windows)]
     use crate::managed_faults::junction;
     use crate::managed_installations::{
         ManagedInstallationRecord, ManagedInstallationRepository, OperationKind, OperationStep,
@@ -1013,9 +1012,6 @@ mod tests {
     };
     use std::sync::Barrier;
 
-    /// The same stand-in the authorization tests use: a font Windows ships, so the checks run on
-    /// real bytes without the repository having to carry a font it would need to license.
-    const SYSTEM_FONT: &str = r"C:\Windows\Fonts\arial.ttf";
     const PROVIDER: &str = "google-fonts";
     const FAMILY: &str = "gf:test";
     const ARTIFACT: &str = "gf:test:regular";
@@ -1125,14 +1121,12 @@ mod tests {
     /// One recorded, installed font: the file in a directory shaped like the per-user font
     /// directory, the registration pointing at it, and a committed ledger row claiming it.
     fn install(root: &Path) -> Option<Installation> {
-        let bytes = std::fs::read(SYSTEM_FONT).ok()?; // Not every machine has this font.
+        // The same stand-in the authorization tests use: a font the operating system ships, so
+        // the checks run on real bytes without the repository having to carry a font it would
+        // need to license. Not every machine has one.
+        let bytes = crate::test_fonts::one()?.bytes.clone();
         let font = validate_font(&bytes).expect("a system font parses");
-        let font_directory = root
-            .join("AppData")
-            .join("Local")
-            .join("Microsoft")
-            .join("Windows")
-            .join("Fonts");
+        let font_directory = crate::test_fonts::font_folder_in(root);
         std::fs::create_dir_all(&font_directory).expect("the user font directory");
         let app_data_dir = root.join("AppData").join("Roaming").join("FontNest");
         std::fs::create_dir_all(&app_data_dir).expect("the application data directory");
@@ -2251,9 +2245,8 @@ mod tests {
     }
 
     // The resolved path used to go into the ledger when a font was put back. Where the font folder
-    // is reached through a junction or a short name, that is not the path anything derives, and the
-    // font refused to be removed from then on.
-    #[cfg(windows)]
+    // is reached through a junction, a short name or a symbolic link, that is not the path
+    // anything derives, and the font refused to be removed from then on.
     #[test]
     fn a_font_put_back_can_be_removed_again_however_the_font_folder_is_spelled() {
         let temp = tempfile::tempdir().expect("a temporary directory");
@@ -2284,7 +2277,6 @@ mod tests {
 
     // A copy an earlier build set aside has the resolved path on its record. Putting it back is
     // where that is set right.
-    #[cfg(windows)]
     #[test]
     fn a_copy_recorded_under_its_resolved_path_is_put_back_under_the_usual_one() {
         let temp = tempfile::tempdir().expect("a temporary directory");

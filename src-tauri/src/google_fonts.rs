@@ -70,7 +70,7 @@ pub enum GoogleFontsError {
     Unfinished,
     #[error("the operating system rejected the font installation")]
     Platform,
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     #[error("font installation is unsupported on this platform")]
     UnsupportedPlatform,
 }
@@ -1111,7 +1111,7 @@ fn new_operation_id(family_id: &str) -> String {
 }
 
 fn map_platform_error(_error: &FontPlatformError) -> GoogleFontsError {
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     if matches!(_error, FontPlatformError::UnsupportedPlatform) {
         return GoogleFontsError::UnsupportedPlatform;
     }

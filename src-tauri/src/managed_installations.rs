@@ -2415,6 +2415,9 @@ mod tests {
                 .expect("the lookup"),
             "the path exactly as it was stored"
         );
+        // Only Windows has the second spelling. Anywhere else those four characters are part
+        // of a different file's name.
+        #[cfg(windows)]
         assert!(
             repository
                 .is_recorded_installation(&format!(r"\\?\{}", record.installed_path))

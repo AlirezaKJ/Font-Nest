@@ -840,9 +840,16 @@ fn format_codepoint(codepoint: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        CancelToken, MAX_GLYPH_ENTRIES, MAX_UNICODE_MAPPINGS, PARSER_VERSION, codepoint_ranges,
-        export_face_json, inspect_face, inspect_glyph_outline, table_directory,
+        CancelToken, PARSER_VERSION, codepoint_ranges, export_face_json, inspect_face,
+        inspect_glyph_outline, table_directory,
     };
+
+    /// A font the operating system ships, so the parser is tested on one somebody made.
+    fn a_system_font() -> &'static [u8] {
+        &crate::test_fonts::one()
+            .expect("a system font to test against")
+            .bytes
+    }
 
     #[test]
     fn table_directory_exports_font_records_without_binary_table_data() {
@@ -874,15 +881,13 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "windows")]
     #[test]
     fn a_cancelled_export_stops_instead_of_finishing_the_snapshot() {
-        let data = std::fs::read(r"C:\Windows\Fonts\arial.ttf")
-            .expect("Arial is part of the supported Windows font set");
+        let data = a_system_font();
         let cancel = CancelToken::default();
         cancel.cancel();
 
-        let error = export_face_json(&data, 0, &cancel).expect_err("a cancelled export gives up");
+        let error = export_face_json(data, 0, &cancel).expect_err("a cancelled export gives up");
 
         assert!(matches!(error, super::FontInspectionError::Cancelled));
     }
@@ -902,8 +907,8 @@ mod tests {
 
         assert!(snapshot.truncated, "a CJK face exceeds the section caps");
         assert!(snapshot.glyphs.total > snapshot.glyphs.included);
-        assert!(snapshot.glyphs.included as usize <= MAX_GLYPH_ENTRIES);
-        assert!(snapshot.unicode_mappings.included as usize <= MAX_UNICODE_MAPPINGS);
+        assert!(snapshot.glyphs.included as usize <= super::MAX_GLYPH_ENTRIES);
+        assert!(snapshot.unicode_mappings.included as usize <= super::MAX_UNICODE_MAPPINGS);
         assert!(snapshot.json.len() <= super::MAX_JSON_BYTES);
         assert_eq!(
             document["limits"]["glyphs"]["total"].as_u64(),
@@ -912,16 +917,14 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "windows")]
     #[test]
     fn installed_true_type_face_exports_metrics_and_parser_json() {
-        let data = std::fs::read(r"C:\Windows\Fonts\arial.ttf")
-            .expect("Arial is part of the supported Windows font set");
+        let data = a_system_font();
 
-        let inspection = inspect_face("face:test", &data, 0).expect("font metrics");
-        let outline = inspect_glyph_outline("face:test", &data, 0, u32::from('B'), &[])
+        let inspection = inspect_face("face:test", data, 0).expect("font metrics");
+        let outline = inspect_glyph_outline("face:test", data, 0, u32::from('B'), &[])
             .expect("glyph outline");
-        let exported = export_face_json(&data, 0, &CancelToken::default()).expect("parser JSON");
+        let exported = export_face_json(data, 0, &CancelToken::default()).expect("parser JSON");
         let snapshot: serde_json::Value = serde_json::from_str(&exported.json).expect("valid JSON");
 
         assert!(inspection.metrics.units_per_em > 0);

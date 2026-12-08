@@ -63,7 +63,12 @@ describe('Tauri window configuration', () => {
 		expect(fontSrc).toBeDefined();
 		// 'self' is what lets the interface's own bundled WOFF2 files load.
 		expect(fontSrc?.split(/\s+/)).toContain("'self'");
+		// One protocol, spelled two ways. Windows serves a custom protocol as
+		// http://<name>.localhost and every other desktop serves it as <name>://localhost, and
+		// Tauri does not translate one into the other. With only the first, every preview on
+		// Linux falls back to a system font.
 		expect(fontSrc?.split(/\s+/)).toContain('http://fontnest-preview.localhost');
+		expect(fontSrc?.split(/\s+/)).toContain('fontnest-preview:');
 		expect(fontSrc).not.toContain('data:');
 	});
 
@@ -76,7 +81,9 @@ describe('Tauri window configuration', () => {
 		const csp = config.app?.security?.csp ?? '';
 		const imgSrc = /img-src ([^;]*)/.exec(csp)?.[1]?.trim().split(/\s+/);
 
+		// Both spellings of the one theme protocol, for the same reason as the preview protocol.
 		expect(imgSrc).toContain('http://fontnest-theme.localhost');
+		expect(imgSrc).toContain('fontnest-theme:');
 		expect(csp).toMatch(/frame-src 'none'/);
 		expect(csp).toMatch(/object-src 'none'/);
 		expect(csp).not.toMatch(/script-src/);

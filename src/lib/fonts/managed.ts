@@ -1,7 +1,10 @@
+import type { FontPlatform } from '$lib/bindings/FontPlatform';
 import type { FontRemovalRefusal } from '$lib/bindings/FontRemovalRefusal';
 import type { ManagedFontInventory } from '$lib/bindings/ManagedFontInventory';
 import type { ManagedFontSummary } from '$lib/bindings/ManagedFontSummary';
 import type { QuarantinedFontSummary } from '$lib/bindings/QuarantinedFontSummary';
+
+import { platformCopy } from './platform';
 
 /**
  * Describing the fonts FontNest put on this computer, and the ones it has taken back off.
@@ -19,7 +22,8 @@ export function sourceLabel(font: ManagedFontSummary | QuarantinedFontSummary): 
 }
 
 /** Why a removal left a font alone, said plainly rather than as a refusal code. */
-export function refusalDetail(reason: FontRemovalRefusal): string {
+export function refusalDetail(reason: FontRemovalRefusal, platform: FontPlatform): string {
+	const { refused } = platformCopy(platform);
 	switch (reason) {
 		case 'unknownSource':
 			return 'This version of FontNest does not recognise where that font came from.';
@@ -36,9 +40,9 @@ export function refusalDetail(reason: FontRemovalRefusal): string {
 		case 'changed':
 			return 'The file no longer holds the bytes FontNest installed, so it is a different font now.';
 		case 'notRegistered':
-			return 'Windows no longer has that font registered to this file.';
+			return refused.notRegistered;
 		case 'protected':
-			return 'Windows protects that font.';
+			return refused.protected;
 		case 'unreadable':
 			return 'The font file could not be read.';
 		case 'unfinished':

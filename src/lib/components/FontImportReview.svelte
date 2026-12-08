@@ -10,6 +10,7 @@
 		verdictLabel,
 		verdictTone
 	} from '$lib/fonts/import';
+	import { fontPlatform } from '$lib/fonts/platform.svelte';
 
 	import Icon from './Icon.svelte';
 
@@ -102,12 +103,13 @@
 							</div>
 							<p class="detail">
 								{#if outcome.installed}
-									{outcome.displayName} is now available to every application on this
-									computer.
+									{fontPlatform.copy.imported(
+										outcome.displayName ?? outcome.fileName
+									)}
 								{:else if outcome.failure}
 									{outcome.failure}
 								{:else if outcome.refusal}
-									{verdictDetail(outcome.refusal)}
+									{verdictDetail(outcome.refusal, fontPlatform.platform)}
 								{/if}
 							</p>
 						</li>
@@ -124,7 +126,7 @@
 									class="verdict"
 									class:ready={candidate.verdict === 'installable'}
 								>
-									{verdictLabel(candidate.verdict)}
+									{verdictLabel(candidate.verdict, fontPlatform.platform)}
 								</span>
 							</div>
 							{#if face}
@@ -136,7 +138,9 @@
 										>{/if}
 								</p>
 							{/if}
-							<p class="detail">{verdictDetail(candidate.verdict)}</p>
+							<p class="detail">
+								{verdictDetail(candidate.verdict, fontPlatform.platform)}
+							</p>
 							<p class="facts">
 								<span>{formatBytes(candidate.sizeBytes)}</span>
 								{#if candidate.faces.length > 1}

@@ -60,6 +60,7 @@
 	import { LedgerRebuild } from '$lib/fonts/ledger-rebuild.svelte';
 	import { ManagedOperations } from '$lib/fonts/managed-operations.svelte';
 	import { importLocalFontPreview, releaseLocalFontPreview } from '$lib/fonts/local-fonts';
+	import { fontPlatform } from '$lib/fonts/platform.svelte';
 	import {
 		currentVersion,
 		forgetLegacyLastSeenVersion,
@@ -389,6 +390,13 @@
 		void refreshCatalogue();
 
 		if ('__TAURI_INTERNALS__' in window) {
+			// A few sentences name the operating system, and a file can be imported or shown in
+			// its folder before Discover or Settings has asked which one this is.
+			void managedStorageStatus()
+				.then((status) => fontPlatform.note(status))
+				.catch(() => {
+					// The wording stays as it was. Whatever is wrong is reported where it matters.
+				});
 			updateCheckTimer = setTimeout(() => {
 				void checkForUpdates().then((update) => {
 					if (update) {
@@ -1063,6 +1071,7 @@
 		const read = ++managedInventoryReads;
 		try {
 			const status = await managedStorageStatus();
+			fontPlatform.note(status);
 			if (read !== managedInventoryReads) return;
 			ledgerDamaged = status.reason === 'ledgerDamaged';
 			if (ledgerDamaged) {
@@ -1101,12 +1110,10 @@
 		try {
 			// Windows presents its own font directory as a control panel rather than a
 			// folder, and files inside it cannot be selected, so system fonts open the
-			// folder instead. Say so rather than leaving the user hunting for a highlight.
+			// folder instead. On Linux the folder is all that is ever opened. Say so rather
+			// than leaving the user hunting for a highlight.
 			if (!(await revealFontFaceFile(faceId))) {
-				showToast(
-					'Windows does not allow selecting files inside its Fonts folder, so FontNest opened the folder itself.',
-					'success'
-				);
+				showToast(fontPlatform.copy.revealedFolder, 'success');
 			}
 		} catch (error) {
 			showToast(commandErrorMessage(error), 'error');

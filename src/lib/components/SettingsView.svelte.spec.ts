@@ -285,6 +285,7 @@ describe('a damaged font ledger', () => {
 			status: {
 				writable: true,
 				reason: null,
+				platform: 'windows',
 				recoveredOperations: 0,
 				quarantinedOperations: 0
 			}

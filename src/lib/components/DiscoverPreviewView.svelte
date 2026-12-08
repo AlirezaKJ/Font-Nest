@@ -5,13 +5,14 @@
 	import type { ManagedStorageStatus } from '$lib/bindings/ManagedStorageStatus';
 	import type { SpecimenTemplate } from '$lib/bindings/SpecimenTemplate';
 	import {
-		UNREADABLE_STORAGE_STATUS,
 		asksBeforeInstalling,
 		installBlockedNotice,
 		installOutcomeMessage,
-		livePreviewFailedMessage
+		livePreviewFailedMessage,
+		unreadableStorageStatus
 	} from '$lib/discover/install';
 	import { sampleDetailsFor } from '$lib/discover/sample-families';
+	import { fontPlatform } from '$lib/fonts/platform.svelte';
 	import { activateInstalledGoogleFont } from '$lib/fonts/session-fonts';
 	import { inspectDiscoverFamily, type InspectedFamily } from '$lib/inspector/family';
 	import { createGoogleFaceInspector } from '$lib/inspector/inspectors';
@@ -117,10 +118,11 @@
 		let cancelled = false;
 		void managedStorageStatus()
 			.then((status) => {
+				fontPlatform.note(status);
 				if (!cancelled) managedStorage = status;
 			})
 			.catch(() => {
-				if (!cancelled) managedStorage = UNREADABLE_STORAGE_STATUS;
+				if (!cancelled) managedStorage = unreadableStorageStatus(fontPlatform.platform);
 			});
 		return () => {
 			cancelled = true;
@@ -191,8 +193,8 @@
 				).length;
 			}
 			confirming = false;
-			onToast(installOutcomeMessage(result), 'success');
-			// The page says Installed as soon as Windows has the font. Drawing it in this window
+			onToast(installOutcomeMessage(result, fontPlatform.platform), 'success');
+			// The page says Installed as soon as the computer has the font. Drawing it in this window
 			// under its own name follows, and only a failure there is worth interrupting for.
 			void activateInstalledGoogleFont(
 				result.familyName,
@@ -246,7 +248,7 @@
 				? undefined
 				: asksFirst
 					? `Review ${family?.name ?? 'this family'}’s files before installing`
-					: `Install every style of ${family?.name ?? 'this family'} for your Windows account`}
+					: fontPlatform.copy.installHint(family?.name ?? 'this family')}
 			onclick={pressInstall}
 		>
 			{#if installing}

@@ -5,6 +5,7 @@ import type { QuarantinedFontSummary } from '$lib/bindings/QuarantinedFontSummar
 import { discardManagedFont, removeManagedFont, restoreManagedFont } from '$lib/tauri/commands';
 
 import { formatBytes, refusalDetail } from './managed';
+import { fontPlatform } from './platform.svelte';
 
 /** What somebody asked for one managed font. */
 export type ManagedAction = 'remove' | 'restore' | 'discard';
@@ -47,7 +48,9 @@ export class ManagedOperations {
 		const name = font.displayName;
 		return this.#run(font, 'remove', async () => {
 			const report = await removeManagedFont(font.id);
-			if (report.refused) return { problem: refusalDetail(report.refused.reason) };
+			if (report.refused) {
+				return { problem: refusalDetail(report.refused.reason, fontPlatform.platform) };
+			}
 			return {
 				message: report.alreadyRemoved
 					? `${name} was already removed.`

@@ -8,6 +8,7 @@ function status(overrides: Partial<ManagedStorageStatus> = {}): ManagedStorageSt
 	return {
 		writable: true,
 		reason: null,
+		platform: 'windows',
 		recoveredOperations: 0,
 		quarantinedOperations: 0,
 		...overrides

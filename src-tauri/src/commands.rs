@@ -1672,7 +1672,7 @@ fn map_google_fonts_error(error: GoogleFontsError) -> CommandError {
         GoogleFontsError::Database => CommandError::managed_storage_unavailable(),
         GoogleFontsError::Unfinished => CommandError::font_operation_unfinished(),
         GoogleFontsError::Platform => CommandError::font_install_failed(),
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         GoogleFontsError::UnsupportedPlatform => CommandError::font_platform_unsupported(),
     }
 }

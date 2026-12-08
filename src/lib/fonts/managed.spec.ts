@@ -70,16 +70,27 @@ describe('saying where a font came from', () => {
 describe('explaining a refusal', () => {
 	// A refusal is the interface telling somebody why their font is still there. Every reason the
 	// backend can give needs words, or a refusal shows up as a blank explanation.
-	it('has words for every reason a removal can refuse', () => {
-		for (const reason of REFUSALS) {
-			const detail = refusalDetail(reason);
-			expect(detail.length).toBeGreaterThan(0);
-			expect(detail).not.toBe(reason);
+	it('has words for every reason a removal can refuse, on every system', () => {
+		for (const platform of ['windows', 'linux', 'unsupported'] as const) {
+			for (const reason of REFUSALS) {
+				const detail = refusalDetail(reason, platform);
+				expect(detail.length).toBeGreaterThan(0);
+				expect(detail).not.toBe(reason);
+			}
 		}
 	});
 
 	it('distinguishes a replaced font from an edited record', () => {
-		expect(refusalDetail('changed')).not.toBe(refusalDetail('recordMismatch'));
+		expect(refusalDetail('changed', 'windows')).not.toBe(
+			refusalDetail('recordMismatch', 'windows')
+		);
+	});
+
+	it('names Windows only on Windows', () => {
+		expect(refusalDetail('protected', 'windows')).toBe('Windows protects that font.');
+		for (const reason of REFUSALS) {
+			expect(refusalDetail(reason, 'linux')).not.toContain('Windows');
+		}
 	});
 });
 

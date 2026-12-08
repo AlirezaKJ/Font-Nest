@@ -534,6 +534,37 @@ pub enum ManagedStorageRecovery {
     ManagedFolderUnusable,
 }
 
+/// The operating system whose rules this build installs fonts by.
+///
+/// The interface names the system in a few places ("installed for your Windows account"), and
+/// what it names has to be the system the font was really installed on. Only this build knows
+/// which that is, so it says, and the interface never guesses from the browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/bindings/")]
+pub enum FontPlatform {
+    /// Fonts go in the account's font folder and are registered for the account.
+    Windows,
+    /// Fonts go in `FontNest`'s own folder inside the per-user font folder fontconfig reads.
+    Linux,
+    /// A system this build shows and previews fonts on, and installs none.
+    Unsupported,
+}
+
+impl FontPlatform {
+    /// The one this build was compiled for.
+    #[must_use]
+    pub const fn current() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else if cfg!(target_os = "linux") {
+            Self::Linux
+        } else {
+            Self::Unsupported
+        }
+    }
+}
+
 /// Whether installing, updating, uninstalling, repairing, and restoring fonts are available in
 /// this session. Browsing, previewing, and inspecting stay available either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
@@ -542,6 +573,8 @@ pub enum ManagedStorageRecovery {
 pub struct ManagedStorageStatus {
     pub writable: bool,
     pub reason: Option<ManagedStorageRecovery>,
+    /// Which system's rules fonts are installed by, for the wording that names it.
+    pub platform: FontPlatform,
     /// Interrupted font operations undone during this launch, so the session can say what it
     /// cleaned up instead of the user meeting fonts they never finished installing.
     pub recovered_operations: u32,
@@ -912,7 +945,11 @@ impl CommandError {
     pub const fn font_install_failed() -> Self {
         Self {
             code: "font_install_failed",
-            message: "Windows could not install that font for the current user.",
+            message: if cfg!(windows) {
+                "Windows could not install that font for the current user."
+            } else {
+                "FontNest could not put that font in your font folder."
+            },
         }
     }
 
@@ -998,11 +1035,11 @@ impl CommandError {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     pub const fn font_platform_unsupported() -> Self {
         Self {
             code: "font_platform_unsupported",
-            message: "Online font installation is currently available on Windows only.",
+            message: "FontNest installs fonts on Windows and Linux only.",
         }
     }
 

@@ -739,9 +739,17 @@ mod tests {
     };
     use crate::local_import::LOCAL_PROVIDER;
 
-    /// Authorization runs on real bytes, so the tests do too: a font Windows ships stands in for a
-    /// provider artifact, which keeps fonts the repository would have to license out of it.
-    const SYSTEM_FONT: &str = r"C:\Windows\Fonts\arial.ttf";
+    /// Authorization runs on real bytes, so the tests do too: a font the operating system ships
+    /// stands in for a provider artifact, which keeps fonts the repository would have to license
+    /// out of it. Only a test that already has its installed font asks, so there is one.
+    fn system_font() -> String {
+        crate::test_fonts::one()
+            .expect("the font the installed one was copied from")
+            .path
+            .to_string_lossy()
+            .into_owned()
+    }
+
     const ARTIFACT: &str = "gf:test:regular";
     const PROVIDER: &str = "google-fonts";
 
@@ -855,14 +863,9 @@ mod tests {
     /// would have derived, in a directory shaped like the real managed root, so the containment
     /// and protection checks run against a path that looks the way the real one does.
     fn install(root: &Path) -> Option<Installed> {
-        let bytes = std::fs::read(SYSTEM_FONT).ok()?; // Not every machine has this font.
+        let bytes = crate::test_fonts::one()?.bytes.clone(); // Not every machine has a font.
         let font = validate_font(&bytes).expect("a system font parses");
-        let font_directory = root
-            .join("AppData")
-            .join("Local")
-            .join("Microsoft")
-            .join("Windows")
-            .join("Fonts");
+        let font_directory = crate::test_fonts::font_folder_in(root);
         std::fs::create_dir_all(&font_directory).expect("the user font directory");
 
         let hash = content_hash(&bytes);
@@ -931,6 +934,7 @@ mod tests {
     // `canonicalize` returns and what older builds recorded, names exactly the file the derivation
     // produces, so it has to be judged the same. Treating the prefix as a difference left those
     // fonts impossible to remove.
+    #[cfg(windows)]
     #[test]
     fn a_ledger_row_written_the_extended_length_way_names_the_same_file() {
         let (_temp, installed) = installed!(temp);
@@ -966,11 +970,13 @@ mod tests {
     fn a_ledger_row_naming_a_system_font_is_refused() {
         let (_temp, installed) = installed!(temp);
 
-        let refusal = authorize_uninstall(&installed.claim(SYSTEM_FONT), &installed.environment)
-            .expect_err("a ledger must not be able to name a font Windows ships");
+        let system_font = system_font();
+
+        let refusal = authorize_uninstall(&installed.claim(&system_font), &installed.environment)
+            .expect_err("a ledger must not be able to name a font the operating system ships");
 
         assert_eq!(refusal, OwnershipRefusal::LedgerPathMismatch);
-        assert!(Path::new(SYSTEM_FONT).exists());
+        assert!(Path::new(&system_font).exists());
     }
 
     #[test]
@@ -1407,10 +1413,10 @@ mod tests {
         let Some(mut installed) = import(root.path()) else {
             return;
         };
-        installed.environment.registry.insert(
-            installed.registry_value_name.clone(),
-            r"C:\Windows\Fonts\arial.ttf".to_owned(),
-        );
+        installed
+            .environment
+            .registry
+            .insert(installed.registry_value_name.clone(), system_font());
 
         let refusal = authorize_adoption(&file_name(&installed), &installed.environment)
             .expect_err("the name this font registers under belongs to another file");

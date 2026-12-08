@@ -30,6 +30,8 @@ mod mod_host;
 mod mod_view;
 mod preferences;
 mod release_notes;
+#[cfg(test)]
+mod test_fonts;
 mod versioned_document;
 mod window_state;
 

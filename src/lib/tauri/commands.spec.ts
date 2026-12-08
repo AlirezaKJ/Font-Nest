@@ -253,6 +253,7 @@ describe('Google Fonts commands', () => {
 		const response = {
 			writable: false,
 			reason: 'locked',
+			platform: 'linux',
 			recoveredOperations: 0,
 			quarantinedOperations: 0
 		};

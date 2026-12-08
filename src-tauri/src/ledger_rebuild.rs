@@ -888,7 +888,6 @@ mod tests {
     }
 
     /// A damaged ledger, the saved copies and the font folder, on a computer a test controls.
-    #[cfg(windows)]
     mod on_a_computer {
         use std::collections::BTreeMap;
         use std::path::Path;
@@ -1526,7 +1525,9 @@ mod tests {
         }
 
         // Another program reading the ledger keeps it from being moved. The rebuild is refused
-        // with the damaged ledger whole and where it was, and goes through once it can.
+        // with the damaged ledger whole and where it was, and goes through once it can. Only
+        // Windows keeps a file somebody has open where it is.
+        #[cfg(windows)]
         #[test]
         fn a_ledger_that_cannot_be_moved_is_left_whole_and_the_rebuild_can_be_asked_for_again() {
             let Some(world) = a_world_after(Operation::Install) else {

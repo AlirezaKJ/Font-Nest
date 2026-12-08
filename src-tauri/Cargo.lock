@@ -1012,6 +1012,7 @@ dependencies = [
  "reqwest",
  "rquickjs",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha1",

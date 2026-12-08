@@ -62,10 +62,23 @@ function outcome(overrides: Partial<ImportOutcome>): ImportOutcome {
 describe('describing a verdict', () => {
 	// Every verdict reaches the interface, so every verdict needs words for it. A missing case
 	// would otherwise show up as an empty row in front of somebody deciding what to install.
-	it('has words for every verdict the backend can return', () => {
+	it('has words for every verdict the backend can return, on every system', () => {
+		for (const platform of ['windows', 'linux', 'unsupported'] as const) {
+			for (const verdict of VERDICTS) {
+				expect(verdictLabel(verdict, platform).length).toBeGreaterThan(0);
+				expect(verdictDetail(verdict, platform).length).toBeGreaterThan(0);
+			}
+		}
+	});
+
+	// "Belongs to Windows" on a computer that has no Windows is a sentence nobody can act on.
+	it('names the operating system only where that is the system it is', () => {
+		expect(verdictLabel('systemOwned', 'windows')).toBe('Belongs to Windows');
+		expect(verdictLabel('systemOwned', 'linux')).toBe('Belongs to the system');
+		expect(verdictDetail('previewOnly', 'windows')).toContain('Windows');
 		for (const verdict of VERDICTS) {
-			expect(verdictLabel(verdict).length).toBeGreaterThan(0);
-			expect(verdictDetail(verdict).length).toBeGreaterThan(0);
+			expect(verdictLabel(verdict, 'linux')).not.toContain('Windows');
+			expect(verdictDetail(verdict, 'linux')).not.toContain('Windows');
 		}
 	});
 

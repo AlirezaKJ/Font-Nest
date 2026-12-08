@@ -36,7 +36,13 @@ const PLAN: LedgerRebuildPlan = {
 const REPORT: LedgerRebuildReport = {
 	installed: 3,
 	setAside: 0,
-	status: { writable: true, reason: null, recoveredOperations: 0, quarantinedOperations: 0 }
+	status: {
+		writable: true,
+		reason: null,
+		platform: 'windows',
+		recoveredOperations: 0,
+		quarantinedOperations: 0
+	}
 };
 
 function start() {

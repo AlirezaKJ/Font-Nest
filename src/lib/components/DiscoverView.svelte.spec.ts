@@ -26,6 +26,7 @@ vi.mock('$lib/tauri/commands', () => ({
 	managedStorageStatus: async () => ({
 		writable: true,
 		reason: null,
+		platform: 'windows',
 		recoveredOperations: 0,
 		quarantinedOperations: 0
 	}),

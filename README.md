@@ -18,7 +18,7 @@ The first usable catalogue and online-install slices are now implemented:
 - Safe preview-only file picker for `.ttf`, `.otf`, `.ttc`, and `.otc`
 - Discover screen backed by a pinned Google Fonts catalogue snapshot
 - On-demand previews that are downloaded, integrity-checked, parsed, and kept uninstalled
-- Confirmed per-user Windows installs with a Rust-owned SQLite management ledger, crash recovery, and preserved licence files
+- Confirmed per-user installs on Windows and Linux with a Rust-owned SQLite management ledger, crash recovery, and preserved licence files
 - Ownership-checked removal of FontNest-installed fonts that sets the files aside instead of deleting them
 - Loading, empty, error, keyboard, compact-density, and browser-development states
 

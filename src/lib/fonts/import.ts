@@ -1,8 +1,11 @@
+import type { FontPlatform } from '$lib/bindings/FontPlatform';
 import type { ImportCandidate } from '$lib/bindings/ImportCandidate';
 import type { ImportOutcome } from '$lib/bindings/ImportOutcome';
 import type { ImportPlan } from '$lib/bindings/ImportPlan';
 import type { ImportVerdict } from '$lib/bindings/ImportVerdict';
 import { importFontFiles, preflightFontImport } from '$lib/tauri/commands';
+
+import { platformCopy } from './platform';
 
 /**
  * Choosing font files to import, and saying plainly what FontNest found in them.
@@ -50,7 +53,8 @@ const VERDICTS: Record<ImportVerdict, { label: string; detail: string; tone: Ton
 	},
 	previewOnly: {
 		label: 'Preview only',
-		detail: 'A real font, in a format Windows does not install from a file: collections and web fonts can be looked at but not installed.',
+		// Which formats are installed is the operating system's business, so it is said per system.
+		detail: '',
 		tone: 'blocked'
 	},
 	unreadable: {
@@ -64,7 +68,8 @@ const VERDICTS: Record<ImportVerdict, { label: string; detail: string; tone: Ton
 		tone: 'blocked'
 	},
 	systemOwned: {
-		label: 'Belongs to Windows',
+		// Named for the system that owns it.
+		label: '',
 		detail: 'This font is already installed by the operating system, and is not FontNest’s to claim.',
 		tone: 'blocked'
 	},
@@ -77,11 +82,13 @@ const VERDICTS: Record<ImportVerdict, { label: string; detail: string; tone: Ton
 
 export type Tone = 'ready' | 'settled' | 'blocked';
 
-export function verdictLabel(verdict: ImportVerdict): string {
+export function verdictLabel(verdict: ImportVerdict, platform: FontPlatform): string {
+	if (verdict === 'systemOwned') return platformCopy(platform).systemOwned;
 	return VERDICTS[verdict].label;
 }
 
-export function verdictDetail(verdict: ImportVerdict): string {
+export function verdictDetail(verdict: ImportVerdict, platform: FontPlatform): string {
+	if (verdict === 'previewOnly') return platformCopy(platform).previewOnly;
 	return VERDICTS[verdict].detail;
 }
 

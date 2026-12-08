@@ -9,18 +9,19 @@ Keep it current. If you change something fundamental, update this file and the I
 the same change (see `CLAUDE.md`). If you find it disagreeing with the code, fix whichever is
 wrong.
 
-Last checked against the code: 2026-12-07 for Discover, the inspector and saved previews,
-2026-12-06 for managed fonts (install, import, removal, the ledger, its saved copies and rebuilding
-it, read-only mode and startup recovery), 2026-11-30 for the catalogue scan, 2026-11-27 for the
-rest (v0.1.5, with customization).
+Last checked against the code: 2026-12-08 for managed fonts on Windows and Linux (install, import,
+removal, read-only mode, the platform adapter) and for the CSP, 2026-12-07 for Discover, the
+inspector and saved previews, 2026-12-06 for the ledger, its saved copies, rebuilding it and
+startup recovery, 2026-11-30 for the catalogue scan, 2026-11-27 for the rest (v0.1.5, with
+customization).
 
 ## The shape
 
 Two halves with one boundary between them:
 
 - **Rust (`src-tauri/src/`)** owns everything trusted: the filesystem, the SQLite ledger, font
-  parsing, Windows font registration, the network, and the rules about what may be installed or
-  removed.
+  parsing, putting a font where the operating system looks for it (registration on Windows, the
+  font folder on Linux), the network, and the rules about what may be installed or removed.
 - **The web view (`src/`)** is a SvelteKit SPA that presents and asks. It has no filesystem or
   network access of its own. It talks to Rust only through Tauri commands, and it gets font bytes
   only through the `fontnest-preview` protocol.
@@ -71,9 +72,14 @@ The CSP in `tauri.conf.json` (checked by `src/lib/tauri-config.spec.ts`):
   changelog is fetched by Rust (`fetch_remote_changelog`) for that reason.
 - `font-src` is `'self'` (the bundled interface fonts in `static/fonts/`) plus the preview
   protocol. `data:` is deliberately absent so a font sent as text cannot render.
-- `img-src` adds `http://fontnest-theme.localhost`, the theme image protocol, and nothing else for
-  customization. There is no `script-src`, so nothing from the customization folder can run in the
-  web view.
+- `img-src` adds the theme image protocol, and nothing else for customization. There is no
+  `script-src`, so nothing from the customization folder can run in the web view.
+- Each of the two protocols is listed in both of its spellings, because a custom protocol's address
+  depends on the web view: `http://fontnest-preview.localhost` and `http://fontnest-theme.localhost`
+  on Windows, `fontnest-preview:` and `fontnest-theme:` on Linux and macOS. Tauri does not turn one
+  into the other, and with only the Windows spelling every preview on Linux was blocked and drawn
+  in a fallback font. Both spellings reach the same handler, so neither admits anything the other
+  does not.
 - `object-src`, `frame-src` are `'none'`; `freezePrototype` is on.
 
 ### Which windows are trusted
@@ -203,15 +209,31 @@ verification, and what the inspector reports is about the file the web view is d
 
 ### Scope
 
-Windows only, current user only. Files go to `<LocalAppData>\Microsoft\Windows\Fonts` as
-`FontNest-<12 hex>-<stem>.<ttf|otf>` and are registered under
-`HKCU\Software\Microsoft\Windows NT\CurrentVersion\Fonts`. On other platforms the
-`font_platform.rs` functions return `UnsupportedPlatform`, so install and removal fail there.
+Windows and Linux, current user only. A font file is named `FontNest-<12 hex>-<stem>.<ttf|otf>`
+on both, and everything from the journal to the ownership proof is the same code. What differs is
+where the file goes and how other programs learn of it, and all of that is in `font_platform.rs`:
 
-`<LocalAppData>` is the account's known folder (`FOLDERID_LocalAppData`), asked of the shell by
-`font_platform::known_folder`, never the `LOCALAPPDATA` variable: whatever starts FontNest can set
-that to anything. The machine font directory that imports refuse to copy from is
-`FOLDERID_Fonts` the same way, not `%SystemRoot%\Fonts`.
+- **Windows.** Files go to `<LocalAppData>\Microsoft\Windows\Fonts` and are registered under
+  `HKCU\Software\Microsoft\Windows NT\CurrentVersion\Fonts`. `<LocalAppData>` is the account's
+  known folder (`FOLDERID_LocalAppData`), asked of the shell by `font_platform::known_folder`,
+  never the `LOCALAPPDATA` variable: whatever starts FontNest can set that to anything. The
+  machine font directory that imports refuse to copy from is `FOLDERID_Fonts` the same way, not
+  `%SystemRoot%\Fonts`.
+- **Linux.** Files go to `FontNest/` inside the per-user font folder: `$XDG_DATA_HOME/fonts` when
+  that variable is an absolute path, `~/.local/share/fonts` otherwise (`linux_font_directory`).
+  There is no registry and nothing to register. fontconfig reads the folders inside a font folder,
+  so a font is in service when its file is in that folder and out of service when it is not. A
+  folder of FontNest's own keeps its files apart from fonts the person or another program put
+  beside them. The environment is trusted no further than on Windows: the startup check below
+  refuses a folder that does not classify as a per-user font folder by its own path.
+- **Anywhere else** (macOS) the `font_platform.rs` functions return `UnsupportedPlatform`, so
+  nothing installs or removes, and `managed_storage_status` says so (`platform: "unsupported"`).
+
+`managed_storage_status` carries which of the three this build is (`FontPlatform` in `dto.rs`).
+The web view keeps it in `lib/fonts/platform.svelte.ts` and takes every sentence that depends on
+it from `lib/fonts/platform.ts`, where each is written out whole for each system: a person on
+Linux is never told a font was registered for their Windows account. Discover offers no Install
+where the build is `unsupported`.
 
 ### The ledger
 
@@ -242,28 +264,34 @@ At startup `ManagedStorage::initialize` (`managed_storage.rs`) decides whether t
 change managed fonts. It runs four checks in order (`Session::start`, then `Session::open` once
 the lock is held), and the first that fails makes the whole session read-only with that reason:
 
-1. Take `<app data>/fontnest.lock` (an exclusive handle on Windows; a placeholder that excludes
-   nothing elsewhere). `Locked` when another FontNest has it. A read-only session holds no lock.
+1. Take `<app data>/fontnest.lock`: a handle opened for exclusive access on Windows, an exclusive
+   `flock` on Linux (through `rustix`, because `File::try_lock` needs a newer compiler than
+   `rust-version` allows). Both go when the process ends, however it ends. `Locked` when another
+   FontNest has it. A read-only session holds no lock.
 2. Verify and migrate the ledger (see The ledger). `SchemaTooNew`, `LedgerDamaged`, or
    `LedgerUnavailable` when it cannot be reached. Just before this, with the lock held, a rebuilt
    ledger that an earlier run confirmed and did not live to put in place is put in place
    (`ledger_rebuild::finish_staged`), so the ledger that is verified is the one that will be used.
 3. Check the two folders a managed font is ever written to or taken from
    (`verify_managed_folders`). The per-user font folder may be absent (the first install makes
-   it), but if it is there it must be a folder, and what it resolves to must still classify as
+   it), but if it is there it must be a folder, and what it resolves to must classify as
    user-installed (`font_origin::classify`), which is the question removal asks of every font. A
    folder that leads anywhere else would be given fonts that could never be removed again. A
-   second spelling of the same folder, such as the junction a moved profile leaves, passes.
-   `<app data>/quarantine` is made here and must be a plain folder, not a file or a link, because
-   restore and discard prove a file is inside it. On Windows an account whose font folder cannot
-   be named fails too. `ManagedFolderUnusable`.
+   folder that is not there yet is asked the same question of where it would be made: the nearest
+   folder above it that exists is resolved and the missing names put back on
+   (`where_it_would_be_made`). On Linux the first install makes `FontNest/`, so without this a
+   font folder that is a link to somewhere else would pass at the first launch and fail at the
+   second. A second spelling of the same folder, such as the junction a moved profile leaves,
+   passes. `<app data>/quarantine` is made here and must be a plain folder, not a file or a link,
+   because restore and discard prove a file is inside it. Where FontNest installs fonts, an
+   account whose font folder cannot be named fails too. `ManagedFolderUnusable`.
 4. Settle the journal (see Startup recovery). If the journal cannot be read, or the ledger fails
    while an entry is being settled, the session is read-only (`LedgerDamaged` or
    `LedgerUnavailable`) and what was left stays in the journal for a launch that can finish it.
 
 Install, uninstall, remove, restore, discard and import then refuse via `ensure_writable()`.
 `managed_storage_status` tells the interface why, so it can explain instead of offering actions
-that will be refused. The decision is made once: a ledger that starts failing later fails each
+that will be refused, and which system this build installs fonts on (see Scope). The decision is made once: a ledger that starts failing later fails each
 operation on its own. The one exception is a session whose ledger was damaged. A rebuild the
 person confirmed ends by running `Session::open` again: the same checks, in the same order, with
 the lock the rebuild took. So does asking for a rebuild, or for its plan, when the ledger turns
@@ -273,13 +301,25 @@ becomes writable after it started.
 ### The computer behind `ManagedEnvironment`
 
 Where the per-user font folder is, what the registry says, and every change to the registry or to
-what Windows has loaded are reached through one trait, `ManagedEnvironment`
+what the system has loaded are reached through one trait, `ManagedEnvironment`
 (`managed_ownership.rs`): the reads ownership is proven from, registering and unregistering, and
 planning, installing, rolling back and announcing an install. `SystemEnvironment` is the real
 computer and only forwards to `font_platform.rs`; it is what `commands.rs` and
 `ManagedStorage::initialize` pass. Nothing else in a managed operation calls the Windows font
-functions. The trait has no default methods, so a stand-in that forgets one cannot fall through to
-the machine.
+functions or runs `fc-cache`. The trait has no default methods, so a stand-in that forgets one
+cannot fall through to the machine.
+
+The trait is the Windows shape, and Linux answers it with less. There is no registry, so the
+registration a font is given is read back as absent, nothing can conflict with it, and registering
+and unregistering change nothing: the file being in the folder is the whole of it. What is left of
+announcing a change is the fontconfig cache. Every step that would register, unregister or
+announce on Windows asks for `fc-cache` to be run on the per-user font folder instead
+(`refresh_font_cache`). The requests made within 750 ms are folded into one run on a thread of its
+own, so a family of eighteen files runs it once. Nothing waits for it and nothing depends on it:
+a program that uses fontconfig checks the folder against the cache when it starts, so the run only
+saves the next program that work, and a failure is logged and nothing else. `fc-cache` is found on
+`PATH` and given the folder as its one argument, with no shell in between. A program that was
+already open may not list a new font until it is opened again, which the import result says.
 
 The parts of installing that only touch files (`write_font_file`, `remove_staged_copy`,
 `remove_installed_file`, `plan_installation_in`, `is_managed_path_in`) take the font folder as an
@@ -358,17 +398,19 @@ Every check that can refuse runs before the entry opens, so a refusal leaves not
    journalled, so a file that was there first must never be named.
 4. For each font (`ManagedEnvironment::install_font`, which is
    `font_platform::install_planned_user_font`): refuse if the target exists, write a
-   hidden staged copy beside it, fsync, rename into place, refuse if the registry value already
-   names another file, set it, `AddFontResourceExW`. The staged copy is
+   hidden staged copy beside it, fsync, rename into place (`write_font_file`, the same on both
+   systems). Windows then refuses if the registry value already names another file, sets it, and
+   calls `AddFontResourceExW`; on Linux the file in place is the install. The staged copy is
    `.<file name>.<digest of the operation ID>.tmp` (`font_platform::staging_path`), so it can be
-   worked out again from the journal without the journal naming it.
-5. Once every font is in, `font_platform::announce_font_change` tells other windows once, for the
-   whole batch.
+   worked out again from the journal without the journal naming it. Its name starts with a dot,
+   which fontconfig skips, so a half-written file is never offered as a font.
+5. Once every font is in, `font_platform::announce_font_change` tells the rest of the computer
+   once, for the whole batch: other windows on Windows, the fontconfig cache on Linux.
 6. Commit. On failure, roll back in reverse order. The journal stays open if the rollback was not
    clean, so startup recovery finishes it.
 
-`WM_FONTCHANGE` goes out with `SendNotifyMessageW`, which posts to every top-level window and
-returns without waiting for any of them. FontNest needs nothing back, and the blocking
+On Windows `WM_FONTCHANGE` goes out with `SendNotifyMessageW`, which posts to every top-level
+window and returns without waiting for any of them. FontNest needs nothing back, and the blocking
 `SendMessageTimeoutW` it replaced could hold an install for up to a second per busy window, per
 file. A rollback, removal or restore still announces each font it changes, the same way.
 
@@ -785,8 +827,9 @@ app.
   `unknown`).
 - `font_variations.rs`: variable-font detection.
 - `font_inspection.rs`: metrics, outlines, bounded parser export, from bytes of either source.
-- `font_platform.rs`: Windows file, registry and GDI steps; stubs elsewhere. The file-only halves
-  of an install take the font folder as an argument.
+- `font_platform.rs`: where the per-user font folder is and the steps that put a font in service:
+  file, registry and GDI on Windows, the file and the fontconfig cache on Linux, stubs elsewhere.
+  The file-only halves of an install take the font folder as an argument.
 - `google_fonts.rs`: manifest, paging, verified download and cache, preview, the verified bytes
   the inspector reads (`artifact_bytes`), install, uninstall.
 - `local_import.rs`: import review and local install.
@@ -806,6 +849,7 @@ app.
   GDI.
 - `managed_faults.rs` (tests only): a computer a test owns (`FakeComputer`), ledger faults, and
   the fault-injection suite for managed operations.
+- `test_fonts.rs` (tests only): the real fonts tests run on, read from the system's font folders.
 - `managed_uninstall.rs`: uninstall, restore, discard, putting fonts back during recovery.
 - `managed_recovery.rs`: undoing open journal entries at startup.
 - `preferences.rs`: `preferences.json`.
@@ -840,8 +884,9 @@ app.
 - `lib/session.ts`: parsing and reconciling the stored session.
 - `lib/fonts/`: `FontFace` lifetimes, import flow, managed-font helpers and the operations running
   on them (`managed-operations.svelte.ts`), reviewing and confirming a rebuild of the ledger
-  (`ledger-rebuild.svelte.ts`, with its wording in `ledger-rebuild.ts`), weights, origins, parser
-  export assembly.
+  (`ledger-rebuild.svelte.ts`, with its wording in `ledger-rebuild.ts`), which system this build
+  installs fonts on and the sentences that depend on it (`platform.svelte.ts`, `platform.ts`),
+  weights, origins, parser export assembly.
 - `lib/discover/`: preview queue, weight choice, recovery notice, what an install says and when it
   asks first (`install.ts`), the shape of a Discover family ID (`family-ids.ts`), the browser
   build's sample families.
@@ -864,7 +909,8 @@ app.
   (jsdom) for `*.svelte.spec.ts`. Component tests and tests of runes modules must use the
   `.svelte.spec.ts` suffix or they run in the wrong environment. `requireAssertions` is on.
 - Guard specs that encode decisions. If one fails, the change is usually what is wrong:
-    - `tauri-config.spec.ts`: CSP `font-src` has the preview protocol and no `data:`; `img-src` has the theme protocol, with no
+    - `tauri-config.spec.ts`: CSP `font-src` has the preview protocol in both spellings and no
+      `data:`; `img-src` has the theme protocol in both spellings, with no
       `script-src` and `frame-src`/`object-src` set to `'none'`; updater key,
       endpoint and install mode; `dragDropEnabled: false`; `minWidth` reaches every CSS breakpoint.
     - `typography.spec.ts`: every `@font-face` file exists; Geist is variable in both postures;
@@ -886,19 +932,29 @@ app.
   the shape the frontend tells a saved Discover tab by, and
   `a_held_artifact_is_read_from_the_preview_store` runs with no cache folder to prove a held file
   is not fetched again.
-- Rust: `pnpm rust:test`. CI runs on `windows-latest` (`.github/workflows/rust.yml`). Some tests
-  need `C:\Windows\Fonts\arial.ttf` (and `arialbd.ttf`) and skip elsewhere. `managed_uninstall`
-  tests tamper with the SQLite file directly to prove a doctored ledger cannot remove an arbitrary
-  file.
-- No Rust test touches the real per-user font folder, the real registry or GDI. A test that runs a
-  managed operation passes `managed_faults::FakeComputer`: a font folder in a temporary directory
-  laid out like a profile, a registry held in memory, and the file halves of installing run as
-  shipped. `ManagedStorage::initialize_on` takes the same stand-in.
+- Rust: `pnpm rust:test`. CI runs it on `windows-latest` and `ubuntu-latest`
+  (`.github/workflows/rust.yml`), because the ownership, journal and recovery tests measure what
+  each system does. The tests that need a real font read one or two from the system's own font
+  folders (`test_fonts.rs`: Arial on Windows, the first usable `.ttf` files under
+  `/usr/share/fonts` on Linux) and pass without checking anything on a machine that has none. CI
+  sets `FONTNEST_TESTS_NEED_FONTS`, which makes one test fail when none are found, so the suite
+  cannot pass there with most of it skipped. A few tests are Windows only because what they
+  measure is: a file another program has open cannot be moved or deleted there, and a path has an
+  extended-length spelling. `managed_uninstall` tests tamper with the SQLite file directly to
+  prove a doctored ledger cannot remove an arbitrary file.
+- No Rust test touches the real per-user font folder, the real registry, GDI or the fontconfig
+  cache. A test that runs a managed operation passes `managed_faults::FakeComputer`: a font folder
+  in a temporary directory laid out like a profile on the system the test runs on
+  (`test_fonts::font_folder_in`), a registry held in memory, and the file halves of installing
+  run as shipped. `ManagedStorage::initialize_on` takes the same stand-in. The stand-in keeps a
+  registry on Linux too, so the registry steps of the shared code are tested there although the
+  real computer has none.
 - `managed_faults.rs` breaks every managed operation at each boundary it crosses and holds the
   journal to what it promises. On the computer a step is refused, or the process ends before,
   during or after it. In the ledger a trigger refuses one kind of write (opening an entry, each
   commit, closing an entry, counting an attempt). Under the steps with no seam the obstruction is
-  real: a file another program has open, a file where a folder should be. Each case then checks
+  real: a file another program has open (Windows only, where that stops a move), a file where a
+  folder should be. Each case then checks
   the same five things: the request reports what happened and either leaves a journal entry or
   leaves the computer as the ledger describes it; asking again while the entry is open is refused
   and changes nothing; the next launch settles the computer (font folder, registry and quarantine
@@ -935,8 +991,20 @@ Places where the code does not yet meet the rules above. Delete a line when you 
   removes it.
 - The startup folder checks look at what the font folder and the quarantine are and where they
   lead. They do not look at who owns them or who may write to them.
-- Outside Windows the writer lock excludes nothing, so two processes could both manage fonts. No
-  build can install fonts there yet.
+- Where FontNest installs nothing (macOS) the writer lock excludes nothing, so two processes could
+  both have the ledger open. Nothing there changes managed fonts, but the Library still offers
+  Import, and every file it is given fails on its own instead of the button being absent.
+- On Linux a font folder that does not classify as a per-user one leaves the session read-only:
+  an `XDG_DATA_HOME` anywhere but `.local/share` under a home folder, or a `~/.local/share/fonts`
+  that is a link to somewhere `font_origin::classify` does not call user-installed. The notice
+  says a folder cannot be used and does not say which one or why.
+- On Linux a font file is flushed before it is renamed into place, but the folder it is renamed
+  into, or moved out of, is not flushed afterwards. A power loss just after a commit can leave
+  the ledger recording a move the disk has lost. The proof refuses such a row instead of acting
+  on it.
+- Linux has no release build: the release workflow builds for Windows only and the updater
+  manifest lists no Linux build, so the update check fails there and Settings reports it as a
+  connection problem.
 - `quarantined_fonts` is keyed by the font's ID, so it remembers one set-aside copy per font. A font
   that is removed, installed again and removed again replaces the row, and the first copy stays in
   the quarantine folder with nothing listing it.

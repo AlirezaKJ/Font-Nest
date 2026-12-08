@@ -555,7 +555,7 @@ fn sfnt_checksum(bytes: &[u8]) -> u32 {
 mod tests {
     use super::{
         LocalFontError, MAX_PREVIEW_ENTRIES, PreviewStore, extract_face_sfnt, is_valid_handle,
-        preview_url, unicode_name, validate_and_register,
+        preview_url, validate_and_register,
     };
 
     #[test]
@@ -735,6 +735,8 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn rebuilds_each_collection_face_as_its_own_font() {
+        use super::unicode_name;
+
         let path = r"C:\Windows\Fonts\cambria.ttc";
         let Ok(bytes) = std::fs::read(path) else {
             return; // The collection is not installed on this machine.
@@ -821,20 +823,22 @@ mod tests {
         assert!(matches!(error, LocalFontError::InvalidFont));
     }
 
-    #[cfg(target_os = "windows")]
     #[test]
     fn validates_an_installed_true_type_font_across_its_faces() {
-        let bytes = std::fs::read(r"C:\Windows\Fonts\arial.ttf")
-            .expect("Arial is part of the supported Windows font set");
+        let font = crate::test_fonts::one().expect("a system font to test against");
+        let path = font.path.to_string_lossy();
         let store = PreviewStore::default();
 
-        let validated = validate_and_register(&store, bytes, r"C:\Windows\Fonts\arial.ttf")
-            .expect("Arial validates");
+        let validated = validate_and_register(&store, font.bytes.clone(), &path)
+            .expect("a system font validates");
 
         assert_eq!(validated.faces.len(), validated.face_count as usize);
         assert!(validated.faces.iter().all(|face| face.glyph_count > 0));
         assert!(validated.preview_family.starts_with("FontNestPreview-"));
-        assert_eq!(validated.file_name, "arial.ttf");
+        assert_eq!(
+            Some(std::ffi::OsStr::new(&validated.file_name)),
+            font.path.file_name()
+        );
         assert!(is_valid_handle(&validated.handle));
         assert!(store.get(&validated.handle).is_some());
     }
