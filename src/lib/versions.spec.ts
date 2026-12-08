@@ -29,6 +29,12 @@ const COPIED_FILES = [
 
 const fixtureRoots: string[] = [];
 
+/**
+ * A version FontNest will never carry. The tests that need one other than the real version used to
+ * name 0.2.0, and broke the day FontNest became 0.2.0.
+ */
+const OTHER_VERSION = '99.0.0';
+
 /** Copies the repository's real version-carrying files into a throwaway directory. */
 function makeFixtureRoot(): string {
 	const root = mkdtempSync(path.join(tmpdir(), 'fontnest-versions-'));
@@ -169,10 +175,10 @@ describe('collectVersionProblems', () => {
 		const version = readApplicationVersion(root);
 
 		expect(collectVersionProblems({ root, tag: `v${version}` })).toEqual([]);
-		expect(collectVersionProblems({ root, tag: 'v0.2.0' })).toEqual([
+		expect(collectVersionProblems({ root, tag: `v${OTHER_VERSION}` })).toEqual([
 			{
 				file: 'git tag',
-				message: `v0.2.0 does not match the application version v${version}.`
+				message: `v${OTHER_VERSION} does not match the application version v${version}.`
 			}
 		]);
 	});
@@ -193,7 +199,7 @@ describe('applyVersion', () => {
 	it('moves every version file at once and leaves the changelog to a person', () => {
 		const root = makeFixtureRoot();
 
-		const written = applyVersion('0.2.0', { root });
+		const written = applyVersion(OTHER_VERSION, { root });
 
 		expect(written).toEqual([
 			'package.json',
@@ -201,13 +207,15 @@ describe('applyVersion', () => {
 			'src-tauri/Cargo.lock',
 			'src-tauri/tauri.conf.json'
 		]);
-		expect(JSON.parse(readFixture(root, 'package.json')).version).toBe('0.2.0');
-		expect(JSON.parse(readFixture(root, 'src-tauri/tauri.conf.json')).version).toBe('0.2.0');
-		expect(readFixture(root, 'src-tauri/Cargo.toml')).toContain('version = "0.2.0"');
+		expect(JSON.parse(readFixture(root, 'package.json')).version).toBe(OTHER_VERSION);
+		expect(JSON.parse(readFixture(root, 'src-tauri/tauri.conf.json')).version).toBe(
+			OTHER_VERSION
+		);
+		expect(readFixture(root, 'src-tauri/Cargo.toml')).toContain(`version = "${OTHER_VERSION}"`);
 		// Tolerant of line endings on purpose: a Windows checkout hands the lock back with CRLF,
 		// and the rewrite matches either.
 		expect(readFixture(root, 'src-tauri/Cargo.lock')).toMatch(
-			/name = "fontnest"\r?\nversion = "0\.2\.0"/
+			/name = "fontnest"\r?\nversion = "99\.0\.0"/
 		);
 
 		// The changelog is the one file it does not touch, so the check still fails until the

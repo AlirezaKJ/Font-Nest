@@ -10,14 +10,16 @@ a bundled copy when you are offline.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-08
+
 ### Added
 
 - FontNest can now be reshaped from a folder of plain files. Open folder in Settings takes you
-  there, and saving a file in it changes the window within a second. Themes can change every color, paint the
-  window with gradients or images, blur what shows through, round the corners and set the interface
-  fonts. Layouts move the navigation, the view and any panels around. `keys.json` rebinds every
-  shortcut, and specimen templates add waterfalls, paragraphs, posters and type scales to the
-  preview. The folder comes with a guide and a working example of each.
+  there, and saving a file in it changes the window within a second. Themes can change every
+  color, paint the window with gradients or images, blur what shows through, round the corners and
+  set the interface fonts. Layouts move the navigation, the view and any panels around.
+  `keys.json` rebinds every shortcut, and specimen templates add waterfalls, paragraphs, posters
+  and type scales to the preview. The folder comes with a guide and a working example of each.
 
 - Mods add panels of your own to the window: notes on a family, a list of recent installs, whatever
   you write. They are small JavaScript files that run in a sandbox with no access to your files,
@@ -49,12 +51,12 @@ a bundled copy when you are offline.
   inside each file, its version, what the font itself says about its licence and embedding, how
   big it is, and the name it would be installed under. Files that cannot be installed say why,
   each in its own words: a collection or a web font can be previewed but not installed, a file
-  that will not parse is named as such, one already installed is left alone, and a font Windows
-  owns is never claimed. Fonts install for your account only, and each file stands on its own, so
-  one bad file in a folder of twenty does not undo the nineteen that worked. As with Discover, the
-  whole operation is written down before it starts, so closing the app mid-import leaves nothing
-  half installed. Removing an imported font from inside FontNest is not there yet; Windows'
-  own font settings will do it in the meantime.
+  that will not parse is named as such, one already installed is left alone, and a font the
+  system owns is never claimed. Fonts install for your account only, and each file stands on its
+  own, so one bad file in a folder of twenty does not undo the nineteen that worked. As with
+  Discover, the whole operation is written down before it starts, so closing the app mid-import
+  leaves nothing half installed. An imported font is removed from Settings like any other font
+  FontNest installed.
 
 - FontNest reopens where you left it. The window comes back at the size and position you gave it,
   maximized if that is how you closed it, and the app returns to the view you were last on with
@@ -76,8 +78,8 @@ a bundled copy when you are offline.
   its own icon and a "not installed" note so you can tell the two apart, and the tab is still
   there the next time you open FontNest. To keep a family for later without opening it, press the
   plus at the end of its row, the same as in your library; the list stays where it is. Each file
-  is downloaded and checked only when the part of
-  the page that needs it comes into view, and nothing is installed by looking. The preview has an
+  is downloaded and checked only when the part of the page that needs it comes into view, and
+  nothing is installed by looking. The preview has an
   Install button of its own, which opens the same review as the one on the row and follows Quick
   install the same way. Once the family is installed the tab stays as it was, says Installed, and
   Show in Library takes you to the copy on your computer.
@@ -120,7 +122,7 @@ a bundled copy when you are offline.
   time you open this version, so there is nothing to redo.
 
 - FontNest now carries the two typefaces its interface is designed in, so the app looks the same
-  on every machine instead of falling back to whatever Windows happens to have installed. Geist
+  on every machine instead of falling back to whatever the computer happens to have installed. Geist
   arrives as a variable font, so the weights the interface asks for are the weights you see, and a
   face labelled italic is set in a real italic rather than a slanted copy. The quiet moments, no
   fonts found and no conflicts found, are set in Instrument Serif. Nothing here needs a network
@@ -525,7 +527,8 @@ on your computer.
   it has verified the signature.
 - Apache-2.0 license.
 
-[Unreleased]: https://github.com/AlirezaKJ/Font-Nest/compare/v0.1.5...HEAD
+[Unreleased]: https://github.com/AlirezaKJ/Font-Nest/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/AlirezaKJ/Font-Nest/compare/v0.1.5...v0.2.0
 [0.1.5]: https://github.com/AlirezaKJ/Font-Nest/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/AlirezaKJ/Font-Nest/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/AlirezaKJ/Font-Nest/compare/v0.1.2...v0.1.3
