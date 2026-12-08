@@ -8,16 +8,18 @@ use futures_util::future::{BoxFuture, Shared};
 use tauri::{Manager, ipc::Channel};
 use tauri_plugin_updater::UpdaterExt;
 
+use crate::app_update;
 use crate::catalogue::{self, CatalogueInspectionError, FontCatalogueStore};
 use crate::dto::{
-    AppUpdateEvent, AppUpdateInfo, CommandError, FontCatalogue, FontDiscardReport,
-    FontFaceInspection, FontGlyphOutline, FontGlyphOutlineRequest, FontGlyphVariationValue,
-    FontParserJsonEvent, FontParserJsonRequest, FontRemovalReport, FontRestoreReport,
-    GoogleFontFamilyDetails, GoogleFontGlyphOutlineRequest, GoogleFontInstallResult,
-    GoogleFontPage, GoogleFontPageRequest, GoogleFontParserJsonRequest, GoogleFontPreview,
-    GoogleFontUninstallResult, InstallGoogleFontRequest, LedgerRebuildPlan, LedgerRebuildReport,
-    ManagedFontInventory, ManagedFontSummary, ManagedStorageRecovery, ManagedStorageStatus,
-    QuarantinedFontSummary, RefusedFontRemoval, UninstallGoogleFontRequest, ValidatedLocalFont,
+    AppUpdateCheck, AppUpdateEvent, AppUpdateInfo, AppUpdateMethod, CommandError, FontCatalogue,
+    FontDiscardReport, FontFaceInspection, FontGlyphOutline, FontGlyphOutlineRequest,
+    FontGlyphVariationValue, FontParserJsonEvent, FontParserJsonRequest, FontRemovalReport,
+    FontRestoreReport, GoogleFontFamilyDetails, GoogleFontGlyphOutlineRequest,
+    GoogleFontInstallResult, GoogleFontPage, GoogleFontPageRequest, GoogleFontParserJsonRequest,
+    GoogleFontPreview, GoogleFontUninstallResult, InstallGoogleFontRequest, LedgerRebuildPlan,
+    LedgerRebuildReport, ManagedFontInventory, ManagedFontSummary, ManagedStorageRecovery,
+    ManagedStorageStatus, QuarantinedFontSummary, RefusedFontRemoval, UninstallGoogleFontRequest,
+    ValidatedLocalFont,
 };
 use crate::font_identity::{IdentityKind, is_well_formed};
 use crate::font_inspection::{self, CancelToken, FontInspectionError, ParserJsonSnapshot};
@@ -1384,12 +1386,23 @@ pub async fn fetch_remote_changelog(window: tauri::WebviewWindow) -> Result<Stri
         .map_err(|error| map_release_notes_error(&error))
 }
 
+/// Looks for a newer version, and says how this copy would take one (`app_update`). A copy
+/// installed some other way than from the release page is not checked: the feed knows nothing
+/// that could replace it.
 #[tauri::command]
 pub async fn check_for_app_update(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
-) -> Result<Option<AppUpdateInfo>, CommandError> {
+) -> Result<AppUpdateCheck, CommandError> {
     ensure_trusted_window(&window)?;
+    let method = app_update::current_method();
+    if method == AppUpdateMethod::Elsewhere {
+        return Ok(AppUpdateCheck {
+            method,
+            update: None,
+        });
+    }
+
     let updater = app.updater().map_err(|error| {
         log::error!("Application updater could not be initialized: {error}");
         CommandError::update_check_failed()
@@ -1399,12 +1412,32 @@ pub async fn check_for_app_update(
         CommandError::update_check_failed()
     })?;
 
-    Ok(update.map(|update| AppUpdateInfo {
-        current_version: update.current_version,
-        version: update.version,
-        notes: update.body.unwrap_or_default(),
-        published_at: update.date.map(|date| date.to_string()),
-    }))
+    Ok(AppUpdateCheck {
+        method,
+        update: update.map(|update| AppUpdateInfo {
+            current_version: update.current_version,
+            version: update.version,
+            notes: update.body.unwrap_or_default(),
+            published_at: update.date.map(|date| date.to_string()),
+        }),
+    })
+}
+
+/// Opens the release page in the browser, for a copy installed from a package there, whose new
+/// version the person installs themselves. The address is fixed in Rust; the web view only asks.
+#[tauri::command]
+pub async fn open_release_page(window: tauri::WebviewWindow) -> Result<(), CommandError> {
+    ensure_trusted_window(&window)?;
+    if !app_update::current_method().sends_to_release_page() {
+        return Err(CommandError::release_page_unavailable());
+    }
+    tauri::async_runtime::spawn_blocking(app_update::open_release_page)
+        .await
+        .map_err(|_| CommandError::release_page_unavailable())?
+        .map_err(|error| {
+            log::error!("Opening the release page failed: {error}");
+            CommandError::release_page_unavailable()
+        })
 }
 
 #[tauri::command]
@@ -1416,6 +1449,11 @@ pub async fn install_app_update(
     window: tauri::WebviewWindow,
 ) -> Result<(), CommandError> {
     ensure_trusted_window(&window)?;
+    // A package needs an administrator to install, and the updater would ask for one with the
+    // person's password. Only the builds FontNest replaces itself are installed from here.
+    if !app_update::current_method().installs_in_app() {
+        return Err(CommandError::update_not_in_app());
+    }
     let updater = app.updater().map_err(|error| {
         log::error!("Application updater could not be initialized: {error}");
         CommandError::update_install_failed()
@@ -1461,9 +1499,9 @@ pub async fn install_app_update(
             CommandError::update_install_failed()
         })?;
 
-    // Installing ends this process on Windows, and ending it partway through a font operation
-    // leaves that for the next launch to undo. So the update waits its turn like one, and holds
-    // the turn so that nothing new starts in the meantime.
+    // Installing ends this process, and ending it partway through a font operation leaves that
+    // for the next launch to undo. So the update waits its turn like one, and holds the turn
+    // until the process ends so that nothing new starts in the meantime.
     tauri::async_runtime::spawn_blocking(move || {
         let storage = app.state::<ManagedStorage>();
         if storage.is_operation_running() {
@@ -1471,7 +1509,15 @@ pub async fn install_app_update(
         }
         storage.run_between_operations(|| {
             let _ = on_event.send(AppUpdateEvent::Installing);
-            update.install(package)
+            update.install(package)?;
+            // On Windows the installer has ended this process by now. An AppImage is replaced
+            // while it runs, so this is still the old version, and it starts the new one in its
+            // place and ends. The writer lock goes with it: the new process has its AppImage to
+            // mount and a window to open before it asks for the lock.
+            if !cfg!(windows) {
+                app.restart();
+            }
+            Ok::<(), tauri_plugin_updater::Error>(())
         })
     })
     .await

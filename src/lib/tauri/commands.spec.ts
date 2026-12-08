@@ -14,6 +14,7 @@ import {
 	installGoogleFont,
 	uninstallGoogleFont,
 	installAppUpdate,
+	openReleasePage,
 	ledgerRebuildPlan,
 	listGoogleFonts,
 	managedStorageStatus,
@@ -309,10 +310,13 @@ describe('application updater commands', () => {
 
 	it('checks for updates through the Rust-owned updater command', async () => {
 		const response = {
-			currentVersion: '0.1.0',
-			version: '0.1.1',
-			notes: 'A safer updater.',
-			publishedAt: '2026-07-18 00:00:00 +00:00:00'
+			method: 'appImage',
+			update: {
+				currentVersion: '0.1.0',
+				version: '0.1.1',
+				notes: 'A safer updater.',
+				publishedAt: '2026-07-18 00:00:00 +00:00:00'
+			}
 		};
 		vi.mocked(invoke).mockResolvedValue(response);
 
@@ -340,5 +344,14 @@ describe('application updater commands', () => {
 		expect(events).toEqual([
 			{ event: 'downloadProgress', data: { downloaded: 512, total: 1024 } }
 		]);
+	});
+
+	// The address lives in Rust. The web view can only ask for the page to be opened.
+	it('opens the release page without naming an address', async () => {
+		vi.mocked(invoke).mockResolvedValue(undefined);
+
+		await openReleasePage();
+
+		expect(invoke).toHaveBeenCalledWith('open_release_page');
 	});
 });

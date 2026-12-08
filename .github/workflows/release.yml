@@ -66,3 +66,77 @@ jobs:
           uploadUpdaterSignatures: true
           updaterJsonPreferNsis: true
           args: --bundles nsis
+
+  # After Windows rather than beside it. tauri-action finds the draft release by listing releases,
+  # and makes one when there is none, and it adds this system's entries to latest.json by reading
+  # the file, changing it and uploading it again. Two jobs doing either at the same time can leave
+  # two drafts, or a latest.json without one system's entries, whose installed copies would then
+  # never hear of the update.
+  release-linux:
+    name: Build Linux release
+    needs: release-windows
+    # The AppImage and the packages run on a system whose C library is at least as new as the one
+    # they were built against, so they are built on the oldest Ubuntu GitHub still runs.
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install the Linux libraries Tauri builds against
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential file libayatana-appindicator3-dev libgtk-3-dev librsvg2-dev \
+            libssl-dev libwebkit2gtk-4.1-dev libxdo-dev
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.13.1
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.1
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify release version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            node scripts/versions.mjs --tag "$GITHUB_REF_NAME"
+          else
+            node scripts/versions.mjs
+          fi
+
+      # The bundler marks each binary with the package it went into, which is how a copy knows
+      # whether it updates itself (the AppImage) or sends the person to this release (the .deb and
+      # the .rpm). The updater feed gets an entry for each, signed with the same key as Windows.
+      #
+      # tauri-action runs scripts/linux-release.mjs in place of the Tauri CLI. It builds the same
+      # way, then takes Ubuntu's libwayland out of the AppImage, packs it again and signs it again,
+      # because the bundled copy leaves FontNest's window blank on systems with a newer Mesa.
+      - name: Build and upload the Linux release
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: v__VERSION__
+          releaseName: FontNest v__VERSION__
+          generateReleaseNotes: true
+          releaseDraft: true
+          prerelease: false
+          uploadUpdaterJson: true
+          uploadUpdaterSignatures: true
+          tauriScript: node scripts/linux-release.mjs
+          args: --bundles appimage,deb,rpm

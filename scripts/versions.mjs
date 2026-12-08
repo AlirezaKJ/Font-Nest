@@ -199,8 +199,22 @@ function collectApplicationVersionProblems(root, version) {
 }
 
 /**
- * The release workflow installs its own Rust, pnpm and Node. When those drift from the versions
- * the repository declares, a release is built by a toolchain nobody develops against.
+ * Every value `pattern` captures in `text`, one for each job that installs the tool. A workflow
+ * that installs it nowhere reads as one unread value, so that is reported too.
+ *
+ * @param {string} text
+ * @param {RegExp} pattern a global pattern with one capture group
+ * @returns {(string | undefined)[]}
+ */
+function everyCapture(text, pattern) {
+	const found = [...text.matchAll(pattern)].map((match) => match[1]);
+	return found.length > 0 ? found : [undefined];
+}
+
+/**
+ * The release workflow installs its own Rust, pnpm and Node, once for each system it builds on.
+ * When any of those drift from the versions the repository declares, that system's release is
+ * built by a toolchain nobody develops against.
  *
  * @param {string} root
  * @returns {VersionProblem[]}
@@ -211,8 +225,9 @@ function collectToolchainProblems(root) {
 	const workflow = read(root, RELEASE_WORKFLOW);
 
 	const declaredRust = read(root, RUST_TOOLCHAIN).match(/^channel = "([^"]+)"$/m)?.[1];
-	const workflowRust = workflow.match(/^\s*toolchain:\s*(\S+)\s*$/m)?.[1];
-	if (declaredRust !== undefined && workflowRust !== declaredRust) {
+	const workflowRusts = everyCapture(workflow, /^\s*toolchain:\s*(\S+)\s*$/gm);
+	const workflowRust = workflowRusts.find((version) => version !== declaredRust);
+	if (declaredRust !== undefined && workflowRusts.some((version) => version !== declaredRust)) {
 		problems.push({
 			file: RELEASE_WORKFLOW,
 			message: `it installs Rust ${workflowRust ?? 'an unread version'}, but ${RUST_TOOLCHAIN} pins ${declaredRust}.`
@@ -224,15 +239,17 @@ function collectToolchainProblems(root) {
 	);
 
 	const declaredPnpm = manifest.packageManager?.match(/^pnpm@(\d+\.\d+\.\d+)/)?.[1];
-	const workflowPnpm = workflow.match(
-		/action-setup@[^\n]*\n\s*with:\r?\n\s*version:\s*(\S+)\s*$/m
-	)?.[1];
+	const workflowPnpms = everyCapture(
+		workflow,
+		/action-setup@[^\n]*\n\s*with:\r?\n\s*version:\s*(\S+)\s*$/gm
+	);
+	const workflowPnpm = workflowPnpms.find((version) => version !== declaredPnpm);
 	if (declaredPnpm === undefined) {
 		problems.push({
 			file: PACKAGE_JSON,
 			message: 'packageManager does not pin an exact pnpm version.'
 		});
-	} else if (workflowPnpm !== declaredPnpm) {
+	} else if (workflowPnpms.some((version) => version !== declaredPnpm)) {
 		problems.push({
 			file: RELEASE_WORKFLOW,
 			message: `it installs pnpm ${workflowPnpm ?? 'an unread version'}, but ${PACKAGE_JSON} pins pnpm ${declaredPnpm}.`
@@ -240,13 +257,16 @@ function collectToolchainProblems(root) {
 	}
 
 	const declaredNode = manifest.engines?.node?.match(/(\d+)/)?.[1];
-	const workflowNode = workflow.match(/^\s*node-version:\s*(\S+)\s*$/m)?.[1]?.match(/(\d+)/)?.[1];
+	const workflowNodes = everyCapture(workflow, /^\s*node-version:\s*(\S+)\s*$/gm).map(
+		(version) => version?.match(/(\d+)/)?.[1]
+	);
+	const workflowNode = workflowNodes.find((version) => version !== declaredNode);
 	if (declaredNode === undefined) {
 		problems.push({
 			file: PACKAGE_JSON,
 			message: 'engines.node does not declare a supported Node major version.'
 		});
-	} else if (workflowNode !== declaredNode) {
+	} else if (workflowNodes.some((version) => version !== declaredNode)) {
 		problems.push({
 			file: RELEASE_WORKFLOW,
 			message: `it builds on Node ${workflowNode ?? 'an unread version'}, but ${PACKAGE_JSON} declares Node ${declaredNode}.`

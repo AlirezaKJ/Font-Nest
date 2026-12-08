@@ -67,7 +67,11 @@ Running the Rust tests regenerates committed DTO bindings under `src/lib/binding
 
 ## Releases and updates
 
-Windows releases and the signed Tauri update feed are published through GitHub Actions. See
+Each release on GitHub has a Windows installer (`setup.exe`) and, for Linux, an AppImage, a
+`.deb` and an `.rpm`, all built by GitHub Actions. The Windows installer and the AppImage update
+themselves from the signed Tauri update feed. A `.deb` or `.rpm` install checks the same feed and,
+when there is a new version, opens the release page so you can install the new package yourself.
+A copy built from source or installed any other way leaves updates to whatever installed it. See
 [`docs/RELEASING.md`](docs/RELEASING.md) for the one-time secret setup and release checklist.
 
 ## Project structure

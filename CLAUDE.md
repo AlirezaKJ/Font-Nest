@@ -120,6 +120,11 @@ code does not meet them yet.
     one. It runs only in a session that is read-only because its ledger is damaged, so it is the
     one ledger-writing command without `ensure_writable()`. No command, key, palette entry or mod
     reaches it.
+28. FontNest installs a new version of itself only where it replaces itself without an
+    administrator: the Windows installer and the AppImage (`app_update::current_method`). It never
+    runs a package manager and never asks for or handles a password, so `install_app_update`
+    refuses a `.deb` or `.rpm` install, which is sent to the release page instead. The only page
+    FontNest opens in a browser is that one, at an address fixed in Rust.
 
 ## Where things are written down
 

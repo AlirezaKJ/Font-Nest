@@ -13,7 +13,7 @@
 	import type { ModContext } from '$lib/bindings/ModContext';
 	import type { ModIntent } from '$lib/bindings/ModIntent';
 	import type { ValidatedLocalFont } from '$lib/bindings/ValidatedLocalFont';
-	import { checkForUpdates } from '$lib/app-updater';
+	import { appUpdater, checkForUpdates, updateAvailableNotice } from '$lib/app-updater';
 	import { getConflictDestination } from '$lib/conflict-navigation';
 	import AppNavigation, {
 		type AppView,
@@ -401,7 +401,7 @@
 				void checkForUpdates().then((update) => {
 					if (update) {
 						showToast(
-							`FontNest ${update.version} is available. Open Settings to install it.`,
+							updateAvailableNotice(update.version, $appUpdater.method),
 							'success'
 						);
 					}

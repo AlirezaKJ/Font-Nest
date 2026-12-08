@@ -10,8 +10,15 @@
 		appUpdater,
 		checkForUpdates,
 		installAvailableUpdate,
+		installsInApp,
+		openReleasePageForUpdate,
 		progressPercent,
-		updateInProgress
+		RELEASE_PAGE_ADDRESS,
+		releasePackage,
+		updateActionNote,
+		updateInProgress,
+		updateSourceText,
+		updateStatusText
 	} from '$lib/app-updater';
 
 	import type { ManagedFontInventory } from '$lib/bindings/ManagedFontInventory';
@@ -138,29 +145,12 @@
 		$appUpdater.status === 'checking' || updateInProgress($appUpdater.status)
 	);
 
-	function updateStatusText(): string {
-		if ($appUpdater.status === 'checking') return 'Checking GitHub Releases…';
-		if ($appUpdater.status === 'current') return 'FontNest is up to date.';
-		if ($appUpdater.status === 'available' && $appUpdater.update) {
-			return `FontNest ${$appUpdater.update.version} is available.`;
-		}
-		if ($appUpdater.status === 'downloading') {
-			return updatePercent === null
-				? 'Downloading the verified update…'
-				: `Downloading the verified update… ${updatePercent}%`;
-		}
-		if ($appUpdater.status === 'waiting') {
-			return 'Waiting for a font change to finish. FontNest will close after that.';
-		}
-		if ($appUpdater.status === 'installing') {
-			return 'Installing the update. FontNest will close shortly.';
-		}
-		if ($appUpdater.status === 'unsupported') {
-			return 'Update checks are available in the desktop app.';
-		}
-		if ($appUpdater.status === 'error') return $appUpdater.error;
-		return 'Updates are checked automatically after FontNest starts.';
-	}
+	// An update that was offered and not yet taken, including one whose last step failed.
+	let offered = $derived(
+		$appUpdater.update && ['available', 'error'].includes($appUpdater.status)
+			? $appUpdater.update
+			: null
+	);
 </script>
 
 {#snippet problem(id: string)}
@@ -556,27 +546,27 @@
 		<section class="setting-row" aria-labelledby="updates-title">
 			<div>
 				<h2 id="updates-title">Application updates</h2>
-				<p>
-					Updates come from the official FontNest GitHub release feed and are verified
-					before installation.
-				</p>
+				<p>{updateSourceText($appUpdater.method)}</p>
 			</div>
 			<div class="update-control" aria-live="polite">
 				<div
 					class="update-status"
 					class:error={$appUpdater.status === 'error'}
 					class:available={$appUpdater.status === 'available'}
+					class:elsewhere={$appUpdater.status === 'elsewhere'}
 				>
 					<Icon
 						name={$appUpdater.status === 'error'
 							? 'alert'
 							: $appUpdater.status === 'available'
 								? 'upload'
-								: 'check'}
+								: $appUpdater.status === 'elsewhere'
+									? 'download'
+									: 'check'}
 						size={17}
 					/>
 					<div>
-						<strong>{updateStatusText()}</strong>
+						<strong>{updateStatusText($appUpdater)}</strong>
 						{#if $appUpdater.update?.notes && $appUpdater.status === 'available'}
 							<p class="release-notes">{$appUpdater.update.notes}</p>
 						{/if}
@@ -591,28 +581,41 @@
 					></progress>
 				{/if}
 
-				<div class="update-actions">
-					<button
-						type="button"
-						class="secondary-action"
-						disabled={updateBusy}
-						onclick={() => void checkForUpdates()}
-					>
-						{$appUpdater.status === 'checking' ? 'Checking…' : 'Check for updates'}
-					</button>
-					{#if $appUpdater.update && ['available', 'error'].includes($appUpdater.status)}
+				{#if $appUpdater.status !== 'elsewhere'}
+					<div class="update-actions">
 						<button
 							type="button"
-							class="primary-action"
-							onclick={() => void installAvailableUpdate()}
+							class="secondary-action"
+							disabled={updateBusy}
+							onclick={() => void checkForUpdates()}
 						>
-							Download and install {$appUpdater.update.version}
+							{$appUpdater.status === 'checking' ? 'Checking…' : 'Check for updates'}
 						</button>
-					{/if}
-				</div>
-				{#if $appUpdater.update && ['available', 'error'].includes($appUpdater.status)}
+						{#if offered && releasePackage($appUpdater.method)}
+							<button
+								type="button"
+								class="primary-action"
+								onclick={() => void openReleasePageForUpdate()}
+							>
+								Open the release page
+							</button>
+						{:else if offered && installsInApp($appUpdater.method)}
+							<button
+								type="button"
+								class="primary-action"
+								onclick={() => void installAvailableUpdate()}
+							>
+								Download and install {offered.version}
+							</button>
+						{/if}
+					</div>
+				{/if}
+				{#if offered}
 					<p class="restart-note">
-						FontNest will close while Windows installs the update.
+						{updateActionNote($appUpdater.method, offered.version)}
+						{#if releasePackage($appUpdater.method)}
+							The page is <span class="address">{RELEASE_PAGE_ADDRESS}</span>.
+						{/if}
 					</p>
 				{/if}
 				<button type="button" class="notes-link" onclick={onViewReleaseNotes}>
@@ -1033,6 +1036,10 @@
 		color: var(--color-danger);
 	}
 
+	.update-status.elsewhere {
+		color: var(--color-muted);
+	}
+
 	.update-status strong {
 		display: block;
 		color: var(--color-text);
@@ -1113,6 +1120,14 @@
 		margin: -3px 0 0;
 		color: var(--color-subtle);
 		font-size: var(--text-micro);
+		line-height: 1.5;
+	}
+
+	/* Copied into a browser when none opens, so it reads and selects as one piece. */
+	.restart-note .address {
+		color: var(--color-muted);
+		overflow-wrap: anywhere;
+		user-select: all;
 	}
 
 	.notes-link {

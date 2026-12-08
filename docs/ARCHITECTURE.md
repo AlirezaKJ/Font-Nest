@@ -10,7 +10,8 @@ the same change (see `CLAUDE.md`). If you find it disagreeing with the code, fix
 wrong.
 
 Last checked against the code: 2026-12-08 for managed fonts on Windows and Linux (install, import,
-removal, read-only mode, the platform adapter) and for the CSP, 2026-12-07 for Discover, the
+removal, read-only mode, the platform adapter), for the CSP, and for application updates and the
+release builds, 2026-12-07 for Discover, the
 inspector and saved previews, 2026-12-06 for the ledger, its saved copies, rebuilding it and
 startup recovery, 2026-11-30 for the catalogue scan, 2026-11-27 for the rest (v0.1.5, with
 customization).
@@ -81,6 +82,9 @@ The CSP in `tauri.conf.json` (checked by `src/lib/tauri-config.spec.ts`):
   in a fallback font. Both spellings reach the same handler, so neither admits anything the other
   does not.
 - `object-src`, `frame-src` are `'none'`; `freezePrototype` is on.
+- The web view opens no web page. The one page FontNest opens in the browser is the release page,
+  through `open_release_page`, whose address is a constant in `app_update.rs` and which refuses
+  in any copy that was not installed from a `.deb` or `.rpm`.
 
 ### Which windows are trusted
 
@@ -605,7 +609,8 @@ confirmation in Settings (`SettingsView`, driven by `LedgerRebuild` in
       every download fails with the ordinary download error.
     - Remote changelog: a fixed GitHub raw URL. HTTPS, at most 3 redirects, 10 s, 512 KiB.
     - Updater: the GitHub release `latest.json`, verified with the minisign public key in
-      `tauri.conf.json`.
+      `tauri.conf.json`. A copy that was not installed from the release page never asks for it
+      (`AppUpdateMethod::Elsewhere`), because the feed has nothing that could replace it.
 - Downloaded artifacts are cached at `<app cache>/google-fonts/<git blob sha>.ttf`. A cached file
   is re-verified on every read and deleted if it no longer matches.
 
@@ -798,8 +803,25 @@ The design and its reasoning are in `docs/CUSTOMIZATION.md`; the guide people re
   applied before first paint.
 - Release notes: `CHANGELOG.md` is bundled as raw text and parsed by `release-notes/changelog.ts`.
   The remote copy is used only if it has at least as many entries as the bundled one.
-- Updater: checks 8 s after start on desktop. `install_app_update` checks again and refuses if the
-  version differs from the one the person was shown.
+- Updater: checks 8 s after start on desktop. How a copy takes a new version depends on the
+  package it was installed from, which the bundler writes into the binary and
+  `app_update::current_method` reads back (`tauri::utils::platform::bundle_type`):
+    - `windowsInstaller` and `appImage`: `install_app_update` checks again, refuses if the version
+      differs from the one the person was shown, downloads, verifies the signature and installs.
+      The Windows installer ends the process itself. An AppImage is replaced where it is, so the
+      command then restarts the app, still holding the operation turn. An AppImage counts only
+      while the AppImage runtime runs it (`APPIMAGE` is set), since that names the file to
+      replace. The release AppImage is built through `scripts/linux-release.mjs`, which takes
+      Ubuntu's libwayland out of it (WebKit cannot create its EGL display with it on a newer
+      Mesa), packs and signs it again, and fails the release if the binary inside has lost its
+      AppImage mark.
+    - `debPackage` and `rpmPackage`: the feed is checked, and Settings offers the release page
+      (`open_release_page`) instead of an install. `install_app_update` refuses them before it
+      does anything: installing a package needs an administrator, and the updater plugin would
+      ask for one through `pkexec` and then a password box it hands to `sudo`.
+    - `elsewhere`: a binary no bundler marked (a build from source, a distribution's own package),
+      an unpacked AppImage, or a system FontNest publishes no build for. `check_for_app_update`
+      answers without checking, and Settings says updates come from wherever it was installed.
 
 ### Browser-only dev mode
 
@@ -865,6 +887,8 @@ app.
 - `mod_host.rs`: mod manifests, the mod thread, QuickJS runtimes, capabilities, mod storage.
 - `mod_view.rs`: checking the panel a mod renders.
 - `release_notes.rs`: fetching the remote changelog.
+- `app_update.rs`: how this copy takes a new version (`current_method`), and opening the release
+  page for a package install.
 - `versioned_document.rs`: the `version` stamp on `preferences.json` and `window-state.json`, and
   whether a newer build wrote one.
 
@@ -894,7 +918,8 @@ app.
   (`inspectors.ts`), and the files a Discover family's page is drawn in
   (`face-fonts.svelte.ts`).
 - `lib/release-notes/`: changelog parsing, loading, unseen-release tracking.
-- `lib/app-updater.ts`: the update state machine.
+- `lib/app-updater.ts`: the update state machine, and every sentence Settings and the update
+  notice say about updates, by the way this copy takes them.
 - `lib/context-menu/`: menu store, action, entries, placement, clipboard.
 - `lib/catalogue/`: the browser-only sample library.
 - `lib/a11y/`: contrast checks.
@@ -1002,9 +1027,18 @@ Places where the code does not yet meet the rules above. Delete a line when you 
   into, or moved out of, is not flushed afterwards. A power loss just after a commit can leave
   the ledger recording a move the disk has lost. The proof refuses such a row instead of acting
   on it.
-- Linux has no release build: the release workflow builds for Windows only and the updater
-  manifest lists no Linux build, so the update check fails there and Settings reports it as a
-  connection problem.
+- Linux builds are x86_64 only, so an arm64 Linux computer gets no download and no update.
+- The AppImage runs through XWayland on a Wayland desktop, because the GTK hook Tauri puts in it
+  sets `GDK_BACKEND=x11`. The `.deb` and `.rpm` use Wayland directly.
+- The AppImage uses the system's libwayland (`scripts/linux-release.mjs` takes Ubuntu's out), so
+  it does not start on a system that has none, such as one whose GTK was built for X11 only.
+- A distribution package made by repackaging the `.deb` (an AUR `-bin` package, say) keeps the
+  mark the bundler wrote into the binary, so it is told to download a `.deb` from the release page
+  instead of being left to its package manager.
+- After an AppImage update the new process is started before the old one ends. The old one ends
+  straight after, releasing the writer lock, and the new one has its AppImage to mount and a
+  window to open before it asks for the lock, so it gets it. Nothing makes it wait if it did not:
+  that session would start read-only.
 - `quarantined_fonts` is keyed by the font's ID, so it remembers one set-aside copy per font. A font
   that is removed, installed again and removed again replaces the row, and the first copy stays in
   the quarantine folder with nothing listing it.

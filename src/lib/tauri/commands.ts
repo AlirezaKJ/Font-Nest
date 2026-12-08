@@ -1,7 +1,7 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
 
 import type { AppUpdateEvent } from '$lib/bindings/AppUpdateEvent';
-import type { AppUpdateInfo } from '$lib/bindings/AppUpdateInfo';
+import type { AppUpdateCheck } from '$lib/bindings/AppUpdateCheck';
 import type { CustomizationSnapshot } from '$lib/bindings/CustomizationSnapshot';
 import type { CustomizeOutcome } from '$lib/bindings/CustomizeOutcome';
 import type { FontCatalogue } from '$lib/bindings/FontCatalogue';
@@ -160,8 +160,8 @@ export function fetchRemoteChangelog(): Promise<string> {
 	return invoke<string>('fetch_remote_changelog');
 }
 
-export function checkForAppUpdate(): Promise<AppUpdateInfo | null> {
-	return invoke<AppUpdateInfo | null>('check_for_app_update');
+export function checkForAppUpdate(): Promise<AppUpdateCheck> {
+	return invoke<AppUpdateCheck>('check_for_app_update');
 }
 
 export function installAppUpdate(
@@ -171,6 +171,11 @@ export function installAppUpdate(
 	const channel = new Channel<AppUpdateEvent>();
 	channel.onmessage = onEvent;
 	return invoke<void>('install_app_update', { expectedVersion, onEvent: channel });
+}
+
+/** Opens the release page in the browser, for a copy installed from a package there. */
+export function openReleasePage(): Promise<void> {
+	return invoke<void>('open_release_page');
 }
 
 /**

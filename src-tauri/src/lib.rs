@@ -1,3 +1,4 @@
+mod app_update;
 mod catalogue;
 mod commands;
 mod customize;
@@ -260,6 +261,7 @@ pub fn run() {
             commands::fetch_remote_changelog,
             commands::check_for_app_update,
             commands::install_app_update,
+            commands::open_release_page,
             commands::customization_snapshot,
             commands::set_active_theme,
             commands::set_active_layout,

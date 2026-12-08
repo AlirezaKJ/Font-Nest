@@ -27,6 +27,53 @@ pub enum AppUpdateEvent {
     Installing,
 }
 
+/// How this copy of `FontNest` takes a new version, which depends on how it was installed. See
+/// `app_update` for why the packages are not installed by `FontNest`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/bindings/")]
+pub enum AppUpdateMethod {
+    /// `FontNest` downloads and verifies the new installer, and closes while it runs.
+    WindowsInstaller,
+    /// `FontNest` downloads and verifies the new `AppImage`, puts it in place of this one and
+    /// starts it.
+    AppImage,
+    /// Installed from the `.deb` on the release page. `FontNest` checks for a new version, and
+    /// the person installs the new package.
+    DebPackage,
+    /// Installed from the `.rpm` on the release page. `FontNest` checks for a new version, and
+    /// the person installs the new package.
+    RpmPackage,
+    /// Installed some other way, such as a distribution's own package or a build from source.
+    /// Whatever installed it updates it, and `FontNest` does not check.
+    Elsewhere,
+}
+
+impl AppUpdateMethod {
+    /// Whether `FontNest` installs a new version itself.
+    #[must_use]
+    pub const fn installs_in_app(self) -> bool {
+        matches!(self, Self::WindowsInstaller | Self::AppImage)
+    }
+
+    /// Whether the person is sent to the release page for the new package.
+    #[must_use]
+    pub const fn sends_to_release_page(self) -> bool {
+        matches!(self, Self::DebPackage | Self::RpmPackage)
+    }
+}
+
+/// What a check for a new version found, and how this copy would take it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/lib/bindings/")]
+pub struct AppUpdateCheck {
+    pub method: AppUpdateMethod,
+    /// The newer version, or `None` when this one is the newest or, for
+    /// [`AppUpdateMethod::Elsewhere`], when nothing was checked.
+    pub update: Option<AppUpdateInfo>,
+}
+
 /// Where a font came from, ordered from the fonts the operating system owns to the ones
 /// somebody added. Ordering matters: it decides how a family lists mixed origins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS)]
@@ -834,6 +881,20 @@ impl CommandError {
         Self {
             code: "update_install_failed",
             message: "FontNest could not install the update. Check your connection and try again.",
+        }
+    }
+
+    pub const fn update_not_in_app() -> Self {
+        Self {
+            code: "update_not_in_app",
+            message: "This copy of FontNest cannot install its own updates. Install the new version the way you installed this one.",
+        }
+    }
+
+    pub const fn release_page_unavailable() -> Self {
+        Self {
+            code: "release_page_unavailable",
+            message: "FontNest could not open the release page. Open the address shown here in your browser.",
         }
     }
 

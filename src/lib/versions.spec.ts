@@ -121,6 +121,35 @@ describe('collectVersionProblems', () => {
 		expect(problems[0].message).toContain('1.90.0');
 	});
 
+	// Each system's release job installs its own toolchain, so the first job agreeing says nothing
+	// about the last.
+	it('reports a release job after the first that installs different tools', () => {
+		const root = makeFixtureRoot();
+		const workflow = readFixture(root, '.github/workflows/release.yml');
+		const lastRust = workflow.lastIndexOf('toolchain:');
+		const lastNode = workflow.lastIndexOf('node-version:');
+		expect(lastRust).toBeGreaterThan(workflow.indexOf('toolchain:'));
+		expect(lastNode).toBeGreaterThan(workflow.indexOf('node-version:'));
+		writeFixture(
+			root,
+			'.github/workflows/release.yml',
+			workflow.slice(0, lastNode) +
+				workflow
+					.slice(lastNode, lastRust)
+					.replace(/node-version: \S+/, 'node-version: 22') +
+				workflow.slice(lastRust).replace(/toolchain: \S+/, 'toolchain: 1.90.0')
+		);
+
+		const problems = collectVersionProblems({ root });
+
+		expect(problems.map((problem) => problem.file)).toEqual([
+			'.github/workflows/release.yml',
+			'.github/workflows/release.yml'
+		]);
+		expect(problems[0].message).toContain('Rust 1.90.0');
+		expect(problems[1].message).toContain('Node 22');
+	});
+
 	it('reports a Google Fonts snapshot the parser would refuse', () => {
 		const root = makeFixtureRoot();
 		writeFixture(

@@ -97,8 +97,15 @@ a bundled copy when you are offline.
   checks and the same record of every change. Your fonts go into a folder of FontNest's own inside
   your font folder (`~/.local/share/fonts/FontNest`), so they stay apart from fonts you or another
   program put there, and FontNest still removes only what it can prove it installed. An
-  application that was already open may need reopening before it lists a new font. There is no
-  Linux download yet, so for now this is for people who build FontNest themselves.
+  application that was already open may need reopening before it lists a new font.
+
+- You can download FontNest for Linux. Every release has an AppImage, a `.deb` for Debian and
+  Ubuntu, and an `.rpm` for Fedora and openSUSE. The AppImage updates itself the way the Windows
+  app does: Settings offers the new version, checks its signature, puts it in place and restarts.
+  Installing a `.deb` or `.rpm` takes your administrator password, and FontNest never asks for
+  that, so those copies tell you when a new version is out and open the release page for you to
+  download it. A copy you got some other way, from your distribution or built yourself, says its
+  updates come from wherever you got it, rather than reporting a failed check.
 
 ### Changed
 
