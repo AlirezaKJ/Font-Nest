@@ -20,6 +20,9 @@ use crate::dto::{AppUpdateMethod, FontPlatform};
 
 /// The page that lists the newest published release. A draft release never appears there, so it
 /// agrees with the update feed, which is read from the same release.
+// Only a Linux package is sent there, so nothing else opens it. The constant stays everywhere
+// because a test on every system holds the update feed to it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const RELEASE_PAGE: &str = "https://github.com/AlirezaKJ/Font-Nest/releases/latest";
 
 /// How this copy of `FontNest` takes a new version.
