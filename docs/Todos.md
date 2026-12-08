@@ -3,7 +3,7 @@ title: FontNest Todos
 type: todo
 status: active
 created: 2026-06-05
-updated: 2026-11-30
+updated: 2026-12-07
 tags:
     - project
     - todo
@@ -13,7 +13,7 @@ tags:
 # FontNest — Master Todo
 
 > [!info] Purpose
-> This is the authoritative, living product and engineering roadmap for [[FontNest]]. It includes the Windows-first release path, the wider font-system feature surface, cross-platform work, and deliberately separated research ideas. It is an inventory, not a promise that every optional item belongs in the same release. Last competitive audit: 2026-07-19 against FontBase (free and Awesome), Typeface, RightFont, FontExpert, MainType, and FontGoggles.
+> This is the authoritative, living product and engineering roadmap for [[FontNest]]. It includes the Windows-first release path, the wider font-system feature surface, cross-platform work, and deliberately separated research ideas. It is an inventory, not a promise that every optional item belongs in the same release. Last competitive audit: 2026-12-07, against other desktop font managers.
 
 > [!tip] Status and priority
 >
@@ -175,6 +175,7 @@ Related: [[FontNest]] · [[Font Explorer Doc]] · [Product contract](PRODUCT.md)
 - [ ] **P2** Add scan history and a calm “new, changed, removed since last scan” summary.
 - [ ] **P2** Add a “why is this font here?” provenance trail.
 - [ ] **P2** Let users temporarily disconnect slow/network roots without losing their catalogue metadata.
+- [ ] **P2** Let a person point a scan root at its new place when its folder has moved or its drive letter has changed, and keep the tags, notes, collections and saved previews of the fonts in it attached, instead of treating every font as removed and then found again.
 
 ### Scalable IPC and scheduling
 
@@ -226,6 +227,7 @@ Related: [[FontNest]] · [[Font Explorer Doc]] · [Product contract](PRODUCT.md)
 - [ ] **P1** Add font-system health checks for registered-but-missing files, unregistered files, stale registry entries, broken collections, corrupt fonts, and cache problems.
 - [ ] **P1** Add safe repair recommendations and restore points; never silently edit OS state.
 - [ ] **P2** Integrate optional FontBakery-style quality checks or a compatible local validator behind a clearly labelled expert workflow.
+- [ ] **P2** Add plain compatibility notes to the inspector, each one measured from the file: whether the embedding bits let the font into a PDF, whether its styles will group as one family in application font menus (style linking and the legacy name records), whether the hhea, typo and win vertical metrics agree (applications read different ones, so line height differs between them when they do not), and whether the operating system will register the format at all. Say what was measured and promise nothing about a particular application.
 - [ ] **R&D** Evaluate parser isolation in a constrained helper process before registering arbitrary third-party fonts with the OS.
 
 ## 6. Identity, grouping, search, filters, and catalogue views
@@ -238,6 +240,7 @@ Related: [[FontNest]] · [[Font Explorer Doc]] · [Product contract](PRODUCT.md)
 - [ ] **P1** Preserve localized names and aliases without creating duplicate families.
 - [ ] **P2** Allow explicit user merge/split/alias overrides and make them reversible.
 - [ ] **P2** Explain why faces were grouped and flag ambiguous naming metadata.
+- [ ] **P2** Suggest merges for families that naming has split (one design under two slightly different family names), with the evidence shown, as a suggestion the person accepts or dismisses. It uses the reversible merge above and never merges by itself.
 
 ### Search and discovery inside the local catalogue
 
@@ -252,6 +255,11 @@ Related: [[FontNest]] · [[Font Explorer Doc]] · [Product contract](PRODUCT.md)
 - [ ] **P2** Add recent search history, saved searches, and smart collections backed by reusable predicates.
 - [ ] **P2** Add “find fonts covering this pasted text, Unicode range, script, or language.”
 - [ ] **P2** Add a coverage-aware fallback-stack builder.
+- [ ] **P2** Add filters measured from the outlines where no table states them: stroke contrast (low, regular, high), the default figure style (lining or old-style), and backslant, beside the x-height filter above. Label each choice with a small drawing of what it means, since the words say little to someone who has not studied type.
+- [ ] **P2** Add filter controls for the number of styles in a family and for the OpenType features a font carries (small caps, stylistic sets, tabular figures, fractions, swashes), not only as search tokens.
+- [ ] **P3** Let people pin the filters they use most to the filter row and put them in their own order.
+- [ ] **P3** Add a shuffled order, for looking through a large library without always starting at A.
+- [ ] **R&D** Evaluate classifying from the outlines themselves with a small model that runs on the computer, for the many fonts whose PANOSE and OS/2 data is empty or wrong. Go down to the kind (didone, geometric, humanist, transitional, slab, handwritten, stencil, pixel), show the confidence, leave a font unclassified below a threshold rather than guess, and keep every result correctable by hand. No font bytes leave the device.
 
 ### Catalogue presentation and selection
 
@@ -270,6 +278,12 @@ Related: [[FontNest]] · [[Font Explorer Doc]] · [Product contract](PRODUCT.md)
 - [ ] **P2** Add quick actions for preview, compare, favorite, collect, copy identifier, reveal, export metadata, activate, and managed uninstall.
 - [ ] **P3** Add a calm library overview: family/face counts by format, source, foundry, static/variable, color capability, and disk usage, presented as archival summary rather than a dashboard.
 - [ ] **P2** Add accessible result counts, `aria-busy`, and virtualized-list semantics without flooding screen readers.
+- [ ] **P2** Add a card grid beside the list: one card per family, as many columns as the window fits, with the pointer or the arrow keys stepping through a family's styles on its card. Choosing a style on a card makes preview, copy and save act on that style alone.
+- [ ] **P2** Let the specimen in the list wrap as running text at a chosen measure (narrow, medium, wide), so rows can be compared as paragraphs and not only as one line.
+- [ ] **P2** Show a family that has no Latin letters in a script it does cover. Choose the default specimen from the font's own coverage, so an Arabic, Devanagari or symbol font is not drawn as its Latin name in a fallback face.
+- [ ] **P3** Scale down a specimen whose ascenders or descenders reach past its row, and mark that it was scaled, instead of clipping it.
+- [ ] **P3** Keep group headers in view while a grouped list scrolls, with keys for the previous and next group, and add classification and date added to the ways to group.
+- [ ] **P3** Change specimen size with Ctrl+scroll and a touchpad pinch, step through saved specimen texts from the keyboard, and paste the clipboard as the specimen with one key when focus is not in a field.
 
 ## 7. Exact preview infrastructure and specimen workspace
 
@@ -301,8 +315,9 @@ Related: [[FontNest]] · [[Font Explorer Doc]] · [Product contract](PRODUCT.md)
 - [ ] **P2** Export specimen sessions as JSON and proof sheets as PNG/PDF/print.
 - [ ] **P2** Add dynamic language-aware pangrams, bidirectional samples, vertical writing, and custom specimen libraries.
 - [ ] **P2** Add classic kerning and spacing proof texts (kern-king-style pair strings and spacing samples) to the built-in specimen library.
+- [ ] **P3** Add underline, strikethrough and outlined text to the specimen controls, drawn at the position and thickness the font itself declares, so the result shows the font's own values and not the browser's.
 - [ ] **P3** Preview specimen text over a user-supplied local image backdrop for poster and photography proofing; the image never leaves the device.
-- [ ] **P3** Auto-refresh preview-only fonts when the underlying file changes on disk so type designers can iterate on work-in-progress fonts, FontGoggles-style, with every reload still crossing the Rust validation boundary.
+- [ ] **P3** Auto-refresh preview-only fonts when the underlying file changes on disk so type designers can iterate on work-in-progress fonts, with every reload still crossing the Rust validation boundary.
 - [ ] **P3** Add pixel/DPI rendering tests and optional WebView-versus-native rendering comparison.
 
 ## 8. Variable fonts, OpenType features, glyphs, and color fonts
@@ -341,6 +356,7 @@ Related: [[FontNest]] · [[Font Explorer Doc]] · [Product contract](PRODUCT.md)
 - [ ] **P2** Add confusing-character proof sets such as `I/l/1`, `O/0`, quotes, punctuation, currencies, and diacritics.
 - [ ] **P2** Compare language/script/glyph coverage between fonts and export character maps.
 - [ ] **P1** Use grid/roving-tabindex semantics and meaningful accessible glyph labels without thousands of tab stops.
+- [ ] **P3** State which Unicode version the glyph browser's names, blocks and scripts come from, and keep that data current.
 
 ### Color, emoji, metrics, and outlines
 
@@ -365,6 +381,8 @@ Related: [[FontNest]] · [[Font Explorer Doc]] · [Product contract](PRODUCT.md)
 - [ ] **P1** Recalculate affected groups incrementally after file or registration changes.
 - [ ] **P2** Add outline/glyph-content divergence detection for same-name versions.
 - [ ] **P2** Export conflict and font-system health reports.
+- [ ] **P2** Add rule-based selection inside a duplicate group: pick the extra copies that are older versions, smaller files, named like a copy ("copy", "(1)") or not in use, and show how many files and how much space the choice covers before anything happens. Selecting is all it does. Removal stays the reviewed, reversible path and reaches only copies FontNest can prove it installed; every other copy is listed with a way to reveal it.
+- [ ] **P2** When a duplicate is resolved, carry its favourite mark, tags, notes, classification and collection memberships over to the copy that is kept.
 - [ ] **R&D** Evaluate explainable visual similarity using local PANOSE, metrics, coverage, and outline features.
 
 ## 10. Local import, managed install, update, uninstall, and activation
@@ -412,7 +430,7 @@ Related: [[FontNest]] · [[Font Explorer Doc]] · [Product contract](PRODUCT.md)
 - [ ] **P1** Preserve shared licence records until the final related artifact is removed.
 - [ ] **P1** Handle in-use/locked fonts, delayed cleanup, logoff/restart requirements, and interrupted restore.
 - [ ] **P1** Add managed install inventory, uninstall review, undo window, restore, re-register, repair, reinstall, and verify actions. Inventory, per-font removal and restore shipped 2026-10-01. Settings lists everything the ledger claims, from either source, and removes one font at a time rather than a family at a time. Restore needed state that did not exist: a removal deleted the installation row and closed the journal in the same transaction, so the quarantined file was left with no record of what it had been, which made setting it aside a promise nothing could keep. Ledger schema 5 adds `quarantined_fonts`, written in that same transaction, so a font stops being claimed and starts being recoverable at one moment. A restore re-reads the quarantined bytes and refuses unless they still hash to what was set aside, because the quarantine sits in a directory the person can edit, and it will not write over a font that is installed again by other means. Deleting a set-aside font for good shipped 2026-10-03, which is what makes the quarantine something other than a folder that only grows: the interface names the space each one holds and the total, and asks in place before freeing it, because it is the only thing here that cannot be undone. The path is checked rather than taken, since a record naming something outside the quarantine would turn reclaiming space into deleting any file the person can write to. Undo window, re-register, repair, reinstall and verify are not built. The removal and restore round trip is covered by tests against a controlled font directory and registry; the interface that triggers them has not been exercised by hand.
-- [ ] **P1** Detect updates; compare old/new metadata, coverage, axes, licence, and hashes; support update, update-all, pin, ignore, rollback, and downgrade.
+- [ ] **P1** Detect updates; compare old/new metadata, coverage, axes, licence, and hashes; support update, update-all, pin, ignore, rollback, and downgrade. Decided 2026-12-07: an update is always reviewed. No setting swaps in a newer version unasked, because a font that changes under an open document can reflow it.
 - [ ] **P1** Model partial-family install state instead of one family-level installed boolean.
 - [ ] **P2** Allow explicit adoption of an existing file only after reconstructing strong ownership/provenance proof; otherwise keep it read-only. Partly done 2026-12-06 (§4): a rebuild of a damaged ledger adopts a file in the per-user font folder that carries a managed name and passes `authorize_adoption`. That is the only place adoption happens. There is still no way to adopt a font FontNest did not write, or to adopt one outside a rebuild.
 - [ ] **P3** If system-wide installs are ever added, isolate elevation behind a separately reviewed broker and never make it the default.
@@ -425,6 +443,9 @@ Related: [[FontNest]] · [[Font Explorer Doc]] · [Product contract](PRODUCT.md)
 - [ ] **P3** Support exact document/project-manifest autoactivation by fingerprint and version, with ambiguity and substitution reporting instead of silent name matching.
 - [ ] **P3** Add watched auto-activation folders and allowlists for supported creative applications.
 - [ ] **P3** Add startup/tray behavior only if persistent activation sets require a background process.
+- [ ] **P2** Settle the details activation needs before it is built: one press for a face, a family, a collection or a tag; a default mode in Settings (until deactivated, or until sign-out); a single face of a collection activated on its own; a visible difference between permanent and temporary; a plain reason when a font cannot be activated (web font, bitmap colour font, missing file, refused by the operating system); which format wins when a font exists in several; whether opening a document activates only the styles it names or the whole family; and a smart collection for each activation state.
+- [ ] **P2** Keep an activation attached to its file: a font that moves inside a watched root stays active, and one that is deleted is deactivated and reported, never left as a registration pointing at nothing.
+- [ ] **P2** Let a Discover family be activated for the session without being installed: verified bytes, journalled like an install, and taken out again at sign-out or when FontNest closes, whichever the person chose in Settings.
 
 ## 11. Online providers, discovery, downloads, and licensing
 
@@ -456,12 +477,15 @@ Related: [[FontNest]] · [[Font Explorer Doc]] · [Product contract](PRODUCT.md)
 - [ ] **P1** Add signed catalogue delta updates so provider metadata can refresh independently of an app release.
 - [ ] **P2** Add provider favorites/wishlist, compare-to-installed, release diff, update, update-all, pin, ignore, and rollback.
 - [ ] **P2** Add multi-select batch install from Discover with one combined preflight review, shared progress, and a single outcome report.
+- [ ] **P2** Add a format preference for one-press and batch installs (the static styles or the variable file), so Quick install does not put both on the computer. The review still offers every file.
+- [ ] **P3** Leave very large families (CJK and anything above a size threshold) out of a batch install unless the person includes them, and say so in the review.
 
 ### Additional sources
 
 - [ ] **P2** Evaluate Fontshare only after confirming a stable official catalogue/download API and complete licence metadata.
 - [ ] **P2** Evaluate Fontsource, Bunny Fonts, OFL collections, and foundry feeds as separate adapters with explicit provenance and licensing.
 - [ ] **P3** Evaluate a Nerd Fonts / patched developer-font source, and detect already-patched fonts in the local catalogue through their private-use icon ranges.
+- [ ] **P3** Evaluate an icon browser over open-licensed icon fonts: find an icon by name (from glyph names and ligature strings), copy the character, the name or an SVG outline, and install the font through the ordinary reviewed path. Each set needs its own entry in the licence inventory before it is listed.
 - [ ] **P3** Support self-hosted/private read-only manifests with signature and schema validation.
 - [ ] **P3** Support local manifest import for offline organizational libraries.
 - [ ] **R&D** Consider Adobe Fonts or subscription sources only if official APIs and licences explicitly permit catalogue, preview, activation, and management; never scrape.
@@ -486,10 +510,13 @@ Related: [[FontNest]] · [[Font Explorer Doc]] · [Product contract](PRODUCT.md)
 - [ ] **P1** Add project font sets with roles, required versions/styles/axes, notes, licence records, and activation state.
 - [ ] **P2** Add a quick shortlist/scratch collection for active comparison sessions.
 - [ ] **P2** Add custom ordering with pointer, keyboard, and numeric position controls.
+- [ ] **P2** Allow nested tags, match tag names regardless of case and accents, and let system and protected fonts be tagged, noted and collected. Those are FontNest's own records and change nothing on the computer.
+- [ ] **P2** Offer to turn a folder's own structure into collections when a folder is added or imported, so an archive already sorted by client or foundry does not have to be sorted again.
 - [ ] **P2** Add collection/project import, export, backup, restore, merge, and schema migration.
 - [ ] **P2** Add machine-to-machine inventory comparison without copying licensed font binaries.
 - [ ] **P2** Add managed-library backup/restore with hashes, metadata, licences, and revalidation of ownership proof.
-- [ ] **P3** Add importers for metadata from Typeface, FontBase, Suitcase, or legacy FontExplorer exports when documented formats exist.
+- [ ] **P3** Add importers for the metadata other font managers export, where the format is documented.
+- [ ] **P3** When an importer runs, bring collections, tags, favourites and notes across, put what came from each application in a collection named after it, change nothing in the other application's data, and leave fonts that belong to a subscription or to the operating system where they are.
 - [ ] **P3** Add deliberate drag-out of a font file copy from the app to Explorer or a design tool; never expose raw managed paths implicitly, and warn when embedding or redistribution rights are restricted.
 - [ ] **P3** Add a work-on-copy library consolidation tool that copies loose local fonts into an organized folder tree by family or foundry; never move or delete originals without explicit consent.
 - [ ] **P3** Add portable mode for settings/catalogue metadata; keep OS registration semantics platform-specific.
@@ -520,6 +547,7 @@ Related: [[FontNest]] · [[Font Explorer Doc]] · [Product contract](PRODUCT.md)
 - [ ] **P2** Create project font manifests containing IDs, hashes, versions, roles, axes, features, and licence references.
 - [ ] **P2** Audit CSS, HTML, design exports, and document manifests for referenced, missing, or mismatched fonts without changing them automatically.
 - [ ] **P2** Package project metadata and permitted font files only after explicit redistribution-right checks and review.
+- [ ] **P2** Export the font files of a selection, a collection or a tag to a folder or a ZIP, carrying the licence files found beside them, after the embedding and redistribution warning. It copies; nothing is moved or changed.
 - [ ] **R&D** Add work-on-copy WOFF2 conversion, text/script subsetting, variable static-instance export, and optimization with explicit derivative/licence warnings.
 - [ ] **R&D** Add a Rust-powered CLI for scan, search, details, validate, doctor, report, project audit, and safe managed operations.
 - [ ] **R&D** Document importer/exporter/provider APIs only after domain boundaries and security policies stabilize.
@@ -603,6 +631,7 @@ Design and reasoning in `docs/CUSTOMIZATION.md`: data documents plus panels sand
 - [ ] **P1** Replace view-specific skip links with “Skip to main content.”
 - [ ] **P1** Add localization infrastructure, plural rules, RTL mirroring, locale-aware search/collation, and bidirectional specimen handling.
 - [ ] **P1** Add pseudo-locale, expansion, mixed-direction, and missing-translation tests before shipping additional locales.
+- [ ] **P2** Choose the first interface languages and translate into them once the infrastructure above is in place. Plan for the languages type work is done in (German, French, Spanish, Italian, Dutch, Polish, Portuguese, Turkish, Russian, Ukrainian, Japanese, Korean, Simplified and Traditional Chinese) and start with the few people ask for.
 - [ ] **P1** Preserve UI legibility when a preview font is corrupt, missing, or intentionally extreme.
 - [ ] **P2** Verify Narrator, NVDA, JAWS, VoiceOver, and Orca smoke paths on supported platforms.
 - [ ] **P2** Verify mouse, keyboard, touch, pen, coarse pointer, IME, horizontal scroll, and screen-reader combinations.
@@ -621,8 +650,11 @@ Design and reasoning in `docs/CUSTOMIZATION.md`: data documents plus panels sand
 - [ ] **P1** Verify WebView2 runtime requirements, offline installation, custom title bar, Snap, high contrast, per-monitor DPI, and installer repair.
 - [ ] **P2** Add file associations and “Inspect with FontNest” Explorer integration with explicit opt-in.
 - [ ] **P2** Detect Microsoft 365 cloud fonts delivered into the user profile (the Office CloudFonts cache) alongside Store-packaged fonts, label their provenance truthfully, and treat them as externally managed.
+- [ ] **P2** Detect fonts an Adobe Creative Cloud subscription has synced to the computer, list them under a source of their own labelled as managed by that subscription, and treat them as externally managed: never removed, moved, copied, exported or dragged out, because their licence stays with the subscription. Read only what listing and previewing them needs.
+- [ ] **P2** Detect fonts another font manager or application has loaded for the session (in the system's font collection but in neither the registry nor a font folder), list them as externally managed, and warn when one shadows an installed font. Advise closing the other manager before FontNest activates the same fonts.
 - [ ] **P2** Add deep links for trusted app navigation without accepting raw paths or commands.
 - [ ] **P3** Evaluate MSIX, MSI, and NSIS tradeoffs for updates, signing reputation, repair, and uninstall cleanup.
+- [ ] **P3** Support managed deployment: read organisation policy from the Windows policy registry keys, with an ADMX template, to switch off the updater, online providers, Quick install, mods and diagnostics export; show in Settings that a setting is managed; and document the silent-install switches and every network endpoint FontNest contacts so a firewall allowlist can be written.
 
 ## 17. macOS, Linux, and cross-platform expansion
 
@@ -653,6 +685,7 @@ Design and reasoning in `docs/CUSTOMIZATION.md`: data documents plus panels sand
 ### Measurement corpus and budgets
 
 - [ ] **P1** Build legal 1k / 5k / 10k-face corpora containing collections, variable fonts, CJK fonts, color fonts, duplicate-heavy sets, corrupt fonts, slow/network roots, and unusual paths.
+- [ ] **P2** Extend the corpus to 50k and 200k faces. Professional archives reach that size, and a 10k target says nothing about whether the catalogue, search and scrolling stay usable there.
 - [ ] **P1** Measure first run, cold start, cached first paint, incremental reconciliation, watcher storms, parse/enrichment, exact hashing, search/facet/page, preview load, glyph view, conflicts, provider search, installation recovery, and shutdown.
 - [ ] **P1** Measure scroll FPS, long tasks, IPC payloads, cache hit rate, memory return, file handles, download bytes, disk growth, cancellation latency, and battery/CPU impact.
 - [ ] **P1** Validate or revise targets: usable shell under 1s, cached library under 250ms after frontend readiness, search/filter under 50ms, 60 FPS scrolling, and stable post-scroll memory.
@@ -766,6 +799,8 @@ Design and reasoning in `docs/CUSTOMIZATION.md`: data documents plus panels sand
 
 - [ ] **P3** Add document/project missing-font audits for CSS, HTML, design exports, PDFs, and supported document manifests.
 - [ ] **P3** Add optional creative-app integrations for project activation after stable, documented APIs are confirmed.
+- [ ] **P3** For a connected creative application, apply a font from FontNest to the text selected there, and add text set in a font by dragging it onto the canvas. Each connection is a plugin the person turns on in Settings one application at a time, built only on that application's documented plugin API and removable from the same place, with a repair action and a notice when the application has to be restarted.
+- [ ] **R&D** Evaluate previewing the text selected in a connected application in every font of the library at once, keeping its layout and effects, with the document untouched until the person applies one. The plugin has to send a rendering or the text's settings back, so decide what leaves the other application first. Treat everything a plugin sends as untrusted input: validated in Rust, limited in size and rate, and never able to reach a font-changing command without its review.
 - [ ] **P3** Add local font-usage history with clear privacy/retention controls and no document-content collection.
 - [ ] **P3** Add local-only similarity and pairing recommendations with visible reasons and manual controls.
 - [ ] **P3** Add accessibility-oriented recommendations for legibility, language coverage, confusing glyphs, and UI roles without claiming universal readability.
@@ -777,6 +812,7 @@ Design and reasoning in `docs/CUSTOMIZATION.md`: data documents plus panels sand
 - [ ] **R&D** Add encrypted team metadata sync, shared collections, licence seats, approvals, and private provider feeds; keep this outside the personal v1 architecture.
 - [ ] **R&D** Add a signed extension system for providers, importers, exporters, and project auditors with explicit capabilities and isolation.
 - [ ] **R&D** Add a headless service/API only after authentication, local permission, rate-limit, and destructive-operation boundaries are designed.
+- [ ] **R&D** Evaluate an endpoint on this computer that an AI assistant can connect to (Model Context Protocol), under a mod's rules and stricter: off until the person turns it on in Settings, loopback only, browser origins refused, a token made per install, and read-only until each further capability is approved by name. It sees opaque IDs and parser output, never font bytes or paths. A request that would install, remove, activate or delete only opens that action's review, and the reviews stay fixed surfaces. What an assistant reads goes to whichever service the person connected it to, so the setting has to say so. Design it as one thing with the headless API above.
 - [ ] **R&D** Add work-on-copy validation/repair, conversion, subsetting, and variable-instance generation as companion tools; FontNest remains a manager/inspector, not a full glyph editor.
 - [ ] **R&D** Evaluate Incremental Font Transfer only for future web-export/tooling workflows; it is not a desktop catalogue requirement.
 - [ ] **R&D** If a mobile product is ever useful, make it a separate specimen/collection companion rather than weakening the desktop font-manager architecture.
@@ -795,7 +831,7 @@ Design and reasoning in `docs/CUSTOMIZATION.md`: data documents plus panels sand
 - [ ] Define provider admission, signing, snapshot update, and removal policy.
 - [ ] Define the telemetry/crash-reporting policy; default remains off.
 - [ ] Decide whether the custom title bar and current minimum window size survive Windows accessibility/Snap testing.
-- [ ] Define cloud/team boundaries and confirm no font binary sync by default.
+- [ ] Define cloud/team boundaries and confirm no font binary sync by default. Decided in part 2026-12-07: no shared library that copies font files between people through a sync service or a network folder. Metadata-only sync stays research.
 - [ ] Define export/conversion/subsetting licence checks and user acknowledgements.
 - [ ] Decide whether a CLI belongs in the core workspace or a later companion package.
 
@@ -870,9 +906,3 @@ These references define capabilities and terminology; they do not override FontN
 - [W3C CSS Font Loading](https://www.w3.org/TR/css-font-loading/)
 - [Windows DirectWrite custom font sets](https://learn.microsoft.com/en-us/windows/win32/directwrite/custom-font-sets-win10)
 - [Apple Font Book guide](https://support.apple.com/en-asia/guide/font-book/fntbk1000/mac)
-- [Typeface feature documentation](https://typefaceapp.com/help/articles)
-- [RightFont documentation](https://rightfontapp.com/docs)
-- [FontBase feature overview](https://fontba.se/)
-- [FontGoggles shaping and variation previewer](https://fontgoggles.org/)
-- [MainType font manager](https://www.high-logic.com/font-manager/maintype)
-- [FontExpert font manager](https://www.proximasoftware.com/fontexpert/)
