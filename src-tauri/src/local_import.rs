@@ -945,16 +945,48 @@ mod tests {
         assert_eq!(second, ImportVerdict::RepeatedSelection);
     }
 
+    /// The same font, stating `fs_type` as its embedding permission (`fsType` in `OS/2`).
+    ///
+    /// Which permission a system font states is that font's business: some set flags the
+    /// specification says not to combine, and those read as unknown. Writing the field makes
+    /// the test about `FontNest` reading it, whatever font the machine has.
+    fn stating_embedding(bytes: &[u8], fs_type: u16) -> Vec<u8> {
+        let mut bytes = bytes.to_vec();
+        let tables = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
+        let os2 = (0..tables)
+            .map(|index| 12 + index * 16)
+            .find(|&record| &bytes[record..record + 4] == b"OS/2")
+            .map(|record| {
+                let offset: [u8; 4] = bytes[record + 8..record + 12]
+                    .try_into()
+                    .expect("four bytes");
+                usize::try_from(u32::from_be_bytes(offset)).expect("an offset that fits")
+            })
+            .expect("a font with an OS/2 table");
+        // fsType follows the version, the average width and the weight and width classes.
+        bytes[os2 + 8..os2 + 10].copy_from_slice(&fs_type.to_be_bytes());
+        bytes
+    }
+
     #[test]
     fn a_licence_is_read_from_the_font_rather_than_guessed() {
-        let bytes = a_real_font();
-        let mut seen = HashSet::new();
+        let font = a_real_font();
 
-        let (_, _, licence, _) =
-            review_bytes("Imported.ttf", &bytes, &nothing_installed(), &mut seen);
-        let licence = licence.expect("a font states its embedding permission");
+        for (fs_type, stated) in [
+            (0x0000, EmbeddingPermission::Installable),
+            (0x0002, EmbeddingPermission::Restricted),
+            (0x0004, EmbeddingPermission::PreviewAndPrint),
+            (0x0008, EmbeddingPermission::Editable),
+        ] {
+            let bytes = stating_embedding(&font, fs_type);
+            let mut seen = HashSet::new();
 
-        assert_ne!(licence.embedding, EmbeddingPermission::Unknown);
+            let (_, _, licence, _) =
+                review_bytes("Imported.ttf", &bytes, &nothing_installed(), &mut seen);
+            let licence = licence.expect("a font that parses has a licence summary");
+
+            assert_eq!(licence.embedding, stated, "fsType {fs_type:#06x}");
+        }
     }
 
     #[test]
